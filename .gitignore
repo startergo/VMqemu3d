@@ -1,0 +1,54 @@
+# VMqemu3d: only what builds the app and its package is tracked. Everything else (sources fetched by the build
+# scripts, prefixes, builds, VM disks and logs, captures, development records, tests and tooling) stays local.
+/*
+!/.gitignore
+!/.gitmodules
+!/README.md
+!/.github/
+!/firmware/
+!/LICENSE
+!/patches/
+!/scripts/
+!/r5xx/
+!/product/
+!/guest/
+
+# patches: the QEMU set the build applies (patches/series [qemu])
+/patches/0001-*
+/patches/0002-*
+/patches/0003-*
+/patches/0006-*
+
+# scripts: the build
+/scripts/*
+!/scripts/env.sh
+!/scripts/prepare-qemu.sh
+!/scripts/build-qemu.sh
+!/scripts/build-epoxy.sh
+!/scripts/build-virgl.sh
+!/scripts/build-angle.sh
+!/scripts/build-product.sh
+!/scripts/bundle-engine.py
+!/scripts/build-tools.sh
+
+# r5xx: the Optics library's sources and build script (not the probe copy, not its builds)
+/r5xx/*
+!/r5xx/build-lib.sh
+!/r5xx/optics/
+
+# guest: the source of the Tools agent (product/tools/pt-agent is its 10.6 build)
+/guest/*
+!/guest/agent/
+/guest/agent/*
+!/guest/agent/pt-agent.m
+!/guest/agent/pt-agent-abi.h
+!/guest/agent/ptlog.h
+
+# product: the app, the Tools disk's files, the icon and the README's screenshots
+/product/assets/make-icon.swift
+/product/assets/*.svg
+
+.DS_Store
+__pycache__/
+*.o
+*.a

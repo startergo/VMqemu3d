@@ -1,0 +1,176 @@
+# Build VMqemu3d.app from source and publish it as a GitHub release. Run by hand: Actions > Release > Run workflow.
+# Builds ANGLE, libepoxy, virglrenderer and QEMU (UTM's 10.0.12 + patches/series), the Tools disk and the app;
+# the ANGLE and epoxy/virgl prefixes are cached between runs (they only change with their scripts).
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version (x.y.z); the release tag is v<version>"
+        required: true
+        default: "0.1.0"
+      prerelease:
+        description: "Mark the release as a pre-release"
+        type: boolean
+        default: true
+      draft:
+        description: "Create the release as a draft"
+        type: boolean
+        default: false
+      runner:
+        description: "Where to build: the self-hosted Tart VM (free) or GitHub's macos-15 runner (billed minutes)"
+        type: choice
+        options: [self-hosted, github]
+        default: self-hosted
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # self-hosted: the Tart VM labelled vmq3d (macOS 15 + Xcode, the same image family as GitHub's runner; no minutes);
+    # github: macos-15. Either way the app's minimum macOS is the one its Homebrew bottles target.
+    runs-on: ${{ inputs.runner == 'github' && 'macos-15' || fromJSON('["self-hosted", "vmq3d"]') }}
+    timeout-minutes: 330
+    env:
+      VERSION: ${{ inputs.version }}
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      - uses: actions/checkout@v4
+        # firmware/AppleOvmfPkg is a submodule of a private repository the job's token cannot read; it is not fetched.
+        # The build uses the committed firmware/*.fd; the next step checks that they are documented for the commit the
+        # submodule points at.
+
+      - name: Firmware source (submodule)
+        run: |
+          fw=$(git ls-tree HEAD firmware/AppleOvmfPkg | awk '$2 == "commit" {print $3}')
+          [ -n "$fw" ] || { echo "::error::firmware/AppleOvmfPkg is not a submodule"; exit 1; }
+          grep -q "\`${fw::7}\`" firmware/README.md || { echo "::error::firmware/README.md does not name AppleOvmfPkg ${fw::7}, the submodule's commit"; exit 1; }
+          echo "FW_SRC=${fw::7}" >> "$GITHUB_ENV"
+          echo "firmware source: AppleOvmfPkg ${fw::7}"
+
+      - name: Check the version and tag
+        run: |
+          echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+(\.[0-9]+)?$' || { echo "version must be x.y or x.y.z"; exit 1; }
+          if gh release view "v$VERSION" >/dev/null 2>&1; then echo "release v$VERSION exists"; exit 1; fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Tools
+        run: |
+          brew install meson ninja pkg-config glib pixman libslirp capstone libusb libssh libgcrypt
+          python3 -m pip install --user --break-system-packages pyyaml   # virglrenderer's gallium build
+          sw_vers; xcodebuild -version; uname -m
+
+      - name: Sources (UTM's QEMU 10.0.12 and its patch)
+        run: |
+          mkdir -p src/UTM-5.0.8/patches
+          curl -fsSL -o src/qemu-10.0.12-utm.tar.xz \
+            https://github.com/utmapp/qemu/releases/download/v10.0.12-utm/qemu-10.0.12-utm.tar.xz
+          curl -fsSL -o src/UTM-5.0.8/patches/qemu-10.0.12-utm.patch \
+            https://raw.githubusercontent.com/utmapp/UTM/v5.0.8/patches/qemu-10.0.12-utm.patch
+          shasum -a 256 src/qemu-10.0.12-utm.tar.xz src/UTM-5.0.8/patches/qemu-10.0.12-utm.patch
+
+      - name: Cache ANGLE
+        id: angle
+        uses: actions/cache@v4
+        with:
+          path: prefix-angle
+          key: angle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-angle.sh') }}
+
+      - name: ANGLE (Metal)
+        if: steps.angle.outputs.cache-hit != 'true'
+        run: scripts/build-angle.sh
+
+      - name: Cache libepoxy and virglrenderer
+        id: gl
+        uses: actions/cache@v4
+        with:
+          path: prefix
+          key: gl-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-angle.sh', 'scripts/build-epoxy.sh', 'scripts/build-virgl.sh') }}
+
+      - name: libepoxy and virglrenderer
+        if: steps.gl.outputs.cache-hit != 'true'
+        run: |
+          ANGLE_INC="$PWD/prefix-angle/include" scripts/build-epoxy.sh
+          scripts/build-virgl.sh
+
+      - name: QEMU (UTM 10.0.12 + patches/series)
+        run: |
+          scripts/prepare-qemu.sh
+          QEMU_PREFIX="$PWD/prefix-qemu" scripts/build-qemu.sh
+          ls -la prefix-qemu/bin/qemu-system-x86_64 prefix-qemu/share/qemu/vgabios-ati-hd5870.bin
+          # the app's display is cocoa gl=es (EGL on ANGLE): configure turns EGL off silently when <epoxy/egl.h> does
+          # not compile, so fail here, not when a VM starts
+          for f in EGL OPENGL; do
+            grep -qx "#define CONFIG_$f" src/qemu-10.0.12-utm/build/config-host.h ||
+              { echo "::error::QEMU was configured without CONFIG_$f (the app's cocoa gl=es display needs it)"; exit 1; }
+          done
+
+      - name: VMqemu3d Tools disk
+        run: sh scripts/build-tools.sh
+
+      - name: HD 5870 Mac Edition ROM (repository secrets)
+        # Apple.HD5870.1024.100630.rom, kept out of the repository: gzip + base64, split in three because a secret
+        # holds at most 48 KB. build-product.sh checks its md5 (5f0fafe9...).
+        env:
+          ROM1: ${{ secrets.VGABIOS_MAC_1 }}
+          ROM2: ${{ secrets.VGABIOS_MAC_2 }}
+          ROM3: ${{ secrets.VGABIOS_MAC_3 }}
+        run: |
+          [ -n "$ROM1" ] && [ -n "$ROM2" ] && [ -n "$ROM3" ] ||
+            { echo "::error::secrets VGABIOS_MAC_1..3 (the HD 5870 Mac Edition ROM) are not set"; exit 1; }
+          printf '%s%s%s' "$ROM1" "$ROM2" "$ROM3" | base64 -D | gunzip > "$RUNNER_TEMP/vgabios-mac.rom"
+          [ "$(md5 -q "$RUNNER_TEMP/vgabios-mac.rom")" = 5f0fafe9963e3da4a5ba023b07e7c134 ] ||
+            { echo "::error::the reassembled ROM's md5 is not 5f0fafe9..."; exit 1; }
+          echo "VGABIOS_MAC=$RUNNER_TEMP/vgabios-mac.rom" >> "$GITHUB_ENV"
+
+      - name: VMqemu3d.app
+        run: |
+          QEMU_PREFIX=prefix-qemu ANGLE_LIB=prefix-angle/lib FIRMWARE=firmware sh scripts/build-product.sh --zip
+          [ -f build/VMqemu3d.app/Contents/Resources/qemu/share/qemu/vgabios-ati-hd5870-mac.bin ] ||
+            { echo "::error::the app has no Mac Edition ROM"; exit 1; }
+          build/VMqemu3d.app/Contents/MacOS/VMqemu3d --check
+          plutil -p build/VMqemu3d.app/Contents/Info.plist | grep -E "Version|Minimum"
+
+      - name: Release notes
+        run: |
+          MINOS=$(plutil -extract LSMinimumSystemVersion raw build/VMqemu3d.app/Contents/Info.plist)
+          {
+            echo "VMqemu3d $VERSION: Mac OS X 10.6.8 on QEMU with an emulated Radeon HD 5870 drawing through Metal."
+            echo
+            echo "- Needs a Mac with Apple silicon and macOS $MINOS or later."
+            echo "- Bring your own never-booted Snow Leopard 10.6.8 image (client or Server) and your Mac's SMC key; VMqemu3d includes no Mac OS X."
+            echo "- Signed ad hoc, not notarized: the first time, open it with System Settings > Privacy & Security > Open Anyway,"
+            echo "  or run \`xattr -dr com.apple.quarantine VMqemu3d.app\`."
+            echo
+            echo "Built by GitHub Actions from ${GITHUB_SHA::9} on $(sw_vers -productName) $(sw_vers -productVersion), $(xcodebuild -version | head -1)."
+            echo "QEMU: UTM 10.0.12 + $(awk '/^\[/{s=$0; next} s=="[qemu]" && NF && !/^#/{n++} END{print n}' patches/series) patches (patches/series [qemu]). Firmware: AppleOvmfPkg $FW_SRC (firmware/AppleOvmfPkg, firmware/README.md)."
+          } > build/notes.md
+          cat build/notes.md
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=""
+          [ "${{ inputs.prerelease }}" = "true" ] && flags="$flags --prerelease"
+          [ "${{ inputs.draft }}" = "true" ] && flags="$flags --draft"
+          gh release create "v$VERSION" "build/VMqemu3d-$VERSION.zip" \
+            --title "VMqemu3d $VERSION" --notes-file build/notes.md --target "$GITHUB_SHA" $flags
+
+      - name: Keep the build log artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs
+          path: |
+            src/qemu-10.0.12-utm/build/meson-logs/
+            r5xx/build/*.log
+          if-no-files-found: ignore

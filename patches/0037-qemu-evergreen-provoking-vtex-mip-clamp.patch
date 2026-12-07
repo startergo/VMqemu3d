@@ -1,0 +1,288 @@
+From: startergo
+Subject: [PATCH] ati-evergreen: provoking vertex, vertex-texture mip chain + mip filter, INTERP pair clamp
+
+- PA_SU_SC_MODE_CNTL[19] PROVOKING_VTX_LAST was never read, so every flat draw took its colour from the last corner.
+  The convention now picks the flat source corner (FIRST: the fan's vertex t+1, an odd strip sub-triangle's second);
+  a POLYGON flat-shades from its first vertex; flat shading with line polygon mode draws wireframe triangles.
+- A vertex-shader texture now binds its mip chain (its resource carries the same MIP words as a pixel texture), and
+  samplers set the mip filter: with Metal's default (none) an explicit sample level reads level 0.
+- GL_CLAMP_FRAGMENT_COLOR is compiled into the CLAMP of the INTERP pair leaders only; the clamp now saturates the
+  pair's follower too (one interpolation, like the pair output modifier).
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870): piglit-2012 rows that pass on the real HD 5770 —
+general/provoking-vertex, glean/clipFlat, shaders/glsl-fs-flat-color, glean "glsl1-2D Texture lookup with explicit
+lod (Vertex shader)", ARB_color_buffer_float GL_RGBA16F-render / GL_RGBA32F-render — 0 -> 6; the shader-LOD,
+projection, array-mip and generatemipmap rows gained earlier stay passing.
+
+---
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 666b860f2..2817ecc25 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -445,8 +445,12 @@ static MTLSamplerAddressMode am(uint32_t v)
+     MTLCompareFunctionGreater, MTLCompareFunctionNotEqual, MTLCompareFunctionGreaterEqual, MTLCompareFunctionAlways
+ };
+ 
+-/* a sampler for SQ_TEX_SAMPLER_WORD0 w (CLAMP_X/Y/Z [2:0][5:3][8:6], XY_MAG_FILTER [10:9], XY_MIN_FILTER [12:11]) */
+-static id<MTLSamplerState> sampler_of(EgMetal *m, uint32_t w, int unnorm)
++/* a sampler for SQ_TEX_SAMPLER_WORD0 w (CLAMP_X/Y/Z [2:0][5:3][8:6], XY_MAG_FILTER [10:9], XY_MIN_FILTER [12:11]).
++ * nl: the bound texture's level count — a mip chain needs a mip filter, or Metal reads level 0 of it whatever
++ * the sample()'s level argument says (a vertex-shader sample is always level-explicit in the generated MSL,
++ * and the VS sampler's own MIP_FILTER word can be 0 — GL NEAREST/LINEAR — while an explicit-lod sample still
++ * reads base + its operand, so 0 becomes nearest here) */
++static id<MTLSamplerState> sampler_of(EgMetal *m, uint32_t w, int unnorm, int nl)
+ {
+     MTLSamplerDescriptor *sd = [[[MTLSamplerDescriptor alloc] init] autorelease];
+     sd.normalizedCoordinates = !unnorm;
+@@ -454,6 +458,9 @@ static MTLSamplerAddressMode am(uint32_t v)
+     sd.tAddressMode = am((w >> 3) & 7);
+     sd.magFilter = ((w >> 9) & 1) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+     sd.minFilter = ((w >> 11) & 1) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
++    if (nl > 1) {
++        sd.mipFilter = ((w >> 15) & 3) == 2 ? MTLSamplerMipFilterLinear : MTLSamplerMipFilterNearest;
++    }
+     if (unnorm) {
+         /* RECT: REPEAT / MIRRORED_REPEAT are invalid for it and the mirror modes are not supported with
+          * unnormalised coordinates, so everything clamps to the edge; the border of the border modes is
+@@ -1917,13 +1924,19 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         }
+         /* a mip texture to fill is blitted first (mip_view), outside the pass; a filled one that is reused is a
+          * private copy, which the pass's target cannot overlap */
+-        bool mreuse[EGX_MAX_TEX] = { false };
++        bool mreuse[EGX_MAX_TEX] = { false }, vmreuse[EGX_MAX_TEX] = { false };
+         for (int i = 0; i < d->ntex; i++) {
+             mreuse[i] = mip_reusable(m, &d->tex[i]) != nil;
+             if (d->tex[i].nlev > 1 && !mreuse[i]) {
+                 join = false;
+             }
+         }
++        for (int i = 0; i < d->nvtex; i++) {
++            vmreuse[i] = mip_reusable(m, &d->vtex[i]) != nil;
++            if (d->vtex[i].nlev > 1 && !vmreuse[i]) {
++                join = false;               /* a vertex texture's mip chain is filled outside the pass too */
++            }
++        }
+         if (join && d->rt.fmt != EGM_NONE) {
+             uint64_t a = d->rt.off, b = d->rt.off + (uint64_t)d->rt.pitch * d->rt.h;
+             for (int i = 0; i < d->ntex && join; i++) {
+@@ -1932,7 +1945,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             }
+             for (int i = 0; i < d->nvtex && join; i++) {
+                 uint64_t ta = d->vtex[i].off, tb = ta + (uint64_t)d->vtex[i].pitch * d->vtex[i].h;
+-                join = d->vtex[i].host || tb <= a || ta >= b;
++                join = d->vtex[i].host || vmreuse[i] || tb <= a || ta >= b;
+             }
+         }
+         if (join) {
+@@ -1990,11 +2003,20 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             goto out;
+         }
+         for (int i = 0; i < d->nvtex; i++) {
+-            vtex[i] = view(m, &d->vtex[i], MTLTextureUsageShaderRead, why, why_len);
++            int nl = 1;
++            if (d->vtex[i].nlev > 1) {          /* the chain: a VS SAMPLE_L reads base + its operand
++                                                  * (ati-evergreen-stub.c, the vertex texture mip words) */
++                char mwhy[160];
++                vtex[i] = mip_view(m, &d->vtex[i], mwhy, sizeof(mwhy));
++                nl = vtex[i] ? (int)vtex[i].mipmapLevelCount : 1;
++            }
++            if (!vtex[i]) {
++                vtex[i] = view(m, &d->vtex[i], MTLTextureUsageShaderRead, why, why_len);   /* level 0 only */
++            }
+             if (!vtex[i]) {
+                 goto out;
+             }
+-            vsmp[i] = sampler_of(m, d->vsamp[i], d->vunnorm[i]);
++            vsmp[i] = sampler_of(m, d->vsamp[i], d->vunnorm[i], nl);
+         }
+         for (int i = 0; i < d->ntex; i++) {
+             MTLSamplerDescriptor *sd = [[[MTLSamplerDescriptor alloc] init] autorelease];
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 4b292fc56..a0c2c7279 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -542,6 +542,16 @@ static void alu_clause(Ctx *c, uint32_t addr, uint32_t count, const int kb[2], c
+             }
+             if (clamp) {
+                 bp(c->o, "      r[%d] = saturate(r[%d]);\n", sl, sl);
++                /* the INTERP pair rule of the omod above: the pair (x+y, z+w) is one interpolation
++                 * instruction on the hardware, so the leader's CLAMP saturates the follower's result too —
++                 * Apple sets the bit on the leaders only (the fragment clamp of ARB_color_buffer_float:
++                 * PARAM0's INTERP_XY/INTERP_ZW slots x and z carry CLAMP, y and w nothing, and the expected
++                 * colour is all four components clamped: piglit GL_RGBA16F-render "Expected 1.0 0.0 0.0
++                 * 0.75 Observed 1.0 -2.75 0.0 0.75" — G is the unclamped follower of the x+y pair). */
++                if ((sl == 0 || sl == 2) && !strncmp(op->name, "INTERP_", 7) && i + 1 < ng && ops[i + 1] &&
++                    slot_of[i + 1] == sl + 1 && !strcmp(op->name, ops[i + 1]->name)) {
++                    bp(c->o, "      r[%d] = saturate(r[%d]);\n", sl + 1, sl + 1);
++                }
+             }
+             if (wm && strncmp(op->name, "KILL", 4) && strcmp(op->name, "NOP")) {
+                 /* DST_REL: R[dst + AR], the same per-pixel AR_X addressing as the sources */
+@@ -1611,7 +1621,7 @@ char *egx_translate_lc(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     }
+     bp(&o, "struct EgxVArgs { float4 vscale; float4 voff; float4 target; uint4 prim; uint map[8]; uint vbo[8];"
+            " uint vbs[8]; uint vbf[8]; uint pmap[8]; uint idx[4]; uint pos[4]; float4 ucp[6]; uint4 ucpena;"
+-           " float4 psize; uint4 lstip;%s };\n", ptail);
++           " float4 psize; uint4 lstip; uint pvfirst;%s };\n", ptail);
+     bp(&o, "%s", PRELUDE2);
+     bp(&o, "struct VO { float4 pos [[position]];");
+     for (int i = 0; i < np; i++) {
+@@ -1697,7 +1707,7 @@ char *egx_translate_lc(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+                "  for (int i = 0; i < 128; i++) R[i] = 0.0f;\n"
+                "  VO o = {};\n"
+                "  uint rprim = n / va.prim.z, rk = n %% va.prim.z, rbase = rprim * va.prim.x, rcorner = va.map[rk];\n"
+-               "  if (va.prim.w == 1u) { rbase = 0u; rcorner = rk == 0u ? 0u : rprim + rk; }   /* fan: 0, t+1, t+2 */\n"
++               "  if (va.prim.w == 1u || va.prim.w == 5u) { rbase = 0u; rcorner = rk == 0u ? 0u : rprim + rk; }   /* fan: 0, t+1, t+2 */\n"
+                "  if (va.prim.w == 2u) { rbase = 0u; rcorner = rprim + rk; }                    /* strip: t, t+1, t+2 */\n"
+                "  if (va.prim.w == 3u) { rbase = 0u; rcorner = rprim + rk; }                    /* line strip: t, t+1 */\n"
+                "  if (va.prim.w == 4u) { rbase = 0u; rcorner = (rprim + rk) %% va.prim.x; }     /* line loop */\n"
+@@ -1714,21 +1724,29 @@ char *egx_translate_lc(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+            " constant float4 *kc [[buffer(1)]], constant uchar *vb [[buffer(2)]],"
+            " constant EgxVArgs &va [[buffer(3)]], constant uchar *ix [[buffer(4)]]%s) {\n", ve.s);
+     if (psb->flat) {
+-        /* a flat translation rotates each Metal triangle cyclically (k -> k + 2 inside it) so its LAST corner
+-         * becomes Metal vertex 0: Metal's [[flat]] reads the FIRST vertex, GL's provoking vertex is the LAST.
++        /* a flat translation rotates each Metal triangle cyclically so the PROVOKING corner becomes Metal
++         * vertex 0: Metal's [[flat]] reads the FIRST vertex.  GL's provoking vertex is the LAST by default
++         * (r = 2); with PROVOKING_VTX_FIRST (or a POLYGON, whose provoking vertex is its base corner 0) it
++         * is the first corner (r = 0) — except a triangle STRIP's odd sub-triangle, whose emitted corner 0
++         * is vertex t+1 for the winding, so it rotates by 1 to put vertex t (the first-vertex PV) first.
+          * Cyclic, so the winding is kept; the polygon (coverage) and smooth interpolation are vertex-order
+          * symmetric.  prim.z is 3 or 6 here — the host refuses flat line and point draws. */
+         bp(&o, "  uint prim = vid / va.prim.z, k = vid %% va.prim.z;\n"
+-               "  if (va.prim.z >= 3u) { k = k / 3u * 3u + (k %% 3u + 2u) %% 3u; }   /* flat: each triangle's last corner first */\n"
++               "  uint pvr = 2u;                    /* the provoking corner first: LAST by default */\n"
++               "  if (va.pvfirst != 0u) { pvr = va.prim.w == 1u ? 1u : (va.prim.w == 2u && (prim & 1u) != 0u) ? 1u : 0u; }\n"
++               "  /* FIRST convention: a fan's sub-triangle (0, t+1, t+2) provokes at vertex t+1 (glean clipFlat\n"
++               "   * TriFanVertsFirstPV marks 1 and 2), a strip's odd sub-triangle at vertex t, a POLYGON (kind 5)\n"
++               "   * and lists at corner 0 */\n"
++               "  if (va.prim.z >= 3u) { k = k / 3u * 3u + (k %% 3u + pvr) %% 3u; }\n"
+                "  uint corner = va.map[k], base = prim * va.prim.x;\n"
+-               "  if (va.prim.w == 1u) { base = 0u; corner = k == 0u ? 0u : prim + k; }   /* fan */\n"
++               "  if (va.prim.w == 1u || va.prim.w == 5u) { base = 0u; corner = k == 0u ? 0u : prim + k; }   /* fan */\n"
+                "  if (va.prim.w == 2u) { base = 0u;   /* strip */\n"
+                "    corner = prim + ((prim & 1u) && k < 2u ? 1u - k : k); }   /* odd triangles keep the winding */\n"
+                "  if (va.prim.w == 3u) { base = 0u; corner = prim + vid %% 2u; }                       /* line strip */\n"
+                "  if (va.prim.w == 4u) { base = 0u; corner = (prim + vid %% 2u) %% va.prim.x; }  /* line loop */\n");
+     } else {
+         bp(&o, "  uint prim = vid / va.prim.z, corner = va.map[vid %% va.prim.z], base = prim * va.prim.x;\n"
+-               "  if (va.prim.w == 1u) { base = 0u; corner = (vid %% 3u) == 0u ? 0u : prim + vid %% 3u; }   /* fan */\n"
++               "  if (va.prim.w == 1u || va.prim.w == 5u) { base = 0u; corner = (vid %% 3u) == 0u ? 0u : prim + vid %% 3u; }   /* fan */\n"
+                "  if (va.prim.w == 2u) { uint k = vid %% 3u; base = 0u;                                       /* strip */\n"
+                "    corner = prim + ((prim & 1u) && k < 2u ? 1u - k : k); }   /* odd triangles keep the winding */\n"
+                "  if (va.prim.w == 3u) { base = 0u; corner = prim + vid %% 2u; }                       /* line strip */\n"
+diff --git a/hw/display/ati-evergreen-shader.h b/hw/display/ati-evergreen-shader.h
+index d719dfa68..8de18143a 100644
+--- a/hw/display/ati-evergreen-shader.h
++++ b/hw/display/ati-evergreen-shader.h
+@@ -101,6 +101,9 @@ typedef struct EgxVArgs {
+     uint32_t ucpena[4];             /* VS only: [0] PA_CL_CLIP_CNTL UCP_ENA_0..5 [5:0] */
+     float psize[4];                 /* VS only: [0] point size in pixels (PA_SU_POINT_SIZE.WIDTH / 8) */
+     uint32_t lstip[4];              /* line stipple (both stages): [0] on, [1] LINE_PATTERN, [2] REPEAT_COUNT + 1 */
++    uint32_t pvfirst;               /* VS only: the flat source is the FIRST vertex (PA_SU_SC_MODE_CNTL
++                                     * PROVOKING_VTX_LAST clear, or a POLYGON whose provoking vertex is its
++                                     * base): the flat rotation then keeps corner 0 of each triangle first */
+     uint32_t pmap2[EGX_MAX_PARAM - 8];  /* PS only: pmap[i] for inputs 8..EGX_MAX_PARAM-1 (see pmap above) */
+ } EgxVArgs;
+ 
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index fc017c12e..fe8f5feaf 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -3796,6 +3796,13 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+      * maps here — a flat quad's two Metal triangles must each END at the provoking corner 3, so the
+      * flat maps take the 1-3 diagonal (the plain maps keep 0-2: their smooth interpolation stays) */
+     uint32_t flat = eg_flat_mask(s);
++    /* the provoking-vertex convention, the flat source vertex: PA_SU_SC_MODE_CNTL [19] PROVOKING_VTX_LAST
++     * (evergreend.h) is GL's default; GL_FIRST_VERTEX_CONVENTION clears it.  A POLYGON's provoking vertex is
++     * its FIRST vertex under both conventions (glean clipFlat's PolygonVerts marks PV 0; piglit
++     * glsl-fs-flat-color fills colours[0] only and the real card renders it green) — the fan's base.  vmain
++     * turns this into the rotation of the flat translation (ati-evergreen-shader.c), the maps below into
++     * "each Metal triangle STARTS at the provoking corner". */
++    bool pvfirst = !((CTX(0x28814) >> 19) & 1) || prim == 0x15;
+     static const uint32_t quadmap[8] = { 0, 1, 2, 0, 2, 3 }, listmap[8] = { 0, 1, 2 };
+     static const uint32_t quadflat[8] = { 0, 1, 3, 1, 2, 3 }, qsflat[8] = { 0, 1, 3, 2, 0, 3 };
+     switch (prim) {
+@@ -3806,7 +3813,7 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         break;
+     case 0x13:  /* QUADLIST */
+         md.va.prim[0] = 4; md.va.prim[2] = 6;
+-        memcpy(md.va.map, flat ? quadflat : quadmap, sizeof(quadmap));
++        memcpy(md.va.map, flat && !pvfirst ? quadflat : quadmap, sizeof(quadmap));
+         md.nverts = count / 4 * 6;
+         break;
+     case 0x04:  /* TRILIST */
+@@ -3841,7 +3848,7 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+     {
+         static const uint32_t qsmap[8] = { 0, 1, 3, 0, 3, 2 };
+         md.va.prim[0] = 2; md.va.prim[2] = 6;
+-        memcpy(md.va.map, flat ? qsflat : qsmap, sizeof(qsmap));
++        memcpy(md.va.map, flat && !pvfirst ? qsflat : qsmap, sizeof(qsmap));
+         md.nverts = count >= 4 ? (count - 2) / 2 * 6 : 0;
+         break;
+     }
+@@ -3852,8 +3859,11 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         md.lines = 1;
+         break;
+     case 0x05:  /* TRIFAN */
+-    case 0x15:  /* POLYGON (DI_PT_POLYGON): drawn as a fan */
+-        md.va.prim[0] = 1; md.va.prim[2] = 3; md.va.prim[3] = 1;
++    case 0x15:  /* POLYGON (DI_PT_POLYGON): drawn as a fan, prim kind 5 — its provoking vertex is the
++                 * FIRST vertex (the base) under both conventions, a TRIFAN's is the last (or, with the
++                 * first-vertex convention, vertex t+1): the flat rotation below tells them apart */
++        md.va.prim[0] = 1; md.va.prim[2] = 3;
++        md.va.prim[3] = prim == 0x15 ? 5 : 1;
+         memcpy(md.va.map, listmap, sizeof(listmap));
+         md.nverts = count >= 3 ? (count - 2) * 3 : 0;
+         break;
+@@ -3865,6 +3875,7 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+     if (!md.nverts) {
+         return;
+     }
++    md.va.pvfirst = pvfirst;
+     if (flat && md.lines) {
+         /* a flat line or point draw (md.lines: 1 lines, 2 points; polygon mode line): the Metal rotation of
+          * the flat translation is per-triangle, so lines/points would need their own; nothing here draws one */
+@@ -4712,6 +4723,15 @@ have_programs:
+                     continue;
+                 }
+                 if (modes[f] == 1) {
++                    if (flat) {                   /* flat: wireframe TRIANGLES (plines) so the provoking vertex's
++                                                  * colour reaches every edge — Metal reads [[flat]] from the
++                                                  * line's own first vertex, and the flat rotation's 3-groups do
++                                                  * not fit the 6- or 8-vertex line lists or the synthesized edge
++                                                  * pairs (glean clipFlat, GL_POLYGON_MODE GL_LINE) */
++                        p->plines = 1;
++                        np++;
++                        continue;
++                    }
+                     if (nf == 1) {                   /* both faces line: the list primitives' edges, a quad's four */
+                         if (prim == 0x13) {
+                             p->lines = 1;            /* Metal line list */
+@@ -5466,6 +5486,26 @@ have_programs:
+         md.vtex[i].pitch = (((w[0] >> 6) & 0xfff) + 1) * 8 * tb;
+         md.vtex[i].w = ((w[0] >> 18) & 0x3fff) + 1;
+         md.vtex[i].h = (w[1] & 0x3fff) + 1;
++        /* the vertex texture's mip chain, the same resource words the PS texture path binds (WORD3
++         * MIP_ADDRESS, WORD5 [3:0] LAST_LEVEL, WORD4 [31:28] BASE_LEVEL): a VS SAMPLE_L reads base + its
++         * operand even when the sampler's MIP_FILTER is 0 (no sampler gate here — glean glsl1 "2D Texture
++         * lookup with explicit lod (Vertex shader)" level 2 expected, level 0 observed while bound
++         * single-level), so the levels must exist.  A VS sample without an explicit level stays level 0
++         * (the chain's level 0 is the resource's level 0, which the old single-level bind already gave). */
++        if (qatomic_read(&s->mips) && (w[4] >> 28) <= (w[5] & 0xf) && (w[5] & 0xf) && (w[5] & 0xf) <= 14) {
++            int64_t mo = eg_vram_off(s, (uint64_t)w[3] << 8);
++            if (mo >= 0 && mo != to) {
++                md.vtex[i].nlev = (w[5] & 0xf) + 1;
++                md.vtex[i].mip_off = mo;
++                md.vtex[i].lw = md.vtex[i].w;
++                md.vtex[i].lh = md.vtex[i].h;
++                md.vtex[i].mip_fresh = eg_mip_fresh(s, &md.vtex[i], tb);
++                eg_cap_mem(s, "TEXR", (uint64_t)w[3] << 8,
++                           egm_mip_bytes(md.vtex[i].lw, md.vtex[i].lh, md.vtex[i].nlev, tb), false);
++                eg_grade_in(s, 'm', (uint64_t)w[3] << 8,
++                            egm_mip_bytes(md.vtex[i].lw, md.vtex[i].lh, md.vtex[i].nlev, tb));
++            }
++        }
+         size_t len = (size_t)md.vtex[i].pitch * md.vtex[i].h;
+         if (to >= 0 && (uint64_t)to + len <= (uint64_t)s->vram_mb * MiB) {
+             md.vtex[i].off = to;

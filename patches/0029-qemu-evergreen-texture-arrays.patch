@@ -1,0 +1,421 @@
+From: startergo
+Subject: [PATCH] ati-evergreen: 1D/2D array texture resources (layer select, shadow compare, mip chains)
+
+Apple's 10.6.8 ATI driver samples EXT_texture_array textures as SQ_TEX_RESOURCE DIM 4 (1D_ARRAY) / DIM 5
+(2D_ARRAY); the device refused every such resource, so the draw did not happen. Now:
+
+- The resource maps to a stacked layer view: WORD1 TEX_DEPTH is the last layer index, the layer stride is
+  pad8(height) x pitch (the cube face rule), mip chains are level-major with the layers within each level.
+- The layer is the coordinate's Z component for SAMPLE and SAMPLE_C (r600d.h), clamped into the existing layers;
+  the shadow compare reference is src.w and the compare function the sampler's DEPTH_COMPARE field, as for 2D.
+- The shader translator emits a texture2d_array slot; the cube mip view generalizes to any slice count.
+
+Not covered (refused or approximated, no test row measures them): layer sub-ranges (BASE_ARRAY/LAST_ARRAY), integer
+multi-layer arrays, a multi-layer 32-bit float depth array's compare view, a wrapped T axis inside a layer.
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870): piglit-2012 spec/EXT_texture_array rows that pass on the
+real HD 5770 — glsl-fs-shadow1DArray(-01..-09), glsl-fs-shadow2DArray(-01..-09), maxlayers, fbo-generatemipmap-array
+— 0 -> 22 of 22. glfeat 164 cases = 162 pass / 2 fail (point_smooth_stipple, tex_rgb10_a2); the two new array cases
+fail on the previous build.
+
+---
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index d505a882f..5791149ed 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -51,6 +51,10 @@ typedef struct EgMetalSurface {
+     int cube;                       /* a cube map with nlev > 1: the host binds a texture2d_array (6 slices =
+                                      * faces, per-slice levels) instead of the stacked 2D view; the chain is
+                                      * egm_cube_mip_bytes' layout (measured, not derived from the 2D rule) */
++    uint32_t tarr;                  /* a 1D/2D array texture with nlev > 1 (0: not): the host binds a
++                                     * texture2d_array (tarr slices = layers, per-slice levels) instead of the
++                                     * stacked 2D view; the chain is egm_arr_mip_bytes' layout (the cube's
++                                     * shape with N layers) and level 0 the stacked view at the base */
+     int srgb;                       /* resource WORD4 FORCE_DEGAMMA [11]: an _sRGB pixel format on this texture
+                                      * (the sampler decodes each texel before filtering; fmt_of_surf) */
+ } EgMetalSurface;
+@@ -72,6 +76,19 @@ static inline uint64_t egm_mip_bytes(uint32_t lw, uint32_t lh, uint32_t nlev, ui
+     return n;
+ }
+ 
++/* an array texture's mip chain (EgMetalSurface.tarr > 1): the same level layout as the plain 2D one (a
++ * level's layer the micro-tile slice of (lw >> l) x (lh >> l), width and height rounded up to a power of two
++ * at least 8), every level holding ALL the layers one after the other — the cube's level-major shape with N
++ * layers instead of 6 faces.  Level 0 is not part of the chain: the layers sit at the resource base, pad8
++ * (height) rows apart (the stacked view), and MIP_ADDRESS (WORD3) points at level 1.  The fbo-generatemipmap-
++ * array resources measure level 0 = 4 x 64 KiB layers (128x128x4) before a mip chain at +0x40000 and the 1D
++ * array's chain at +0x4000 (4 x the 0x1000 level-0 stride); the level-l block sizes are the same rule the
++ * 2D chain follows (the only part not measured — the driver's mip generation has to run to see them). */
++static inline uint64_t egm_arr_mip_bytes(uint32_t lw, uint32_t lh, uint32_t nlev, uint32_t bpp, uint32_t nl)
++{
++    return egm_mip_bytes(lw, lh, nlev, bpp) * nl;
++}
++
+ /* A cube map's mip chain (EgMetalSurface.cube), measured 2026-11-22 from the bytes Apple's driver stores for
+  * 16x16 and 8x8 faces (glfeat cubemip, cubemip8; draw capture, tests/cubemip/texdump.py): level l >= 1 holds
+  * the 6 faces one after another (level-major), face f at cube_off(l) + f * cube_stride(l); a face is the
+@@ -148,6 +165,9 @@ typedef struct EgMetalDraw {
+                                      * comparison sampler (WORD0 [24:22]); the MSL slot compiles to depth2d /
+                                      * sample_compare (imask bits 24..31) */
+     int cube[EGX_MAX_TEX];          /* a cube map: 6 faces one under the other, tdim[i][3] / 6 rows apart */
++    uint32_t tarr[EGX_MAX_TEX];     /* a 1D/2D array texture (0: not): its layers one under the other, pad8 of
++                                     * tdim[i][1] rows apart (the layer count = tdim[i][3] / that padding); the
++                                     * layer select is the sample's face argument (imask bits 40..55) */
+     float tx[2 * EGX_MAX_TEX][4];  /* per PS texture: [2i] border colour; [2i+1] x LOD bias (sampler WORD2), y border
+                                      * flags as uint bits ([0] s, [1] t outside [0,1] -> border, [2] unnormalised) */
+     uint32_t vol[EGX_MAX_TEX];      /* a 3D texture (0: not): its slices one under the other, tdim[i][3] / depth rows
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 7517237f1..aa05da000 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -602,7 +602,7 @@ static uint32_t pow2_at_least(uint32_t v, uint32_t lo)
+ static id<MTLCommandBuffer> cb_begin(EgMetal *m);
+ static void cb_end(EgMetal *m, id<MTLCommandBuffer> cb);
+ 
+-static id<MTLTexture> cube_mip_view(EgMetal *m, const EgMetalSurface *s, char *why, size_t n);
++static id<MTLTexture> slice_mip_view(EgMetal *m, const EgMetalSurface *s, uint32_t ns, char *why, size_t n);
+ 
+ /* A mipmapped VRAM texture (EgMetalSurface.nlev > 1).  Metal has no mipmaps on linear (buffer) textures, so the
+  * levels are blitted from VRAM into a private mipmapped texture, ordered like any other encoder (fences).  The
+@@ -625,6 +625,14 @@ static uint32_t mip_levels(EgMetal *m, const EgMetalSurface *s, uint64_t *lo, ui
+             lp[l] = egm_cube_mip_pitch(s->lw, l, (uint32_t)bpp);
+             sl[l] = egm_cube_mip_stride(s->lw, s->lh, l, (uint32_t)bpp);
+             sz = egm_cube_mip_block(s->lw, s->lh, l, (uint32_t)bpp);
++        } else if (s->tarr > 1) {
++            /* an array's chain: level l holds all the layers one after the other, each the micro-tile slice
++             * of (lw >> l) x (lh >> l) — the plain 2D level layout, a layer a slice (egm_arr_mip_bytes) */
++            uint32_t w = MAX(1u, s->lw >> l), h = MAX(1u, s->lh >> l);
++            uint32_t pw = pow2_at_least(w, 8), ph = pow2_at_least(h, 8);
++            lp[l] = pw * bpp;
++            sl[l] = (uint32_t)pw * ph * bpp;
++            sz = (uint64_t)sl[l] * s->tarr;
+         } else {
+             uint32_t w = MAX(1u, s->lw >> l), h = MAX(1u, s->lh >> l);
+             uint32_t pw = pow2_at_least(w, 8), ph = pow2_at_least(h, 8);
+@@ -671,10 +679,13 @@ static uint32_t mip_levels(EgMetal *m, const EgMetalSurface *s, uint64_t *lo, ui
+ {
+     const uint64_t k[6] = { 1, s->off, s->mip_off, s->lw, s->lh,
+                             (uint64_t)(uint32_t)s->fmt << 32 | (uint32_t)s->srgb << 28 |
+-                                (uint64_t)(uint32_t)!!s->cube << 27 | nlev };
++                                (uint64_t)(uint32_t)!!s->cube << 27 | nlev |
++                                (uint64_t)s->tarr << 5 };    /* an array's layer count: same bytes, other
++                                                              * slice count; bits 5..13, nlev sits at 0..3 */
+     return kstr(k, ^{
+-        return [NSString stringWithFormat:@"%llx/%llx/%u/%u/%d/%d/%u/%d", (unsigned long long)s->off,
+-                                          (unsigned long long)s->mip_off, s->lw, s->lh, s->fmt, s->srgb, nlev, !!s->cube];
++        return [NSString stringWithFormat:@"%llx/%llx/%u/%u/%d/%d/%u/%d/%u", (unsigned long long)s->off,
++                                          (unsigned long long)s->mip_off, s->lw, s->lh, s->fmt, s->srgb, nlev,
++                                          !!s->cube, s->tarr];
+     });
+ }
+ 
+@@ -701,7 +712,10 @@ static uint32_t mip_levels(EgMetal *m, const EgMetalSurface *s, uint64_t *lo, ui
+     uint32_t lp[16], sl[16];
+ 
+     if (s->cube) {
+-        return cube_mip_view(m, s, why, n);
++        return slice_mip_view(m, s, 6, why, n);
++    }
++    if (s->tarr > 1) {
++        return slice_mip_view(m, s, s->tarr, why, n);
+     }
+     if (!bpp || s->host || s->gram || s->hostbuf || !s->lw || !s->lh || s->pitch < s->w * bpp ||
+         s->off + (uint64_t)s->pitch * (s->h - 1) + (uint64_t)s->w * bpp > m->vram_size) {
+@@ -756,12 +770,13 @@ static uint32_t mip_levels(EgMetal *m, const EgMetalSurface *s, uint64_t *lo, ui
+     return [t retain];      /* +1 like view() */
+ }
+ 
+-/* A cube map with its mip levels (nlev > 1): a texture2d_array of 6 slices (the faces), nlev levels each,
+- * filled from VRAM by the measured layout (egm_cube_mip_*, ati-evergreen-metal.h): level 0 of face f at
+- * off + f * (h / 6) * pitch — the stack the level-0 view reads — and level l >= 1 of face f at mip_off +
+- * lo[l] + f * sl[l], (lw >> l) x (lh >> l) texels, lp[l] bytes a row.  One texture per (surface, levels)
+- * like mip_view (same cache, the key's cube bit apart); refilled per dirty write (mip_fresh). */
+-static id<MTLTexture> cube_mip_view(EgMetal *m, const EgMetalSurface *s, char *why, size_t n)
++/* A cube map (ns = 6 slices, the faces) or a 1D/2D array texture (ns = tarr slices, the layers) with its mip
++ * levels (nlev > 1): a texture2d_array of ns slices, nlev levels each, filled from VRAM by the measured
++ * layout (egm_cube_mip_* / egm_arr_mip_*, ati-evergreen-metal.h): level 0 of slice f at off + f * (h / ns) *
++ * pitch — the stack the level-0 view reads — and level l >= 1 of slice f at mip_off + lo[l] + f * sl[l],
++ * (lw >> l) x (lh >> l) texels, lp[l] bytes a row.  One texture per (surface, levels) like mip_view (same
++ * cache, the key's cube bit / array count apart); refilled per dirty write (mip_fresh). */
++static id<MTLTexture> slice_mip_view(EgMetal *m, const EgMetalSurface *s, uint32_t ns, char *why, size_t n)
+ {
+     MTLPixelFormat pf = fmt_of_surf(s);
+     NSUInteger bpp = bpp_of_pf(pf);
+@@ -771,13 +786,13 @@ static uint32_t mip_levels(EgMetal *m, const EgMetalSurface *s, uint64_t *lo, ui
+ 
+     if (!bpp || s->host || s->gram || s->hostbuf || !s->lw || !s->lh || !s->h ||
+         s->pitch < s->w * bpp || s->off + (uint64_t)s->pitch * s->h > m->vram_size) {
+-        snprintf(why, n, "cube mip texture %#" PRIx64 " fmt %d not copyable", s->off, s->fmt);
++        snprintf(why, n, "slice mip texture %#" PRIx64 " fmt %d not copyable", s->off, s->fmt);
+         return nil;
+     }
+     uint32_t l, f;
+     nlev = mip_levels(m, s, lo, lp, sl);
+     if (nlev < 2) {
+-        snprintf(why, n, "mip levels of cube %#" PRIx64 " outside VRAM", s->off);
++        snprintf(why, n, "mip levels of %#" PRIx64 " outside VRAM", s->off);
+         return nil;
+     }
+     NSString *k = mip_key(s, nlev);
+@@ -789,13 +804,13 @@ static uint32_t mip_levels(EgMetal *m, const EgMetalSurface *s, uint64_t *lo, ui
+         td.pixelFormat = pf;
+         td.width = s->lw;
+         td.height = s->lh;
+-        td.arrayLength = 6;
++        td.arrayLength = ns;
+         td.mipmapLevelCount = nlev;
+         td.usage = MTLTextureUsageShaderRead;
+         td.storageMode = MTLStorageModePrivate;
+         t = [m->dev newTextureWithDescriptor:td];
+         if (!t) {
+-            snprintf(why, n, "cube mip texture %ux%u x 6 x %u levels: newTexture failed", s->lw, s->lh, nlev);
++            snprintf(why, n, "slice mip texture %ux%u x %u x %u levels: newTexture failed", s->lw, s->lh, ns, nlev);
+             return nil;
+         }
+         if (m->miptex.count >= 64) {
+@@ -807,19 +822,19 @@ static uint32_t mip_levels(EgMetal *m, const EgMetalSurface *s, uint64_t *lo, ui
+         m->st_mip_reuse++;
+         return [t retain];
+     }
+-    uint32_t fs = s->h / 6 * s->pitch;        /* the level-0 face stride (h is the full stack) */
++    uint32_t fs = s->h / ns * s->pitch;       /* the level-0 slice stride (h is the full stack) */
+     id<MTLCommandBuffer> cb = cb_begin(m);    /* (ends any open pass) */
+     id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+     if (!atomic_load(&m->no_fence)) [be waitForFence:m->fence[m->nenc & 1]];
+-    for (f = 0; f < 6; f++) {
++    for (f = 0; f < ns; f++) {
+         [be copyFromBuffer:m->vram sourceOffset:s->off + (uint64_t)f * fs sourceBytesPerRow:s->pitch
+               sourceBytesPerImage:(NSUInteger)s->pitch * s->lh
+-                    sourceSize:MTLSizeMake(MIN(s->w, s->lw), MIN(s->h / 6, s->lh), 1)
++                    sourceSize:MTLSizeMake(MIN(s->w, s->lw), MIN(s->h / ns, s->lh), 1)
+                         toTexture:t destinationSlice:f destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+     }
+     for (l = 1; l < nlev; l++) {
+         uint32_t w = MAX(1u, s->lw >> l), h = MAX(1u, s->lh >> l);
+-        for (f = 0; f < 6; f++) {
++        for (f = 0; f < ns; f++) {
+             [be copyFromBuffer:m->vram sourceOffset:lo[l] + (uint64_t)f * sl[l] sourceBytesPerRow:lp[l]
+                   sourceBytesPerImage:(NSUInteger)lp[l] * h sourceSize:MTLSizeMake(w, h, 1)
+                             toTexture:t destinationSlice:f destinationLevel:l destinationOrigin:MTLOriginMake(0, 0, 0)];
+@@ -1669,7 +1684,14 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             imask |= d->cube[i] && d->tex[i].nlev > 1 ? 0x100000000ull << i : 0;   /* (a cube with its mip
+                                       levels: a texture2d_array, its own EG_SMPn below — the library must not
+                                       be shared with the same program sampling the cube at level 0 only) */
++            imask |= d->cube[i] && d->tex[i].nlev > 1 ? 0x100000000ull << i : 0;   /* (a cube with its mip
++                                      levels: a texture2d_array, its own EG_SMPn below — the library must not
++                                      be shared with the same program sampling the cube at level 0 only) */
++            imask |= d->tarr[i] && d->tex[i].nlev > 1 ? 0x200000000ull << i : 0;   /* (an array with its mip
++                                      levels: a texture2d_array, its own EG_SMPn below — likewise) */
+             imask |= d->tcmp[i] ? 0x1000000u << i : 0;  /* (SAMPLE_C slots: their own EG_SMCn, below) */
++            imask |= d->tarr[i] && d->tex[i].nlev < 2 ? 0x2000000u << i : 0;  /* (a level-0 array: the stacked
++                                      view, its own EG_SMPn / EG_SMCn, below) */
+         }
+         uint64_t volk = 0;      /* 3D textures (slots 0-2): depth and Z / Y modes are compiled into EG_SMPn; 60 bits,
+                                  * 20 per slot ([16] y mirror once, [17] z mirror once, [18] y MIRRORED_REPEAT,
+@@ -1719,6 +1741,19 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                 } else if (i < 3 && d->vol[i]) {
+                     [src appendFormat:@"#define EG_TEX%d texture2d<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_vol##m(t, s, c, d, v, f, %uu)\n",
+                                       i, i, d->vol[i] & 0xfffff];
++                } else if (d->tarr[i] && (imask & (0x200000000ull << i))) {
++                    /* an array with its mip levels: a texture2d_array (slice = layer, level = the guest's
++                     * level, the level-major layer layout — mip_view); the layer count is bound rows /
++                     * pad8(declared height) of the tdim the stub kept (d.w = the stacked rows) */
++                    [src appendFormat:@"#define EG_TEX%d texture2d_array<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_amarr##m(t, s, c, d, v, f)\n#define EG_SMC%d(t, s, c, d, m, v, f, r) egt_cmp(egt_amarr##m(t, s, c, d, v, f).x, r, tx[%d])\n",
++                                      i, i, i, 2 * i + 1];
++                } else if (d->tarr[i]) {
++                    /* a 1D/2D array texture: one 2D texture with its layers one under the other (egt_auv picks
++                     * the layer from the face argument — the coordinate's Z).  SAMPLE_C keeps its
++                     * after-the-sample compare (egt_cmp, the slot's tx flags): a multi-layer array is not a
++                     * tcmp depth2d_array (the tcmp gate in the stub) */
++                    [src appendFormat:@"#define EG_TEX%d texture2d<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_arr##m(t, s, c, d, v, f)\n#define EG_SMC%d(t, s, c, d, m, v, f, r) egt_cmp(egt_arr##m(t, s, c, d, v, f).x, r, tx[%d])\n",
++                                      i, i, i, 2 * i + 1];
+                 } else if (d->tcmp[i]) {
+                     [src appendFormat:@"#define EG_TEX%d depth2d<float>\n#define EG_SMC%d(t, s, c, d, m, v, f, r) egt_d##m(t, s, c, v, r)\n", i, i];
+                 }
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 322ee019a..b1b0183ae 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -1150,6 +1150,46 @@ static const char PRELUDE2[] =
+     "static float4 egt_f1(texture2d<float> t, sampler s, float2 c, uint4 d, float v) {\n"
+     "  return t.sample(s, c * float2(d.xy) / float2(d.zw), bias(v));\n"
+     "}\n"
++    /* a 1D/2D array texture as a 2D texture with its layers one under the other, pad8(height) rows apart
++     * (measured 2026-11-26: fbo-generatemipmap-array's 128x1x4 layers 0x1000 = 8 x 512 apart, its 128x128x4
++     * level-0 block 0x10000 = 4 x 64 KiB, maxlayers' 1x1x256 layers 0x100 = 8 x 32): d.xy the declared size,
++     * d.zw the bound one, so the layer count is d.w / pad8(d.y).  f is the layer index — the coordinate's Z
++     * component, RNDNE'd by the driver, clamped here to the layers that exist (the hardware's behaviour).
++     * The row coordinate stays half a texel inside its layer, so filtering never reads the next one; a wrapped
++     * T axis is clamped instead of wrapping inside the layer — the cube's approximation (egt_cuv).  A 1D
++     * array (height 1) pins the row at its single texel row whatever the driver put in the T component. */
++    "static float2 egt_auv(float2 c, uint4 d, float f) {\n"
++    "  float sr = ceil(float(d.y) / 8.0f) * 8.0f;\n"
++    "  float n = floor(float(d.w) / sr + 0.5f), h = float(d.y);\n"
++    "  float y = clamp(rint(f), 0.0f, n - 1.0f) * sr + clamp(c.y * h, 0.5f, h - 0.5f);\n"
++    "  return float2(c.x * float(d.x) / float(d.z), y / float(d.w));\n"
++    "}\n"
++    "static float4 egt_arr0(texture2d<float> t, sampler s, float2 c, uint4 d, float v, float f) {\n"
++    "  return t.sample(s, egt_auv(c, d, f), level(v));\n"
++    "}\n"
++    "static float4 egt_arr1(texture2d<float> t, sampler s, float2 c, uint4 d, float v, float f) {\n"
++    "  return t.sample(s, egt_auv(c, d, f), bias(v));\n"
++    "}\n"
++    /* the same array as a texture2d_array (the host binds it when the resource carries a mip chain: a slice a
++     * layer, a level a guest level — the level's rows never move, unlike the stack, whose layer stride the
++     * guest pads to the micro tile).  d.xy the declared size, d.w the STACKED rows (the stub keeps them), so
++     * the layer count is still d.w / pad8(d.y); the layer is clamped into it.  The row coordinate is clamped
++     * half a texel inside the layer, so filtering never leaves it (a wrapped axis is clamped — egt_auv's
++     * approximation). */
++    "static float4 egt_amarr0(texture2d_array<float> t, sampler s, float2 c, uint4 d, float v, float f) {\n"
++    "  float sr = ceil(float(d.y) / 8.0f) * 8.0f;\n"
++    "  float n = floor(float(d.w) / sr + 0.5f);\n"
++    "  float2 uv = float2(clamp(c.x * float(d.x), 0.5f, float(d.x) - 0.5f),\n"
++    "                     clamp(c.y * float(d.y), 0.5f, float(d.y) - 0.5f)) / float2(d.xy);\n"
++    "  return t.sample(s, uv, uint(clamp(rint(f), 0.0f, n - 1.0f)), level(v));\n"
++    "}\n"
++    "static float4 egt_amarr1(texture2d_array<float> t, sampler s, float2 c, uint4 d, float v, float f) {\n"
++    "  float sr = ceil(float(d.y) / 8.0f) * 8.0f;\n"
++    "  float n = floor(float(d.w) / sr + 0.5f);\n"
++    "  float2 uv = float2(clamp(c.x * float(d.x), 0.5f, float(d.x) - 0.5f),\n"
++    "                     clamp(c.y * float(d.y), 0.5f, float(d.y) - 0.5f)) / float2(d.xy);\n"
++    "  return t.sample(s, uv, uint(clamp(rint(f), 0.0f, n - 1.0f)), bias(v));\n"
++    "}\n"
+     /* CUBE: the GL cube-map face table (tc, sc, 2 * major axis, face 0..5 = +X -X +Y -Y +Z -Z) */
+     "static float4 egx_cube(float3 v) {\n"
+     "  float ax = fabs(v.x), ay = fabs(v.y), az = fabs(v.z);\n"
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index e7c4517ca..03c0a77aa 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -273,7 +273,7 @@ struct AtiEgStub {
+     struct { uint64_t off, len, gen; } wlog[256];
+     uint32_t nwlog;
+     uint64_t wgen, wfloor;
+-    struct { uint64_t off, mip, gen; uint32_t lw, lh, nlev, fmt, cube; } mipc[64];   /* last fill of each mip texture */
++    struct { uint64_t off, mip, gen; uint32_t lw, lh, nlev, fmt, cube, tarr; } mipc[64];   /* last fill of each mip texture */
+     uint32_t mipc_next;
+     uint32_t tex_log_seen[256];     /* hashes already logged */
+     bool no_in_place;               /* QOM "in-place" off: system-memory textures are gathered, never viewed in
+@@ -1781,15 +1781,17 @@ static void eg_cpu_scan_batch(AtiEgStub *s)
+  * its levels since: the draw samples the filled texture as it is.  Otherwise the fill is recorded as of now. */
+ static bool eg_mip_fresh(AtiEgStub *s, const EgMetalSurface *t, uint32_t bpp)
+ {
+-    uint64_t l0 = (uint64_t)t->pitch * t->h;      /* (a cube's level 0 is the whole 6-face stack) */
++    uint64_t l0 = (uint64_t)t->pitch * t->h;      /* (a cube's level 0 is the whole 6-face stack, an array's
++                                                   * the whole layer stack: pitch x stacked rows) */
+     uint64_t lm = t->cube ? egm_cube_mip_bytes(t->lw, t->lh, t->nlev, bpp)
+-                          : egm_mip_bytes(t->lw, t->lh, t->nlev, bpp);
++                          : t->tarr > 1 ? egm_arr_mip_bytes(t->lw, t->lh, t->nlev, bpp, t->tarr)
++                                        : egm_mip_bytes(t->lw, t->lh, t->nlev, bpp);
+     uint32_t i, n = ARRAY_SIZE(s->mipc);
+ 
+     for (i = 0; i < n; i++) {
+         if (s->mipc[i].off == t->off && s->mipc[i].mip == t->mip_off && s->mipc[i].lw == t->lw &&
+             s->mipc[i].lh == t->lh && s->mipc[i].nlev == t->nlev && s->mipc[i].fmt == (uint32_t)t->fmt &&
+-            s->mipc[i].cube == (uint32_t)!!t->cube) {
++            s->mipc[i].cube == (uint32_t)!!t->cube && s->mipc[i].tarr == t->tarr) {
+             break;
+         }
+     }
+@@ -1806,6 +1808,7 @@ static bool eg_mip_fresh(AtiEgStub *s, const EgMetalSurface *t, uint32_t bpp)
+         s->mipc[i].nlev = t->nlev;
+         s->mipc[i].fmt = t->fmt;
+         s->mipc[i].cube = !!t->cube;
++        s->mipc[i].tarr = t->tarr;
+     }
+     s->mipc[i].gen = s->wgen;
+     return false;
+@@ -4704,7 +4707,29 @@ have_programs:
+             md.unnorm[i] = pg->psb.tex_unnorm[i];
+             continue;
+         }
+-        if ((w[7] >> 30) != 2 || (w[0] & 7) > 3 || tf < 0 || ((cube || vol) && egm_is_int(tf)) ||
++        /* DIM 4 SQ_TEX_DIM_1D_ARRAY / 5 SQ_TEX_DIM_2D_ARRAY (evergreend.h:1246-7).  WORD1 TEX_DEPTH [26:14] is
++         * the LAST layer index (maxlayers' 1x1x256 resource: field 255), WORD5 BASE_ARRAY [16:4] / LAST_ARRAY
++         * [29:17] / LAST_LEVEL [3:0] the visible range and the mip chain.  The layer select is the coordinate's
++         * Z component — SAMPLE / SAMPLE_C src.z (r600d.h:3755-3760), which the driver RNDNE's (shadow2DArray's
++         * 0.5 folds to RNDNE 0.5 = 0). */
++        bool arr = (w[0] & 7) >= 4;
++        uint32_t layers = 0;
++        if (arr) {
++            layers = ((w[1] >> 14) & 0x1fff) + 1;
++            if (((w[5] >> 4) & 0x1fff) || ((w[5] >> 17) & 0x1fff) != layers - 1 ||
++                (layers > 1 && egm_is_int(tf))) {
++                /* a layer sub-range (BASE_ARRAY / LAST_ARRAY) or an integer multi-layer array: not modelled.
++                 * The old refusal for DIM 4/5 (2026-11-26) was "texture res %d: type 2 dim 4|5 format %#x
++                 * num 0" — this is the new frontier behind it.  Mip chains on arrays are taken since
++                 * fbo-generatemipmap-array (egm_arr_mip_bytes' layout). */
++                snprintf(why, sizeof(why), "texture res %d: type %u dim %u array %u layers (base %u last %u)",
++                         pg->psb.tex_res[i], w[7] >> 30, w[0] & 7, layers, (w[5] >> 4) & 0x1fff,
++                         (w[5] >> 17) & 0x1fff);
++                eg_refuse(s, why);
++                goto out;
++            }
++        }
++        if ((w[7] >> 30) != 2 || ((w[0] & 7) > 3 && !arr) || tf < 0 || ((cube || vol) && egm_is_int(tf)) ||
+             (vol && (i >= 3 || (bcf0 >= 0x31 && bcf0 <= 0x35)))) {   /* (3D: slots 0-2, not compressed) */
+             snprintf(why, sizeof(why), "texture res %d: type %u dim %u format %#x num %u", pg->psb.tex_res[i],
+                      w[7] >> 30, w[0] & 7, w[7] & 0x3f, (w[4] >> 8) & 3);
+@@ -4715,8 +4740,11 @@ have_programs:
+          * texel compared before the filter — PCF) when the resource is a plain 32-bit float 2D texture with
+          * no mip chain; anything else keeps the compare after the sample (the shader's default EG_SMCn,
+          * exact for point sampling only).  Depth-format textures are FMT_32_FLOAT (0x0e) with the driver's
+-         * depth upload (glfeat shadow_compare); cube / 3D / unnormalised slots do not specialise. */
+-        md.tcmp[i] = pg->psb.tex_cmp[i] && tf == EGM_R32F && !cube && !vol && !pg->psb.tex_unnorm[i];
++         * depth upload (glfeat shadow_compare); cube / 3D / unnormalised slots do not specialise.  A
++         * multi-layer array does not either (a depth2d_array view with a slice select would be needed); its
++         * compare runs after the sample like the default. */
++        md.tcmp[i] = pg->psb.tex_cmp[i] && tf == EGM_R32F && !cube && !vol && !(arr && layers > 1) &&
++                     !pg->psb.tex_unnorm[i];
+         int64_t to = eg_vram_off(s, (uint64_t)w[2] << 8);
+         md.tex[i].fmt = tf;
+         md.tex[i].pitch = (((w[0] >> 6) & 0xfff) + 1) * 8 * tb;
+@@ -4847,6 +4875,20 @@ have_programs:
+             md.tex[i].h = rows;
+             md.tex[i].cube = 1;
+         }
++        if (arr && layers > 1) {
++            /* the layers sit one under the other, pad8(height) rows apart — the same rule the cube's
++             * level-0 faces follow (measured 2026-11-26: fbo-generatemipmap-array's 128x1x4 layers 0x1000 =
++             * 8 x 512 apart — its glFramebufferTextureLayer renders target 0000dde000 / 0000ddf000 —, its
++             * 128x128x4 level-0 block 0x10000 = 4 x 64 KiB before the mip chain, maxlayers' 1x1x256 layers
++             * 0x100 = 8 x 32: the layer colour cycle in the TEXA capture blob).  One layer stays unpadded:
++             * the layer select (the coordinate's Z) is ignored by the plain 2D sample, so the padding rows
++             * are never read.  tdim[1] keeps the declared height (the MSL's egt_auv derives the layer count
++             * as bound rows / pad8(declared height) and clamps the layer into it). */
++            md.tarr[i] = layers;
++            md.tex[i].tarr = layers;
++            rows = layers * eg_cube_rows(s, w, md.tex[i].h);
++            md.tex[i].h = rows;
++        }
+         md.vol[i] = 0;
+         if (vol) {
+             /* WORD1 TEX_DEPTH [26:14] (evergreend.h S_030004_TEX_DEPTH); slices padded like cube faces.  Sampler
+@@ -4987,7 +5029,7 @@ have_programs:
+         if (qatomic_read(&s->mips) && (w[4] >> 28) <= (w[5] & 0xf) && (w[5] & 0xf) && ((md.samp[i] >> 15) & 3) &&
+             !md.tcmp[i] &&
+             !md.tex[i].host && !md.tex[i].gram && !md.tex[i].hostbuf &&
+-            (cube ? !cut : (md.tdim[i][2] == md.tdim[i][0] && md.tdim[i][3] == md.tdim[i][1]))) {
++            (cube || md.tex[i].tarr > 1 ? !cut : (md.tdim[i][2] == md.tdim[i][0] && md.tdim[i][3] == md.tdim[i][1]))) {
+             /* (not cut to fewer rows: a cube's stack is 6 x pad8(face height) rows, never the face height) */
+             int64_t mo = eg_vram_off(s, (uint64_t)w[3] << 8);
+             if (mo >= 0) {
+@@ -5001,12 +5043,17 @@ have_programs:
+                      * d.zw is the FACE size, not the stack: egm_cube_mip_bytes is the measured chain layout */
+                     md.tdim[i][3] = md.tex[i].lh;
+                 }
++                /* (an array keeps d.w = the stacked rows: the MSL's egt_amarr derives the layer count from it
++                 * and the layer's own height from d.y — the host binds a texture2d_array, tarr slices) */
+                 if (qatomic_read(&s->dirty_log)) {
+                     eg_cpu_scan_batch(s);
+                 }
+                 md.tex[i].mip_fresh = eg_mip_fresh(s, &md.tex[i], tb);
+                 uint64_t ml = cube ? egm_cube_mip_bytes(md.tex[i].lw, md.tex[i].lh, md.tex[i].nlev, tb)
+-                                   : egm_mip_bytes(md.tex[i].lw, md.tex[i].lh, md.tex[i].nlev, tb);
++                                   : md.tex[i].tarr > 1
++                                       ? egm_arr_mip_bytes(md.tex[i].lw, md.tex[i].lh, md.tex[i].nlev, tb,
++                                                           md.tex[i].tarr)
++                                       : egm_mip_bytes(md.tex[i].lw, md.tex[i].lh, md.tex[i].nlev, tb);
+                 eg_cap_mem(s, "TEXR", (uint64_t)w[3] << 8, ml, false);
+                 eg_grade_in(s, 'm', (uint64_t)w[3] << 8, ml);
+             }

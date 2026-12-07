@@ -1,0 +1,55 @@
+From: startergo
+Subject: [PATCH] ati-evergreen-metal: a depth/stencil clear retargets the per-draw plane cache
+
+5dfafdd4f ("a clear's DB_DEPTH_SIZE no longer resizes the planes") added a per-draw cache of the current depth and
+stencil planes (m->ds_key / ds_depth / ds_stencil) and ds_ensure(). The draw path revalidates the cache when the
+depth buffer changes; ds_ensure() returned early whenever planes already existed at the clear's zkey, without
+pointing the cache at them. A clear after a draw to another depth buffer therefore filled the previous buffer's
+planes, and the cleared buffer kept stale contents: stencil read 0 instead of the cleared 1, every fragment failed
+the depth test (the readback showed the test's clear colour 0.501961), and a freshly uploaded depth texture's
+plane was wiped to 1.0 (shadow2D returned 1.0 instead of 0.25). VRAM addresses of depth buffers repeat across guest processes, so the failure depended on test
+order. ds_ensure() now always retargets the cache to the clear's zkey.
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870), 20 piglit-2012 tests that pass on the real HD 5770:
+non-pass 0 of 20 at 8184732eb, 1 at 78487cdc4 (5dfafdd4f's parent; an unrelated float readback), 4 at 5dfafdd4f with
+a cache-mismatch instrument firing only on the failing clears, 6-7 before this change, 0 after (two runs). Two
+glfeat cases (ds_clear_retarget_fbo, ds_clear_retarget_win) fail before and pass after. glfeat 149 pass / 1 known
+fail.
+
+---
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 823178ac6..8043862ad 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -1058,11 +1058,30 @@ static void plane_overlap(EgMetal *m, id<MTLTexture> old, id<MTLTexture> t)
+  * code ignored it, and honouring it oscillates the textures between two sizes every frame (clear 512x512,
+  * draw 128x128), a create plus a clear plus two blits per flip, which cost a fifth of glmark texture's FPS
+  * (measured 2026-11-22)).  The planes' size follows the draws (ds_planes below). */
++/* the per-key guarantee for clears: a clear (like every draw) must act on the surface its registers name,
++ * but unlike a draw it does not go through ds_planes' revalidation — so refresh the cache from the
++ * dictionaries when the planes already exist.  5dfafdd4f's early return left the cache at whatever the
++ * last draw bound, and eg_metal_clear_depth cleared THAT base's planes: piglit rows that pass solo and
++ * fail in sequence (2026-11-21 sweep -> 2026-11-25 sweep, 20 rows: depthstencil-default_fb-clear's stencil
++ * 0,0,0, hiz-depth-test-fbo-d24s8's flat 0.501961 — no fragment passed the stale depth test —,
++ * fbo-*-GL_DEPTH32F_STENCIL8-clear, glsl1-shadow2D's 1.0 — the misdirected clear wiped the freshly
++ * uploaded depth texture's plane to 1.0) and the EGD_DSREG instrument lines "clear zkey X lands on cache
++ * ds_key Y" 1:1 with every failure.  No resize, no create: DB_DEPTH_SIZE no longer resizes the planes
++ * (the FPS gate of 5dfafdd4f) — this only retargets. */
+ static void ds_ensure(EgMetal *m, uint64_t key, uint32_t w, uint32_t h, uint32_t samples)
+ {
+     NSString *k = [NSString stringWithFormat:@"%07llx/%u", (unsigned long long)key, samples];
++    id<MTLTexture> nd = [m->ztex objectForKey:k], ns = [m->stex objectForKey:k];
+ 
+-    if ([m->ztex objectForKey:k] && [m->stex objectForKey:k]) {
++    if (nd && ns) {
++        if (m->ds_key != key || m->ds_depth != nd || m->ds_stencil != ns) {
++            [m->ds_depth release];
++            [m->ds_stencil release];
++            m->ds_depth = [nd retain];
++            m->ds_stencil = [ns retain];
++            m->ds_key = key;
++            m->ds_samples = samples;
++        }
+         return;
+     }
+     ds_planes(m, key, w, h, samples);       /* creates both (nothing to preserve) */

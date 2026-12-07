@@ -1,0 +1,122 @@
+diff --git a/ui/egl-headless.c b/ui/egl-headless.c
+index ef5cc02dc..da6454290 100644
+--- a/ui/egl-headless.c
++++ b/ui/egl-headless.c
+@@ -150,6 +150,16 @@ static void egl_scanout_flush(DisplayChangeListener *dcl,
+     }
+     assert(surface_format(edpy->ds) == PIXMAN_x8r8g8b8);
+ 
++    /* benchmarking: QEMU_EGL_HEADLESS_NO_READBACK=1 skips the blit and the
++     * readback into the 2D surface, so no present cost is paid at all. */
++    static int no_readback = -1;
++    if (no_readback < 0) {
++        no_readback = getenv("QEMU_EGL_HEADLESS_NO_READBACK") != NULL;
++    }
++    if (no_readback) {
++        return;
++    }
++
+     if (edpy->cursor_fb.texture) {
+         /* have cursor -> render using textures */
+         egl_texture_blit(edpy->gls, &edpy->blit_fb, &edpy->guest_fb,
+diff --git a/ui/egl-helpers.c b/ui/egl-helpers.c
+index 231a500e5..5cbb00ee8 100644
+--- a/ui/egl-helpers.c
++++ b/ui/egl-helpers.c
+@@ -561,6 +561,63 @@ int qemu_egl_init_dpy_cocoa(DisplayGLMode mode)
+     return 0;
+ }
+ 
++#ifdef CONFIG_DARWIN
++/*
++ * egl-headless on macOS: there is no GBM render node.  Use the surfaceless
++ * platform when the EGL library offers it (Mesa), otherwise the default
++ * display (ANGLE).  A surfaceless display has no window configs, so the
++ * config is chosen without a surface type.
++ */
++static int qemu_egl_init_dpy_darwin_headless(DisplayGLMode mode)
++{
++    static const EGLint conf_att_core[] = {
++        EGL_SURFACE_TYPE, EGL_DONT_CARE,
++        EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
++        EGL_RED_SIZE, 5, EGL_GREEN_SIZE, 5, EGL_BLUE_SIZE, 5,
++        EGL_NONE,
++    };
++    static const EGLint conf_att_gles[] = {
++        EGL_SURFACE_TYPE, EGL_DONT_CARE,
++        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
++        EGL_RED_SIZE, 5, EGL_GREEN_SIZE, 5, EGL_BLUE_SIZE, 5,
++        EGL_NONE,
++    };
++    bool gles = (mode == DISPLAY_GL_MODE_ES);
++    EGLDisplay dpy = EGL_NO_DISPLAY;
++    EGLint major, minor, n;
++
++    if (epoxy_has_egl_extension(EGL_NO_DISPLAY, "EGL_MESA_platform_surfaceless")) {
++        dpy = eglGetPlatformDisplayEXT(EGL_PLATFORM_SURFACELESS_MESA,
++                                       EGL_DEFAULT_DISPLAY, NULL);
++    }
++    if (dpy == EGL_NO_DISPLAY) {
++        dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
++    }
++    if (dpy == EGL_NO_DISPLAY) {
++        error_report("egl: no display");
++        return -1;
++    }
++    qemu_egl_display = dpy;
++    if (!eglInitialize(dpy, &major, &minor)) {
++        error_report("egl: eglInitialize failed");
++        return -1;
++    }
++    if (!eglBindAPI(gles ? EGL_OPENGL_ES_API : EGL_OPENGL_API)) {
++        error_report("egl: eglBindAPI failed (%s mode)", gles ? "gles" : "core");
++        return -1;
++    }
++    if (!eglChooseConfig(dpy, gles ? conf_att_gles : conf_att_core,
++                         &qemu_egl_config, 1, &n) || n != 1) {
++        error_report("egl: eglChooseConfig failed (%s mode)", gles ? "gles" : "core");
++        return -1;
++    }
++    qemu_egl_mode = gles ? DISPLAY_GL_MODE_ES : DISPLAY_GL_MODE_CORE;
++    info_report("egl-headless: EGL %d.%d, vendor '%s'", major, minor,
++                eglQueryString(dpy, EGL_VENDOR));
++    return 0;
++}
++#endif
++
+ #if defined(CONFIG_X11) || defined(CONFIG_GBM) || defined(WIN32)
+ 
+ /*
+@@ -737,6 +794,17 @@ bool egl_init(const char *rendernode, DisplayGLMode mode, Error **errp)
+         error_setg(errp, "egl: egl_init_ctx failed");
+         return false;
+     }
++#elif defined(CONFIG_DARWIN)
++    (void)rendernode;
++    if (qemu_egl_init_dpy_darwin_headless(mode) < 0) {
++        error_setg(errp, "egl: init failed");
++        return false;
++    }
++    qemu_egl_rn_ctx = qemu_egl_init_ctx();
++    if (!qemu_egl_rn_ctx) {
++        error_setg(errp, "egl: egl_init_ctx failed");
++        return false;
++    }
+ #elif defined(CONFIG_GBM)
+     if (egl_rendernode_init(rendernode, mode) < 0) {
+         error_setg(errp, "egl: render node init failed");
+diff --git a/ui/meson.build b/ui/meson.build
+index 10eea7e1d..7b0a95852 100644
+--- a/ui/meson.build
++++ b/ui/meson.build
+@@ -72,6 +72,10 @@ if opengl.found()
+   egl_headless_ss = ss.source_set()
+   egl_headless_ss.add(when: [egl, opengl, gbm, pixman],
+                       if_true: files('egl-headless.c'))
++  if host_os == 'darwin'
++    # no GBM on macOS: egl_init() opens a surfaceless/default EGL display
++    egl_headless_ss.add(when: [egl, opengl, pixman], if_true: files('egl-headless.c'))
++  endif
+   ui_modules += {'egl-headless' : egl_headless_ss}
+ endif
+ 

@@ -1,0 +1,463 @@
+From: startergo
+Subject: [PATCH] ati-evergreen: more texture formats and their upload draws (16_16, float, BC4/BC5, packed float, float readback)
+
+Apple's 10.6.8 ATI driver samples these formats as texture resources and fills them with upload copy draws that render
+into the same format; the device refused both sides (the texture drew flat grey). Each format is now accepted on both:
+
+- FMT_16_16 (RG16, LUMINANCE*_ALPHA* de-packs): resource MTLPixelFormatRG16Unorm; upload COLOR_16_16 swap STD / ALT.
+- Float 1/2-channel (R/L/I/A16F, A32F, RG/LA16F, RG/LA32F): FMT_16_FLOAT, FMT_16_16_FLOAT, FMT_32_32_FLOAT resources
+  and their float colour targets (NUMBER_FLOAT stagings, COLOR_32_FLOAT swap 3 for the alpha-only upload).
+- BC4 / BC5 (RGTC1/2, signed, ATI 3Dc / LATC): decoded like BC1-3, the 3Dc / LATC2 block order (A, L) and the
+  compressed branch's border colour through the channel map.
+- FMT_10_11_11_FLOAT and FMT_5_9_9_9_SHAREDEXP (R11F_G11F_B10F, RGB9_E5): Metal RG11B10Float / RGB9E5Float.
+- COLOR_32_32_32_32_FLOAT COMP_SWAP ALT: the float FBO readback extract (BGRA storage).
+- FMT_10_10_10_2: the resource and the upload target are accepted, but the upload writes the wrong word layout (the
+  real card keeps the 2-bit channel in the low bits; Metal has no such format). Known open; the glfeat case
+  tex_rgb10_a2 fails on purpose until a render-to-staging pack route exists.
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870): piglit-2012 texwrap tests that pass on the real HD 5770,
+21 -> 63 of 71; also fbo-rg-GL_RG16, ARB_texture_float fbo-blending-formats and texture-float-formats, ARB_texture_rg
+fbo-blending-formats-float, fbo-alphatest-formats(-float). Five glfeat cases (tex_rg16_la, tex_float16_family,
+tex_rgtc_3dc, tex_rgb10_a2, tex_r11f_9e5) fail on the previous build; four pass with this change. glfeat 161 cases =
+159 pass / 2 fail (point_smooth_stipple, tex_rgb10_a2), stable across a full depth/stencil piglit sweep.
+
+---
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index 8e6ca76f0..e1568a8ab 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -19,7 +19,8 @@
+ typedef struct EgMetal EgMetal;
+ 
+ enum { EGM_BGRA8, EGM_RGBA8, EGM_R16, EGM_R8, EGM_RG8, EGM_B5G6R5, EGM_R32F, EGM_RGBA32F, EGM_R32UI, EGM_RGBA32UI, EGM_R8UI,
+-       EGM_RGBA16F, EGM_BGR5A1, EGM_ABGR4, EGM_A1BGR5, EGM_RGBA16,
++       EGM_RGBA16F, EGM_BGR5A1, EGM_ABGR4, EGM_A1BGR5, EGM_RGBA16, EGM_RG16, EGM_R16F, EGM_RG16F, EGM_RG32F,
++       EGM_RGB10A2, EGM_RG11B10F, EGM_RGB9E5F,
+        EGM_NONE /* no colour output (depth-only draw): a private dummy target, nothing written */ };
+ 
+ /* integer formats: read and written as raw bits (no conversion, no blending) */
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 2add0b3a9..dba5d9cbd 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -146,6 +146,13 @@ static MTLPixelFormat fmt_of(int f)
+     case EGM_RGBA32UI: return MTLPixelFormatRGBA32Uint;
+     case EGM_R8UI: return MTLPixelFormatR8Uint;
+     case EGM_RGBA16F: return MTLPixelFormatRGBA16Float;
++    case EGM_RG16: return MTLPixelFormatRG16Unorm;
++    case EGM_R16F: return MTLPixelFormatR16Float;
++    case EGM_RG16F: return MTLPixelFormatRG16Float;
++    case EGM_RG32F: return MTLPixelFormatRG32Float;
++    case EGM_RGB10A2: return MTLPixelFormatRGB10A2Unorm;
++    case EGM_RG11B10F: return MTLPixelFormatRG11B10Float;
++    case EGM_RGB9E5F: return MTLPixelFormatRGB9E5Float;
+     case EGM_NONE: return MTLPixelFormatR8Unorm;
+     }
+     return MTLPixelFormatInvalid;
+@@ -452,6 +459,11 @@ static NSUInteger bpp_of_pf(MTLPixelFormat pf)
+     case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB: return 4;
+     case MTLPixelFormatR16Unorm: case MTLPixelFormatRG8Unorm: case MTLPixelFormatB5G6R5Unorm:
+     case MTLPixelFormatBGR5A1Unorm: case MTLPixelFormatABGR4Unorm: case MTLPixelFormatA1BGR5Unorm: return 2;
++    case MTLPixelFormatRG16Unorm: return 4;
++    case MTLPixelFormatR16Float: return 2;
++    case MTLPixelFormatRG16Float: return 4;
++    case MTLPixelFormatRG32Float: return 8;
++    case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatRG11B10Float: case MTLPixelFormatRGB9E5Float: return 4;
+     case MTLPixelFormatR8Unorm: case MTLPixelFormatR8Uint: return 1;
+     default: return 0;      /* unknown: keep the replaceRegion path */
+     }
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index ab6c47384..e7c4517ca 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -1854,6 +1854,34 @@ static uint32_t egm_packed16_sel(int f, uint32_t sel)
+  * c0 <= c1 has a 3-colour mode whose index 3 is transparent black; BC2 has 4-bit alpha, BC3 two 8-bit alpha
+  * endpoints and 3-bit indices.
+  */
++/* The border colour the driver keeps in TD_PS_SAMPLERn_BORDER_RED..ALPHA (or the type constants of
++ * SQ_TEX_SAMPLER_WORD0 BORDER_COLOR_TYPE) is the GL RGBA border, and the hardware samples it as a
++ * texel of the texture's format: it goes through the same DST_SEL (GL_ALPHA -> (1,1,1,bc.a),
++ * GL_LUMINANCE_ALPHA -> (L,L,L,A) with L = bc.r, a 4:4:4:4 storage unswizzles).  The blend runs in
++ * the Metal texture's component space (egt_bc mixes the raw sample, tsw4 maps after the blend), so
++ * the border is inverted through the sel: output j takes component tsw[j] (4 = 0, 5 = 1, never a
++ * storage channel); a replicated component (L / I: several j on one channel) takes the border's R,
++ * so j descends and j = 0 writes last.  Without this the permuted borders of the 2026-11-26
++ * texclamp cluster B: piglit texwrap-*-bordercolor (255,255,255,26), (26,26,26,229),
++ * (229,128,204,26) where (255,255,255,204), (26,26,26,204), (26,229,128,204) belong — and, for the
++ * compressed BC4/BC5 textures of 2026-11-26, the 3DC border (229,229,229,26) where (26,26,26,204)
++ * belongs: the compressed branch of the resource decode continues before this point, so it calls
++ * this too (the identity DST_SEL of the BC1-3 RGBA textures hid that). */
++static void eg_border_invert(float tx[4], const uint32_t tsw[4])
++{
++    if (tsw[0] == 4 && tsw[1] == 4 && tsw[2] == 4 && tsw[3] == 4) {
++        return;
++    }
++    float bc[4];
++    memcpy(bc, tx, sizeof(bc));
++    memset(tx, 0, sizeof(float) * 4);
++    for (int j = 3; j >= 0; j--) {
++        if (tsw[j] < 4) {
++            tx[tsw[j]] = bc[j];
++        }
++    }
++}
++
+ static void eg_bc_rgb(const uint8_t *b, bool four, uint8_t pal[4][4])
+ {
+     uint16_t c[2] = { lduw_le_p(b), lduw_le_p(b + 2) };
+@@ -1877,13 +1905,115 @@ static void eg_bc_rgb(const uint8_t *b, bool four, uint8_t pal[4][4])
+ }
+ 
+ /* blocks [bw x bh] at src, a row of blocks every `bpitch` bytes; fmt 0x31 BC1, 0x32 BC2, 0x33 BC3 */
++/* float -> IEEE 754 binary16 (round-to-nearest-even), for the signed BC4/BC5 decode (RGBA16F): the
++ * values are the 889ths of the RGTC interpolation, not binary rationals, so the rounding matters at the
++ * half's 11-bit significand.  |v| <= 1 in every use here. */
++static uint16_t eg_f16(float v)
++{
++    uint32_t x;
++    memcpy(&x, &v, 4);
++    uint32_t sign = (x >> 16) & 0x8000u, m = x & 0x7fffffu;
++    uint32_t e = (x >> 23) & 0xff;
++    if (e == 0xff) {
++        return (uint16_t)(sign | 0x7c00u | (m ? 1 : 0));    /* inf / nan */
++    }
++    if (e == 0) {
++        return (uint16_t)sign;                              /* a float denormal rounds to zero here */
++    }
++    int32_t he = (int32_t)e - 127 + 15;
++    if (he >= 0x1f) {
++        return (uint16_t)(sign | 0x7c00u);                  /* overflow (not reachable: |v| <= 1) */
++    }
++    if (he <= 0) {
++        m |= 0x800000u;                                     /* a half denormal: round the 24-bit mantissa */
++        uint32_t shift = 14 - he;
++        uint32_t half = m >> shift, rem = m & ((1u << shift) - 1);
++        if (rem > (1u << (shift - 1)) || (rem == (1u << (shift - 1)) && (half & 1))) {
++            half++;
++        }
++        return (uint16_t)(sign | (half & 0x3ffu));
++    }
++    uint32_t half = m >> 13, rem = m & 0x1fffu;
++    if (rem > 0x1000u || (rem == 0x1000u && (half & 1))) {
++        half++;
++        if (half == 0x400u) {
++            half = 0;
++            he++;
++        }
++    }
++    return (uint16_t)(sign | ((uint32_t)he << 10) | half);
++}
++
++/* one BC4/RGTC channel (8 bytes: two endpoints and 16 3-bit codes), the DXT5-alpha interpolation
++ * (Mesa util/texcompress_rgtc_tmp.h fetch_texel_rgtc: code 0/1 the endpoints, codes 2..7
++ * (a0*(8-k) + a1*(k-1))/7 or /(5) and the 0/255 - or -128/127 signed - specials).  Unsigned decodes
++ * to unorm8 bytes; signed (WORD4 FORMAT_COMP_X/Y) to floats in [-1, 1] = c/127 (the RGTC spec; code 6
++ * is -1, code 7 +1). */
++static void eg_bc_rg(const uint8_t *p, bool sgn, uint8_t out8[16], float outf[16])
++{
++    uint64_t ai = ldq_le_p(p) >> 16;
++    if (!sgn) {
++        uint8_t a0 = p[0], a1 = p[1], av[8];
++        av[0] = a0; av[1] = a1;
++        for (int k = 2; k < 8; k++) {
++            av[k] = a0 > a1 ? ((8 - k) * a0 + (k - 1) * a1) / 7 :
++                    k < 6 ? ((6 - k) * a0 + (k - 1) * a1) / 5 : (k == 6 ? 0 : 255);
++        }
++        for (int i = 0; i < 16; i++) {
++            out8[i] = av[(ai >> (3 * i)) & 7];
++        }
++    } else {
++        int s0 = (int8_t)p[0], s1 = (int8_t)p[1];
++        float av[8];
++        av[0] = s0 / 127.0f; av[1] = s1 / 127.0f;
++        for (int k = 2; k < 8; k++) {
++            av[k] = s0 > s1 ? ((8 - k) * s0 + (k - 1) * s1) / 7.0f / 127.0f :
++                    k < 6 ? ((6 - k) * s0 + (k - 1) * s1) / 5.0f / 127.0f : (k == 6 ? -1.0f : 1.0f);
++        }
++        for (int i = 0; i < 16; i++) {
++            outf[i] = av[(ai >> (3 * i)) & 7];
++        }
++    }
++}
++
+ static void eg_bc_decode(int fmt, const uint8_t *src, uint32_t bpitch, uint32_t w, uint32_t h, uint8_t *dst,
+-                         uint32_t dpitch)
++                         uint32_t dpitch, bool sgn)
+ {
+-    uint32_t bs = fmt == 0x31 ? 8 : 16;
++    uint32_t bs = (fmt == 0x31 || fmt == 0x34) ? 8 : 16;
+     for (uint32_t by = 0; by < (h + 3) / 4; by++) {
+         for (uint32_t bx = 0; bx < (w + 3) / 4; bx++) {
+             const uint8_t *b = src + (size_t)by * bpitch + (size_t)bx * bs, *cb = fmt == 0x31 ? b : b + 8;
++            if (fmt == 0x34 || fmt == 0x35) {
++                /* BC4 / BC5 (RGTC; ATI 3Dc / LATC): one or two 8-byte channels per block.  GL RGTC1/2
++                 * sample (r, 0, 0, 1) / (r, g, 0, 1) — the driver's DST_SEL picks from these four; the
++                 * luminance(-alpha) views (COMPRESSED_LUMINANCE_ALPHA, 3DC) use the same storage. */
++                uint8_t v8[2][16];
++                float vf[2][16];
++                int nch = fmt == 0x35 ? 2 : 1;
++                for (int c = 0; c < nch; c++) {
++                    eg_bc_rg(b + 8 * c, sgn, v8[c], vf[c]);
++                }
++                for (int p = 0; p < 16; p++) {
++                    uint32_t x = bx * 4 + (p & 3), y = by * 4 + (p >> 2);
++                    if (x >= w || y >= h) {
++                        continue;
++                    }
++                    if (sgn) {
++                        uint16_t *o = (uint16_t *)(dst + (size_t)y * dpitch + x * 8);
++                        o[0] = eg_f16(vf[0][p]);
++                        o[1] = nch > 1 ? eg_f16(vf[1][p]) : 0;
++                        o[2] = 0;
++                        o[3] = 0x3c00;                       /* 1.0h: alpha, if the DST_SEL reads it */
++                    } else {
++                        uint8_t *o = dst + (size_t)y * dpitch + x * 4;
++                        o[0] = v8[0][p];
++                        o[1] = nch > 1 ? v8[1][p] : 0;
++                        o[2] = 0;
++                        o[3] = 255;
++                    }
++                }
++                continue;
++            }
+             uint8_t pal[4][4], a[16];
+             eg_bc_rgb(cb, fmt != 0x31, pal);
+             uint32_t idx = ldl_le_p(cb + 4);
+@@ -1896,16 +2026,8 @@ static void eg_bc_decode(int fmt, const uint8_t *src, uint32_t bpitch, uint32_t
+                     a[p] = ((ab >> (4 * p)) & 15) * 17;
+                 }
+             } else if (fmt == 0x33) {
+-                uint8_t a0 = b[0], a1 = b[1], av[8];
+-                uint64_t ai = ldq_le_p(b) >> 16;
+-                av[0] = a0; av[1] = a1;
+-                for (int k = 2; k < 8; k++) {
+-                    av[k] = a0 > a1 ? ((8 - k) * a0 + (k - 1) * a1) / 7 :
+-                            k < 6 ? ((6 - k) * a0 + (k - 1) * a1) / 5 : (k == 6 ? 0 : 255);
+-                }
+-                for (int p = 0; p < 16; p++) {
+-                    a[p] = av[(ai >> (3 * p)) & 7];
+-                }
++                float dummy[16];
++                eg_bc_rg(b, false, a, dummy);
+             }
+             for (int p = 0; p < 16; p++) {
+                 uint32_t x = bx * 4 + (p & 3), y = by * 4 + (p >> 2);
+@@ -1995,15 +2117,31 @@ static int eg_tex_fmt(uint32_t f, uint32_t num, uint32_t *bpp)
+     case 0x0e: *bpp = 4; return EGM_R32F;       /* FMT_32_FLOAT (also a DEPTH_COMPONENT texture's storage) */
+     case 0x20: *bpp = 8; return EGM_RGBA16F;    /* FMT_16_16_16_16_FLOAT: WindowServer's desktop-picture importer */
+     case 0x23: *bpp = 16; return EGM_RGBA32F;   /* FMT_32_32_32_32_FLOAT */
++    case 0x06: *bpp = 2; return EGM_R16F;       /* FMT_16_FLOAT: R16F / L16F / I16F / A16F (num 0 as measured,
++                                                 * 2026-11-25 refusal window) */
++    case 0x10: *bpp = 4; return EGM_RG16F;      /* FMT_16_16_FLOAT: RG16F, the LUMINANCE_ALPHA16F de-pack */
++    case 0x1e: *bpp = 8; return EGM_RG32F;      /* FMT_32_32_FLOAT: RG32F, the LUMINANCE_ALPHA32F de-pack */
++    case 0x16: *bpp = 4; return EGM_RG11B10F;   /* FMT_10_11_11_FLOAT = R11G11B10 (Mesa r600_state_common.c:2957:
++                                                 * X the low 11 bits = Metal r) */
++    case 0x2b: *bpp = 4; return EGM_RGB9E5F;    /* FMT_5_9_9_9_SHAREDEXP = R9G9B9E5 (r600_state_common.c:2954) */
+     }
+     if (num != 0) {
+         return -1;
+     }
+     switch (f) {        /* SQ_TEX_RESOURCE_WORD7 DATA_FORMAT (r600 FMT_*) */
+     case 0x1a: *bpp = 4; return EGM_RGBA8;      /* byte order x, y, z, w: DST_SEL picks the channels */
++    case 0x1b: *bpp = 4; return EGM_RGB10A2;    /* FMT_10_10_10_2: X 10 bits low = Metal r (RGB10, RGB10_A2) */
++    case 0x34: case 0x35: *bpp = 4; return EGM_RGBA8;   /* BC4 / BC5 (RGTC, ATI's 3Dc / LATC): decoded on
++                                                          * the CPU like BC1-3 (eg_bc_decode); the SIGNED
++                                                          * variants (WORD4 FORMAT_COMP_X/Y) decode to
++                                                          * RGBA16F there instead — see the compressed branch */
+     case 0x05: *bpp = 2; return EGM_R16;
+     case 0x01: *bpp = 1; return EGM_R8;
+     case 0x07: *bpp = 2; return EGM_RG8;
++    case 0x0f: *bpp = 4; return EGM_RG16;      /* FMT_16_16: X the low word (Metal r), Y the high (g); GL_RG16
++                                                 * and the driver's LUMINANCE*n_ALPHA*n de-packs (measured
++                                                 * 2026-11-25: resource words with NUM_FORMAT_ALL 0, the
++                                                 * upload draws below) */
+     case 0x08: *bpp = 2; return EGM_B5G6R5;     /* FMT_5_6_5 */
+     case 0x0a: *bpp = 2; return EGM_BGR5A1;     /* FMT_1_5_5_5 */
+     case 0x0b: *bpp = 2; return EGM_ABGR4;      /* FMT_4_4_4_4 */
+@@ -2669,6 +2807,9 @@ static int eg_cb_format(uint32_t info, uint32_t osw[4], uint32_t *bpp, char *why
+     int f = -1;
+ 
+     osw[0] = 0; osw[1] = 1; osw[2] = 2; osw[3] = 3;
++    /* 2-channel COMP_SWAP (Mesa r600_texture.c r600_translate_colorswap): STD (X,Y), ALT (X__Y: the second
++     * channel from the export's W), STD_REV (Y,X), ALT_REV (W,X) */
++    static const uint32_t sw88[4][4] = { { 0, 1, 2, 3 }, { 0, 3, 2, 3 }, { 1, 0, 2, 3 }, { 3, 0, 2, 3 } };
+     if (fmt == 0x1a) {
+         /* COMP_SWAP: 0 STD (bytes R,G,B,A), 1 ALT (B,G,R,A), 2 STD_REV (A,B,G,R), 3 ALT_REV (A,R,G,B) */
+         static const uint32_t rev[2][4] = { { 3, 2, 1, 0 }, { 3, 0, 1, 2 } };
+@@ -2689,9 +2830,68 @@ static int eg_cb_format(uint32_t info, uint32_t osw[4], uint32_t *bpp, char *why
+         f = EGM_R16;
+         osw[0] = 3;
+         *bpp = 2;
++    } else if (fmt == 0x0f && num == 0 && (swap == 0 || swap == 1)) {
++        /* COLOR_16_16: the texture's own storage (GL_RG16's, the driver's LUMINANCE*n_ALPHA*n de-packs'):
++         * COMP_SWAP STD stores (X,Y) = (export R, G) — the RG16 upload; ALT (X__Y, Mesa
++         * r600_translate_colorswap's 2-channel table) takes the alpha from the export's A — the L*A* upload
++         * (its de-pack shader exports (L, 0, 0, A): the A32f A16 precedents).  Both refused before, so the
++         * texture was never written and piglit texwrap 2D GL_RG16 / GL_LUMINANCE12_ALPHA12 drew flat 128. */
++        f = EGM_RG16;
++        memcpy(osw, sw88[swap], 4 * sizeof(osw[0]));
++        *bpp = 4;
++    } else if (fmt == 0x10 && num == 7 && (swap == 0 || swap == 1)) {
++        /* COLOR_16_16_FLOAT: the RG16F upload (STD) and the LUMINANCE_ALPHA16F de-pack (ALT), the same
++         * 2-channel table as COLOR_16_16.  CB_COLOR0_INFO 0140f240 / 01407240, refused "number-type"
++         * before (piglit texwrap 2D GL_RG16F / GL_LUMINANCE_ALPHA16F, 4 rows of the join). */
++        f = EGM_RG16F;
++        memcpy(osw, sw88[swap], 4 * sizeof(osw[0]));
++        *bpp = 4;
++    } else if (fmt == 0x1e && num == 7 && (swap == 0 || swap == 1)) {
++        /* COLOR_32_32_FLOAT: the RG32F upload (STD) and the LUMINANCE_ALPHA32F de-pack (ALT).
++         * CB_COLOR0_INFO 00407278 / 0040f278 (measured). */
++        f = EGM_RG32F;
++        memcpy(osw, sw88[swap], 4 * sizeof(osw[0]));
++        *bpp = 8;
++    } else if (fmt == 0x06 && num == 7 && swap == 0) {
++        /* COLOR_16_FLOAT STD (X__): the R16F / LUMINANCE16F / INTENSITY16F uploads (CB_COLOR0_INFO
++         * 01407218 — one word for all three: the channel the DST_SEL picks is what separates them) */
++        f = EGM_R16F;
++        *bpp = 2;
++    } else if (fmt == 0x06 && num == 7 && swap == 3) {
++        /* COLOR_16_FLOAT COMP_SWAP ALT_REV = A16F: the one channel takes the export's A (the A16 pattern,
++         * a 16-bit float of it).  CB_COLOR0_INFO 0141f218. */
++        f = EGM_R16F;
++        osw[0] = 3;
++        *bpp = 2;
++    } else if (fmt == 0x0e && num == 7 && swap == 3) {
++        /* COLOR_32_FLOAT COMP_SWAP ALT_REV = A32F (the texclamp finding: the resource was accepted, only
++         * this upload was refused, so piglit texwrap 2D GL_ALPHA32F read alpha 0) */
++        f = EGM_R32F;
++        osw[0] = 3;
++        *bpp = 4;
++    } else if (fmt == 0x1b && num == 0 && (swap == 0 || swap == 2)) {
++        /* COLOR_10_10_10_2: the RGB10 / RGB10_A2 uploads.  Measured (2026-11-25 boot 5, glfeat
++         * tex_rgb10_a2): with the 4-channel WZYX table (osw = 3,2,1,0) the stored texel came out as
++         * (a, b, g, r) - the de-pack shader exports the pixel in normal order, so the swap's net
++         * placement here is the identity: COMP_SWAP 2 on this format does not reverse the 10-bit
++         * fields (Mesa's r600_translate_colorswap would predict WZYX from the swizzle; the real
++         * hardware round-trips the texture, and the real card passes piglit's RGB10/RGB10_A2 rows).
++         * Swap 0 is the table's STD. */
++        f = EGM_RGB10A2;
++        *bpp = 4;
++    } else if (fmt == 0x16 && num == 7 && swap == 0) {
++        /* COLOR_10_11_11_FLOAT: the R11F_G11F_B10F upload (CB_COLOR0_INFO 01407258).  X, Y, Z in the
++         * r, g, b of Metal's RG11B10Float (Mesa: swap STD) */
++        f = EGM_RG11B10F;
++        *bpp = 4;
++    } else if (fmt == 0x2b && num == 7 && swap == 0) {
++        /* COLOR_5_9_9_9_SHAREDEXP: the RGB9_E5 upload.  No such refusal in any window (the driver
++         * uploads RGB9_E5 without a draw, like the compressed formats), so this is here for
++         * completeness only. */
++        f = EGM_RGB9E5F;
++        *bpp = 4;
+     } else if (fmt == 0x07) {
+-        /* COLOR_8_8: STD (X,Y), ALT (X,W), STD_REV (Y,X), ALT_REV (W,X) (Mesa r600_translate_colorswap) */
+-        static const uint32_t sw88[4][4] = { { 0, 1, 2, 3 }, { 0, 3, 2, 3 }, { 1, 0, 2, 3 }, { 3, 0, 2, 3 } };
++        /* COLOR_8_8: the same 2-channel table */
+         f = EGM_RG8;
+         memcpy(osw, sw88[swap], 4 * sizeof(osw[0]));
+         *bpp = 2;
+@@ -2706,6 +2906,16 @@ static int eg_cb_format(uint32_t info, uint32_t osw[4], uint32_t *bpp, char *why
+          * 0040728c, refused as "number-type" before: the texture stayed zero, glfeat tex_rgba32f) */
+         f = EGM_RGBA32F;
+         *bpp = 16;
++    } else if (fmt == 0x23 && num == 7 && swap == 1) {
++        /* COLOR_32_32_32_32_FLOAT COMP_SWAP ALT (BGRA storage): the glReadPixels extract draw of a
++         * float FBO stages into the GART as BGRA-ordered floats (measured 2026-11-25 boot 3: the
++         * refusal "colour format 0x23 swap 1", with the FBO texture res 80010023 sampled in the same
++         * window; piglit arb_texture_float-texture-float-formats read permuted channels because of
++         * it).  Metal has no BGRA32Float, so the ALT lands in the osw: Metal r <- export B, g <- G,
++         * b <- R, a <- A. */
++        f = EGM_RGBA32F;
++        osw[0] = 2; osw[1] = 1; osw[2] = 0; osw[3] = 3;
++        *bpp = 16;
+     } else if (fmt == 0x0e && num == 7 && swap == 0) {
+         f = EGM_R32F;                          /* COLOR_32_FLOAT */
+         *bpp = 4;
+@@ -3915,6 +4125,7 @@ have_programs:
+     if (!resolve && !depth_only && (((ctl >> 4) & 7) != 1 || (md.rop == 0 && ((ctl >> 16) & 0xff) != 0xcc) ||
+         (((info >> 12) & 7) != 0 && !((fmt == 0x0d || fmt == 0x22) && (num == 4 || num == 5 || num == 7)) &&
+          !((fmt == 0x20 || fmt == 0x23 || fmt == 0x0e) && num == 7) &&
++         !((fmt == 0x06 || fmt == 0x10 || fmt == 0x1e || fmt == 0x16) && num == 7) &&
+          !(fmt == 0x01 && (num == 4 || num == 5))))) {
+         const char *clause = ((ctl >> 4) & 7) != 1 ? "mode" :
+                              (md.rop == 0 && ((ctl >> 16) & 0xff) != 0xcc) ? "rop3-pattern" : "number-type";
+@@ -4494,7 +4705,7 @@ have_programs:
+             continue;
+         }
+         if ((w[7] >> 30) != 2 || (w[0] & 7) > 3 || tf < 0 || ((cube || vol) && egm_is_int(tf)) ||
+-            (vol && (i >= 3 || (bcf0 >= 0x31 && bcf0 <= 0x33)))) {   /* (3D: slots 0-2, not compressed) */
++            (vol && (i >= 3 || (bcf0 >= 0x31 && bcf0 <= 0x35)))) {   /* (3D: slots 0-2, not compressed) */
+             snprintf(why, sizeof(why), "texture res %d: type %u dim %u format %#x num %u", pg->psb.tex_res[i],
+                      w[7] >> 30, w[0] & 7, w[7] & 0x3f, (w[4] >> 8) & 3);
+             eg_refuse(s, why);
+@@ -4596,9 +4807,10 @@ have_programs:
+         const char *cut = NULL;
+         md.cube[i] = cube;
+         uint32_t bcf = w[7] & 0x3f;
+-        if (bcf >= 0x31 && bcf <= 0x33 && !cube) {
++        if (bcf >= 0x31 && bcf <= 0x35 && !cube) {
+             /* compressed: PITCH counts texels (8 per unit); a row of 4x4 blocks is pitch / 4 blocks */
+-            uint32_t tpitch = ((w[0] >> 6) & 0xfff) + 1, bpitch = tpitch * 8 / 4 * (bcf == 0x31 ? 8 : 16);
++            uint32_t tpitch = ((w[0] >> 6) & 0xfff) + 1,
++                     bpitch = tpitch * 8 / 4 * ((bcf == 0x31 || bcf == 0x34) ? 8 : 16);
+             uint32_t brows = (md.tex[i].h + 3) / 4;
+             g_autofree uint8_t *blk = g_malloc((size_t)bpitch * brows);
+             if (!eg_mem_rw(s, (uint64_t)w[2] << 8, blk, bpitch * brows, false)) {
+@@ -4607,9 +4819,14 @@ have_programs:
+                 eg_refuse(s, why);
+                 goto out;
+             }
+-            md.tex[i].pitch = md.tex[i].w * 4;
++            /* BC4/BC5's SIGNED variants (WORD4 FORMAT_COMP_X [1:0] / _Y [3:2], evergreend.h; Mesa
++             * r600_state_common.c sets them for the *_SNORM RGTC/LATC formats) cannot live in an unorm
++             * byte: the block decodes to RGBA16F instead */
++            bool sgn = (bcf == 0x34 || bcf == 0x35) && (w[4] & 5) != 0;
++            md.tex[i].fmt = sgn ? EGM_RGBA16F : EGM_RGBA8;
++            md.tex[i].pitch = md.tex[i].w * (sgn ? 8 : 4);
+             texbuf[i] = g_malloc0((size_t)md.tex[i].pitch * md.tex[i].h);
+-            eg_bc_decode(bcf, blk, bpitch, md.tex[i].w, md.tex[i].h, texbuf[i], md.tex[i].pitch);
++            eg_bc_decode(bcf, blk, bpitch, md.tex[i].w, md.tex[i].h, texbuf[i], md.tex[i].pitch, sgn);
+             md.tex[i].host = texbuf[i];
+             md.tdim[i][2] = md.tex[i].w;
+             md.tdim[i][3] = md.tex[i].h;
+@@ -4621,6 +4838,8 @@ have_programs:
+             for (int k = 0; k < 4; k++) {
+                 md.tsw[i][k] = (w[4] >> (16 + 3 * k)) & 7;
+             }
++            eg_border_invert(md.tx[2 * i], md.tsw[i]);       /* the branch continues past the normal path's
++                                                                 call (eg_border_invert's comment) */
+             continue;
+         }
+         if (cube) {
+@@ -4823,28 +5042,10 @@ have_programs:
+         for (int k = 0; k < 4; k++) {
+             md.tsw[i][k] = egm_packed16_sel(tf, (w[4] >> (16 + 3 * k)) & 7);
+         }
+-        /* the border colour the driver keeps in TD_PS_SAMPLERn_BORDER_RED..ALPHA (or the type constants of
+-         * SQ_TEX_SAMPLER_WORD0 BORDER_COLOR_TYPE) is the GL RGBA border, and the hardware samples it as a
+-         * texel of the texture's format: it goes through the same DST_SEL (GL_ALPHA -> (1,1,1,bc.a),
+-         * GL_LUMINANCE_ALPHA -> (L,L,L,A) with L = bc.r, a 4:4:4:4 storage unswizzles).  The blend runs in
+-         * the Metal texture's component space (egt_bc mixes the raw sample, tsw4 maps after the blend), so
+-         * the border is inverted through the sel: output j takes component tsw[j] (4 = 0, 5 = 1, never a
+-         * storage channel); a replicated component (L / I: several j on one channel) takes the border's R,
+-         * so j descends and j = 0 writes last.  Without this the permuted borders of the 2026-11-26
+-         * texclamp cluster B: piglit texwrap-*-bordercolor (255,255,255,26), (26,26,26,229),
+-         * (229,128,204,26) where (255,255,255,204), (26,26,26,204), (26,229,128,204) belong. */
+-        if (md.tsw[i][0] != 4 || md.tsw[i][1] != 4 || md.tsw[i][2] != 4 || md.tsw[i][3] != 4) {
+-            float bc[4];
+-            memcpy(bc, md.tx[2 * i], sizeof(bc));
+-            for (int k = 0; k < 4; k++) {
+-                md.tx[2 * i][k] = 0.0f;
+-            }
+-            for (int j = 3; j >= 0; j--) {
+-                if (md.tsw[i][j] < 4) {
+-                    md.tx[2 * i][md.tsw[i][j]] = bc[j];
+-                }
+-            }
+-        }
++        /* the border colour the driver keeps in TD_PS_SAMPLERn_BORDER_RED..ALPHA ... is the GL RGBA
++         * border, sampled as a texel of the texture's format: invert it through the sel (the full
++         * comment on eg_border_invert) */
++        eg_border_invert(md.tx[2 * i], md.tsw[i]);
+     }
+ 
+     /* vertex-shader textures: VS resource n is resource 176 + n, VS sampler n is sampler 18 + n (Mesa

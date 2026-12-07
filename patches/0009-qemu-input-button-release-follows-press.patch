@@ -1,0 +1,44 @@
+diff --git a/ui/input.c b/ui/input.c
+index 147e69c1c..98be89b9a 100644
+--- a/ui/input.c
++++ b/ui/input.c
+@@ -74,8 +74,21 @@ void qemu_input_handler_deactivate(QemuInputHandlerState *s)
+     notifier_list_notify(&mouse_mode_notifiers, NULL);
+ }
+ 
++/*
++ * The handler that received each button's press.  With several consoles (one VNC server per display) a drag can start
++ * in one console and end in another: the release then goes to the press's handler, so no device keeps the button held
++ * (observed: a window dragged from display 1's VNC to display 2's stayed attached to the pointer, the tablet still
++ * reporting the left button down).
++ */
++static QemuInputHandlerState *btn_owner[INPUT_BUTTON__MAX];
++
+ void qemu_input_handler_unregister(QemuInputHandlerState *s)
+ {
++    for (int b = 0; b < INPUT_BUTTON__MAX; b++) {
++        if (btn_owner[b] == s) {
++            btn_owner[b] = NULL;
++        }
++    }
+     QTAILQ_REMOVE(&handlers, s, node);
+     g_free(s);
+     notifier_list_notify(&mouse_mode_notifiers, NULL);
+@@ -314,6 +327,17 @@ void qemu_input_event_send_impl(QemuConsole *src, InputEvent *evt)
+     if (!s) {
+         return;
+     }
++    if (evt->type == INPUT_EVENT_KIND_BTN) {
++        InputBtnEvent *btn = evt->u.btn.data;
++        if (btn->down) {
++            btn_owner[btn->button] = s;
++        } else {
++            if (btn_owner[btn->button] && btn_owner[btn->button] != s) {
++                s = btn_owner[btn->button];     /* released in another console than pressed */
++            }
++            btn_owner[btn->button] = NULL;
++        }
++    }
+     s->handler->event(s->dev, src, evt);
+     s->events++;
+ }

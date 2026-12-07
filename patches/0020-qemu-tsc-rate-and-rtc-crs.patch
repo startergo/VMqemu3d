@@ -1,0 +1,193 @@
+From: startergo
+Subject: [PATCH] i386, rtc, timer: guest TSC rate, resolution and ratio on Apple-silicon hosts; RTC _CRS 2 ports; HVF APIC bus
+
+hw/i386/x86-cpu.c: on a Darwin ARM64 host TCG's elapsed ticks are a nanosecond clock, so RDTSC
+advances at exactly 1.000 GHz whatever "tsc-frequency" says. That rate is at or below Snow
+Leopard's slow-TSC threshold (1000067800 Hz), where its commpage drops the fast time path. When
+"tsc-frequency" is set (and icount is off), cpu_get_tsc now scales the ticks by it through a
+128-bit intermediate. Without the property the code path is unchanged; x86 hosts (TCG reads the
+hardware TSC) and HVF are not touched (the change is under __APPLE__ && __aarch64__).
+Measured on a 10.6.8 guest: RDTSC 1.200 GHz with tsc-frequency=1200000000, OpenCore's measured
+rate 1200001676 Hz, guest clock +1.4 ppm against host CLOCK_MONOTONIC (was -99 ppm with the
+previous hand-set FSB), commpage fast path kept (45.7 ns per mach_absolute_time).
+Ported from nfzerox/VirtualIntelMacOnAppleSilicon (Source/vendor/qemu, GPL-2.0).
+
+hw/rtc/mc146818rtc.c: the ACPI _CRS reserved 8 I/O ports while the device implements the
+index/data pair only. AppleRTC on 10.6 reads the range as a second CMOS bank, gets all ones and
+logs "Sleep failure code 0xffffffff 0xffffffff" at every boot; with 2 ports the line is gone, and
+the three configd crash reports per boot went with it (7+ boots each way). Same source.
+
+include/qemu/timer.h: on arm64 Darwin, cpu_get_host_ticks() fell through to get_clock()
+(CLOCK_MONOTONIC), which Darwin rounds to 1000 ns on arm64 (measured on an M4 Pro), so the guest
+TSC moved in 1 us steps. It now reads CLOCK_MONOTONIC_RAW: 41 ns steps from the 24 MHz counter.
+Not CLOCK_UPTIME_RAW: that clock stops in host sleep while QEMU's virtual clock (CLOCK_MONOTONIC)
+keeps counting. Measured across a 102 s host sleep: MONOTONIC and MONOTONIC_RAW advanced 102.1 s,
+UPTIME_RAW 1.0 s; in the guest, wall time, mach_absolute_time and RDTSC advanced together (102.65 s).
+Guest: smallest RDTSC step 1200 -> 49 ticks, mach_absolute_time 999 -> 40 ns, rate unchanged.
+
+target/i386/tcg/system/misc_helper.c: MSR_IA32_PERF_STATUS was 1000 | 4 << 40 (ratio 3 in the
+current field, 4 in the maximum field). With tsc-frequency set both fields carry tsc-frequency /
+100 MHz, clamped 1..31, so firmware dividing by one field and a kernel multiplying by the other
+agree (OpenCore's published rate -0.45 ppm from the real TSC in that boot). Unchanged without
+tsc-frequency.
+
+target/i386/hvf/hvf.c (x86 hosts): the APIC bus frequency reported to the guest is 1 GHz, the rate
+QEMU's userspace APIC counts at, not the host's hw.busfrequency (400 MHz on an Intel Mac, a 2.5x
+error). Ported from rsvga's 0012 (QEMU 11.1). Verified on an Intel Mac (2.9 GHz, HVF), this patch alone on
+UTM's 10.0.12 source, CPUID gate tests/hvf/cpuid_freq_test.sh: leaf 0x40000010 APIC 00061a80 (400000 kHz,
+FAIL) without it, 000f4240 (1000000 kHz) with it; the TSC value 002c4fc0 (2904000 kHz) identical in both.
+
+---
+diff --git a/hw/i386/x86-cpu.c b/hw/i386/x86-cpu.c
+index c876e6709..1f9f6d1e9 100644
+--- a/hw/i386/x86-cpu.c
++++ b/hw/i386/x86-cpu.c
+@@ -34,7 +34,23 @@
+ /* TSC handling */
+ uint64_t cpu_get_tsc(CPUX86State *env)
+ {
+-    return cpus_get_elapsed_ticks();
++    uint64_t ticks = cpus_get_elapsed_ticks();
++
++#if defined(__APPLE__) && defined(__aarch64__)
++    /*
++     * On a Darwin ARM64 host the elapsed ticks are a nanosecond clock,
++     * not an x86 cycle counter.  Honor an explicitly configured TSC rate
++     * by scaling that counter, without touching the default rate or
++     * icount's instruction-count ticks.  The 128-bit intermediate covers
++     * the whole "tsc-frequency" property range instead of truncating it
++     * to muldiv64's uint32_t factor.
++     */
++    if (env->user_tsc_khz > 0 && !icount_enabled()) {
++        return (uint64_t)(((__uint128_t)ticks * (uint64_t)env->user_tsc_khz)
++                          / 1000000);
++    }
++#endif
++    return ticks;
+ }
+ 
+ /* IRQ handling */
+diff --git a/hw/rtc/mc146818rtc.c b/hw/rtc/mc146818rtc.c
+index 0bb4a6ccc..db1ad86d1 100644
+--- a/hw/rtc/mc146818rtc.c
++++ b/hw/rtc/mc146818rtc.c
+@@ -1001,13 +1001,12 @@ static void rtc_build_aml(AcpiDevAmlIf *adev, Aml *scope)
+     Aml *dev;
+     Aml *crs;
+ 
+-    /*
+-     * Reserving 8 io ports here, following what physical hardware
+-     * does, even though qemu only responds to the first two ports.
+-     */
++    /* Advertise only the implemented index/data pair.  A larger range is
++     * read by some guests as a second CMOS bank; its unimplemented ports
++     * read back as all ones and fabricate a bogus sleep-failure record. */
+     crs = aml_resource_template();
+     aml_append(crs, aml_io(AML_DECODE16, s->io_base, s->io_base,
+-                           0x01, 0x08));
++                           0x01, 0x02));
+     aml_append(crs, aml_irq_no_flags(s->isairq));
+ 
+     dev = aml_device("RTC");
+diff --git a/include/qemu/timer.h b/include/qemu/timer.h
+index abd2204f3..1f46d9e65 100644
+--- a/include/qemu/timer.h
++++ b/include/qemu/timer.h
+@@ -1014,6 +1014,30 @@ static inline int64_t cpu_get_host_ticks(void)
+     return val;
+ }
+ 
++#elif defined(__APPLE__) && defined(__aarch64__)
++/*
++ * On an Apple-silicon host there is no cycle counter to read, so the
++ * generic fallback below returns get_clock(): CLOCK_MONOTONIC, which
++ * steps in whole microseconds on arm64 Darwin (1000 ns steps,
++ * clock_getres 1000 ns).  Under TCG this is the guest's TSC, so the
++ * counter the guest reads would only move in 1 us quanta.
++ *
++ * CLOCK_MONOTONIC_RAW is the 24 MHz counter in nanoseconds (41 ns
++ * steps) at the same per-call cost.  MONOTONIC_RAW rather than
++ * UPTIME_RAW (41 ns too): QEMU's virtual clock (get_clock,
++ * CLOCK_MONOTONIC — the guest's timers) is documented to keep
++ * counting while the host sleeps, and UPTIME_RAW stops, so with
++ * UPTIME_RAW as the tick source the guest's TSC and its timers would
++ * disagree across a host sleep by the length of the sleep.
++ *
++ * Only deltas matter to the callers: cpu_ticks_offset and friends
++ * absorb the (constant) difference between the two clock bases.
++ */
++static inline int64_t cpu_get_host_ticks(void)
++{
++    return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++}
++
+ #else
+ /* The host CPU doesn't have an easily accessible cycle counter.
+    Just return a monotonically increasing value.  This will be
+diff --git a/target/i386/hvf/hvf.c b/target/i386/hvf/hvf.c
+index 523ec926a..99d6ffd72 100644
+--- a/target/i386/hvf/hvf.c
++++ b/target/i386/hvf/hvf.c
+@@ -189,18 +189,22 @@ static void init_tsc_freq(CPUX86State *env)
+ 
+ static void init_apic_bus_freq(CPUX86State *env)
+ {
+-    size_t length;
+-    uint64_t bus_freq;
+-
+     if (env->apic_bus_freq != 0) {
+         return;
+     }
+ 
+-    length = sizeof(uint64_t);
+-    if (sysctlbyname("hw.busfrequency", &bus_freq, &length, NULL, 0)) {
+-        return;
+-    }
+-    env->apic_bus_freq = bus_freq;
++    /*
++     * HVF uses QEMU's userspace APIC, whose timer counts nanoseconds of
++     * the virtual clock (apic_next_timer in hw/intc/apic_common.c,
++     * timer_new_ns(QEMU_CLOCK_VIRTUAL) in hw/intc/apic.c).  The host's
++     * hw.busfrequency describes the host's physical bus, not that timer,
++     * so a guest that calibrates its APIC timer from VMware's timing
++     * leaf 0x40000010 (EBX = APIC bus kHz, hvf_emulate_cpuid below)
++     * would run it off by the ratio of the two.  Report 1 GHz, one
++     * nanosecond per cycle, as KVM does for the same userspace APIC
++     * (KVM_APIC_BUS_CYCLE_NS 1 in target/i386/kvm/kvm.c).
++     */
++    env->apic_bus_freq = 1000000000;
+ }
+ 
+ static inline bool tsc_is_known(CPUX86State *env)
+diff --git a/target/i386/tcg/system/misc_helper.c b/target/i386/tcg/system/misc_helper.c
+index ce18c75b9..be2fd2fdf 100644
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -361,6 +361,27 @@ void helper_rdmsr(CPUX86State *env)
+         val = env->vm_hsave;
+         break;
+     case MSR_IA32_PERF_STATUS:
++        if (env->user_tsc_khz) {
++            /*
++             * Report one bus ratio in both the current ratio field
++             * (bits 15:8) and the maximum ratio field (bits 44:40), for
++             * a 100 MHz bus: tsc-frequency = ratio * 100 MHz.  Firmware
++             * that divides the measured TSC by either field then
++             * computes the same bus frequency, and bus * ratio gives
++             * back the TSC frequency the guest reads.  The historic
++             * value below (current ratio 3, maximum 4) makes the two
++             * consumers disagree.
++             */
++            uint64_t ratio = (env->tsc_khz + 50000) / 100000;
++
++            if (ratio < 1) {
++                ratio = 1;
++            } else if (ratio > 31) {
++                ratio = 31;
++            }
++            val = (ratio << 40) | (ratio << 8);
++            break;
++        }
+         /* tsc_increment_by_tick */
+         val = 1000ULL;
+         /* CPU multiplier */

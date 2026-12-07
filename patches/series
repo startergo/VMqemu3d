@@ -1,0 +1,99 @@
+# Apply order, per project ([section]). Verified 2026-11-04 (0007+0010 re-verified 2026-11-13 on hw/display + meson_options.txt against 0d3c46ddd; the whole [qemu] set re-verified 2026-11-27 against bba627fd6,
+# zero differences on all 53 patched paths): qemu-10.0.12-utm (UTM 5.0.8) + the qemu patches below, in this order, is byte-identical to branch dev/vmqemuvga-host of src/qemu-10.0.12-utm on every path the
+# patches touch (the dev tree's tests/ and build artifacts are outside the patches).
+#
+[qemu]
+# qemu-10.0.12-utm with UTM 5.0.8's patch (scripts/prepare-qemu.sh); 0010 needs 0007 and 0014
+0004-qemu-egl-headless-on-macos.patch
+0005-qemu-egl-release-behavior-none-experiment.patch
+0007-qemu-ati-r5xx-probe-stub.patch
+0008-qemu-usb-mouse-display.patch
+0009-qemu-input-button-release-follows-press.patch
+0011-virtio-gpu-odaki-v2-1.patch
+0012-virtio-gpu-odaki-v2-2.patch
+0013-ui-cocoa-egl-viewport.patch
+0014-qemu-memory-lockless-io.patch
+0015-virtio-gpu-virgl-2d-upload-skip.patch
+0010-qemu-ati-evergreen-stub.patch
+0016-qemu-tcg-host-switches.patch
+0017-qemu-vnc-mac-command.patch
+# 0018 verified 2026-11-13: applied to 1f0b5be53, its nine files = dev/vmqemuvga-host cfd3bf187 (PTA_LOG added)
+0018-qemu-pt-agent.patch
+# 0019 2026-11-20: QEMU afea295a5 (ui/cocoa.m only; applies after 0013 and 0018)
+0019-ui-cocoa-metal-layer-without-angle-device.patch
+# 0020 2026-11-23: QEMU merges 06fc3adce (tscrate) + e35bdfb90 (timing2): x86-cpu.c, mc146818rtc.c, timer.h, misc_helper.c, hvf.c
+0020-qemu-tsc-rate-and-rtc-crs.patch
+# 0021 2026-11-24: QEMU merge bb5d08e19 (tcgspeed switches 1-3) + da43adc75 (inline + two-way jump cache default on)
+0021-qemu-tcg-jump-cache.patch
+# 0022 2026-11-24: QEMU merge d39c5d831 (dirtysync): ati-evergreen-stub.c, physmem.c, ram_addr.h — applies after 0010 and 0014
+0022-qemu-evergreen-dirty-peek.patch
+# 0023 2026-11-25: QEMU merge f6445f616 (vbostale): ati-evergreen-stub.c — applies after 0010 and 0022
+0023-qemu-evergreen-gart-target-clamp.patch
+# 0024 2026-11-25: QEMU merge afd0e2255 (dsregress): ati-evergreen-metal.m — applies after 0010
+0024-qemu-evergreen-ds-clear-retarget.patch
+# 0025 2026-11-25: QEMU merge 78c6fb07f (dsfamily + dsbound): ati-evergreen-stub.c, ati-evergreen-metal.m — applies after 0010 and 0024
+0025-qemu-evergreen-ds-readback.patch
+# 0026 2026-11-25: QEMU merge 3a1f46f7d (texclamp): ati-evergreen-stub.c, -shader.c, -metal.m — applies after 0010 and 0025
+0026-qemu-evergreen-texwrap-border.patch
+# 0027 2026-11-25: QEMU merge 479e36c7a (texfmt): ati-evergreen-stub.c, -metal.m, -metal.h — applies after 0010 and 0026
+0027-qemu-evergreen-texture-formats.patch
+# 0028 2026-11-26: QEMU merge 72e3e4ec0 (blendconst): ati-evergreen-metal.m, -metal.h — applies after 0010 and 0027
+0028-qemu-evergreen-blend-const-alpha.patch
+# 0029 2026-11-26: QEMU merge f330593f9 (texarray): ati-evergreen-stub.c, -shader.c, -metal.m, -metal.h — applies after 0010 and 0028
+0029-qemu-evergreen-texture-arrays.patch
+# 0030 2026-11-26: QEMU merge cb7f62d9c (xfbsl): ati-evergreen-stub.c, -shader.c — applies after 0010 and 0029
+0030-qemu-evergreen-transform-feedback-queries.patch
+# 0031 2026-11-26: QEMU merge 9d2c317f5 (stencilonly): ati-evergreen-stub.c — applies after 0010 and 0030
+0031-qemu-evergreen-stencil-only-dirty.patch
+# 0032 2026-11-26: QEMU merge 39716f922 (dsfmt): ati-evergreen-stub.c, -metal.m, -metal.h — applies after 0010 and 0031
+0032-qemu-evergreen-rgb10-ds-texture-words.patch
+# 0033 2026-11-27: QEMU merge 372953055 (texlod): ati-evergreen-stub.c, -shader.c, -metal.m — applies after 0010 and 0032
+0033-qemu-evergreen-gradients-lod-projection.patch
+# 0034 2026-11-27: QEMU merge aa3376999 (interpflat): ati-evergreen-shader.c, -stub.c — applies after 0010 and 0033
+0034-qemu-evergreen-vs-clip-distances.patch
+# 0035 2026-11-27: QEMU merge 3e1852c1c (s3tccube): ati-evergreen-stub.c, -metal.m — applies after 0010 and 0034
+0035-qemu-evergreen-bc-mip-chain.patch
+# 0036 2026-11-27: QEMU merge 40394fbec (fmtclear): ati-evergreen-metal.m, -stub.c — applies after 0010 and 0035
+0036-qemu-evergreen-mip-row-pad-rgb10-depack.patch
+# 0037 2026-11-27: QEMU merge bba627fd6 (genmisc): ati-evergreen-stub.c, -shader.c, -shader.h — applies after 0010 and 0036
+0037-qemu-evergreen-provoking-vtex-mip-clamp.patch
+# 0038 2026-11-28: QEMU merge 57f95dc3f (cubedepth): ati-evergreen-stub.c, -shader.c — applies after 0037
+0038-qemu-evergreen-depth-cube-faces-compare-quantize.patch
+# 0039 2026-11-28: QEMU merge 6f91dd221 (cubelod): ati-evergreen-metal.m, -shader.c — applies after 0038
+0039-qemu-evergreen-cube-lod-texturecube.patch
+# 0040 2026-11-28: QEMU merge 0f5cc2b31 (depthchain): ati-evergreen-stub.c, -metal.h, -metal.m — applies after 0039
+0040-qemu-evergreen-depth-chain-copytex-npot-bc.patch
+# 0041 2026-11-28: QEMU merge a5f607797 (texlod2): ati-evergreen-stub.c, -shader.c — applies after 0040
+0041-qemu-evergreen-explicit-lod-bias-window.patch
+# 0042 2026-11-28: QEMU merge a3727fd1f (texlod3): ati-evergreen-stub.c, -metal.m — applies after 0041
+0042-qemu-evergreen-depth-write-rows-zonly.patch
+# 0043 2026-11-28: QEMU merge e15ea5001 (fbmisc): ati-evergreen-stub.c, -shader.c — applies after 0042
+0043-qemu-evergreen-occlusion-cb-off-alphatest-16bpc.patch
+# 0044 2026-11-28: QEMU merge 8c839d1e2 (fbmisc2): ati-evergreen-stub.c, -shader.c, -metal.m — applies after 0043
+0044-qemu-evergreen-point-sprite-logicop-clear-blend-const.patch
+# 0045 2026-11-29: QEMU merge e423bc219 (fbmisc3): ati-evergreen-stub.c — applies after 0044
+0045-qemu-evergreen-ds-clear-draws-mrt-slot.patch
+# 0046 2026-11-29: QEMU merge 80a3cc888 (texrest): ati-evergreen-stub.c, -shader.c — applies after 0045
+0046-qemu-evergreen-tex-clause-loop-d32fs8-gather.patch
+# 0047 2026-11-29: QEMU merge 67948683c (fbmisc4): ati-evergreen-stub.c, -metal.m — applies after 0046
+0047-qemu-evergreen-stencil-clear-fill-staging-retire-array-layers.patch
+# 0048 2026-11-29: QEMU merge 0a10787a3 (fbmisc5): ati-evergreen-stub.c, -shader.c/h, -metal.m/h — applies after 0047
+0048-qemu-evergreen-readback-gart-slice-polygon-mode-winding.patch
+# 0049 2026-11-30: QEMU merge 3a3773f6b (srgbcopy): ati-evergreen-stub.c, -metal.m/h — applies after 0048
+0049-qemu-evergreen-degamma-srgb-target-store.patch
+# 0050 2026-12-01: QEMU merge 4f0ea0091 (texgrad, speed-first): ati-evergreen-stub.c, -shader.c/h, -metal.m — applies after 0049
+0050-qemu-evergreen-viewport-clip-gradient-lod-onelevel.patch
+# 0051 2026-12-05: QEMU merge 49532d6db (appleovmf + approm): ati-evergreen-stub.c, pc-bios/meson.build, pc-bios/vgabios-ati-hd5870.bin (binary) — applies after 0050
+0051-qemu-evergreen-hd5870-vbios-rom.patch
+# 0052 2026-12-05: from ../AppleOvmfPkg qemu-patches (unchanged): target/i386/tcg/fpu_helper.c — x87 loads at full precision
+0052-qemu-tcg-x87-loads-full-precision.patch
+# 0054 2026-12-05: from ../AppleOvmfPkg qemu-patches (unchanged): target/i386 — TCG MONITOR/MWAIT halts and wakes on a store
+0054-qemu-tcg-monitor-mwait.patch
+# 0055 2026-12-05: QEMU merge 94b856654 (cocoascale): ui/cocoa.m — applies after 0054
+0055-qemu-cocoa-scale-and-close-powerdown.patch
+# 0056 2026-12-06: QEMU merge e04d49e89 (eg-ramfb): ati-evergreen-stub ramfb boot display — applies after 0055
+0056-qemu-evergreen-ramfb-boot-display.patch
+# 0057 2026-12-06: QEMU merge 6213b62dd (eg-bar64): ati-evergreen-stub 64-bit BARs, 0x17a4, 27 MHz counter, V_BLANK, SMC SRAM/MSG — applies after 0056
+0057-qemu-evergreen-installer-display.patch
+# 0058 2026-12-06: QEMU 2cf414ff6: ati-evergreen-stub decodes compressed (BC1-5) cube maps face by face — piglit texturing/copyteximage passes — applies after 0057
+0058-qemu-evergreen-compressed-cube.patch

@@ -1,0 +1,102 @@
+From: startergo
+Subject: [PATCH] ati-evergreen: flush all six depth-cube faces; quantize the unorm16 after-sample depth compare
+
+- Apple's depth-cube upload renders each face into its own DB surface (six draws, DB_Z_WRITE_BASE 0x100 apart,
+  DB_Z_INFO 00001421 z16). The zdirty flush wrote only face 0's plane, so faces 1..5 sampled stale VRAM; the flush
+  now walks the six face bases (base + f * pitch * padded face rows).
+- A GL_DEPTH_COMPONENT texture is FMT_16 (R16Unorm): 0.5 stores as 0x8000 and samples as 0.50000763, so the
+  after-sample EQUAL / NOTEQUAL compare against the float reference fell on the wrong side. egt_cmp now quantizes
+  both operands to the 1/65535 grid when the sampler compares on a 16-bit unorm resource (flags bit 3). The
+  FMT_32_FLOAT path (Metal sample_compare) is unchanged.
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870): piglit-2012 texturing/depth-cube-map and
+texturing/depth-tex-compare (pass on the real HD 5770) 0 -> 2; re-verified 2026-11-27 against 57f95dc3f.
+
+---
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index a0c2c7279..0f7eb0d7a 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -1454,6 +1454,15 @@ static const char PRELUDE2[] =
+     "/* SQ_TEX_DEPTH_COMPARE_*: 0 never, 1 less, 2 equal, 3 lequal, 4 greater, 5 notequal, 6 gequal, 7 always (ref OP d) */\n"
+     "static float4 egt_cmp(float d, float r, float4 fl) {\n"
+     "  uint f = as_type<uint>(fl.z);\n"
++    "  if ((f & 8u) != 0u) {\n"
++    "    /* a fixed-point depth texture compared after the sample: the reference joins the texture's own grid\n"
++    "     * (the sampler converts the texel the same way) — an unorm16 DEPTH_COMPONENT texture stores 0.5 as\n"
++    "     * 0x8000 and the R16Unorm read is 0.50000763, so EQUAL/NOTEQUAL against the float 0.5 fail without it\n"
++    "     * (piglit texturing/depth-tex-compare, measured 2026-11-28) */\n"
++    "    d = rint(d * 65535.0f) / 65535.0f;\n"
++    "    r = rint(r * 65535.0f) / 65535.0f;\n"
++    "    f &= 7u;\n"
++    "  }\n"
+     "  bool p = f == 1u ? r < d : f == 2u ? r == d : f == 3u ? r <= d : f == 4u ? r > d : f == 5u ? r != d :\n"
+     "           f == 6u ? r >= d : f == 7u;\n"
+     "  return float4(p ? 1.0f : 0.0f);\n"
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index fe8f5feaf..3a1911cce 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -2105,6 +2105,14 @@ static void eg_tex_extras(AtiEgStub *s, EgMetalDraw *md, int i, int samp, uint32
+     memcpy(&md->tx[2 * i + 1][1], &f, 4);
+     /* WORD0 DEPTH_COMPARE_FUNCTION [24:22] (evergreend.h S_03C000_DEPTH_COMPARE_FUNCTION), for SAMPLE_C (egt_cmp) */
+     uint32_t dcf = (sw[0] >> 22) & 7;
++    /* a fixed-point depth texture compared after the sample (the tcmp path takes only EGM_R32F): the hardware
++     * compares in the texture's own grid, so bit 3 of the flags word asks the MSL to quantize the reference to
++     * it.  A GL_DEPTH_COMPONENT texture is FMT_16 -> EGM_R16 (measured 2026-11-28: 0.5 stores as 0x8000, the
++     * R16Unorm read is 0.50000763), and the after-sample EQUAL/NOTEQUAL against the float 0.5 fail without it
++     * (piglit texturing/depth-tex-compare's NOTEQUAL row, canary shadow_eq_ff). */
++    if (dcf && md->tex[i].fmt == EGM_R16) {
++        dcf |= 1u << 3;
++    }
+     memcpy(&md->tx[2 * i + 1][2], &dcf, 4);
+ }
+ 
+@@ -4946,7 +4954,16 @@ have_programs:
+         md.tdim[i][0] = md.tex[i].w;
+         md.tdim[i][1] = md.tex[i].h;
+         gpointer zd;
+-        if (g_hash_table_lookup_extended(s->zdirty, GSIZE_TO_POINTER((gsize)w[2] << 8), NULL, &zd)) {
++        /* A cube's six faces are six separate DB surfaces: Apple's depth-cube upload renders each face into
++         * DB_Z_WRITE_BASE base + f * (pitch * face rows) — measured 2026-11-28, piglit texturing/depth-cube-map:
++         * the 2x2 depth cube's six upload draws set 0x...a830, a831, ..., a835 (0x100 apart, one per face tile),
++         * so only face 0's zdirty entry sits at the resource's own base.  The stacked view reads all six tiles,
++         * and each face's entry is flushed here. */
++        uint32_t frows = ((w[1] >> 28) >= 2) ? ROUND_UP(md.tex[i].h, 8) : md.tex[i].h;
++        uint64_t zstride = (uint64_t)md.tex[i].pitch * frows;
++        for (int zf = 0; zf < (cube ? 6 : 1); zf++) {
++            uint64_t zbase = ((uint64_t)w[2] << 8) + zf * zstride;
++        if (g_hash_table_lookup_extended(s->zdirty, GSIZE_TO_POINTER((gsize)zbase), NULL, &zd)) {
+             /* a depth buffer a draw wrote, sampled with no decompress draw between: Apple's depth texture upload
+              * (a depth-only pass into DB_Z_WRITE_BASE, then the texture at that address: glfeat depth_tex_read).
+              * FORMAT 2 is written for THIS resource's row count (see the decompress branch); so are FORMAT 1 and
+@@ -4960,7 +4977,7 @@ have_programs:
+              * declares the PARENT's pitch — 128 px over a 32x32 plane — and the write at that pitch ran past
+              * the surface; tex_srgb / tex_rgba32f read 0,0,55,62): the plane's own allocation bounds the write
+              * (eg_metal_depth_to_vram), and a colour view at this base retires the entry (below). */
+-            g_hash_table_remove(s->zdirty, GSIZE_TO_POINTER((gsize)w[2] << 8));
++            g_hash_table_remove(s->zdirty, GSIZE_TO_POINTER((gsize)zbase));
+             uint32_t rows = ((((uint32_t)(gsize)zd >> 11) & 0x7ff) + 1) * 8;
+             if (md.tex[i].h > rows) {
+                 rows = md.tex[i].h;
+@@ -4981,16 +4998,17 @@ have_programs:
+             uint32_t pw = 0, ph = 0;
+             uint32_t epitch = (((uint32_t)(gsize)zd & 0x7ff) + 1) * 8, erows = (((uint32_t)(gsize)zd >> 11) & 0x7ff) + 1;
+             if ((bcf0 != 0x11 && bcf0 != 0x0e && bcf0 != 0x05 && bcf0 != 0x01) ||
+-                (s->mtl && eg_metal_ds_plane_get(s->mtl, (uint64_t)w[2] << 8, 0, &pw, &ph) == 0 &&
++                (s->mtl && eg_metal_ds_plane_get(s->mtl, zbase, 0, &pw, &ph) == 0 &&
+                  (uint64_t)epitch * erows * 8 > (uint64_t)pw * ph)) {
+                 snprintf(why, sizeof(why), "zdirty entry at %010" PRIx64 " retired: the surface there was"
+-                         " re-created (view fmt %#x, entry %ux%u, plane %ux%u)", (uint64_t)w[2] << 8, bcf0,
++                         " re-created (view fmt %#x, entry %ux%u, plane %ux%u)", zbase, bcf0,
+                          epitch, erows * 8, pw, ph);
+                 eg_note(s, why);
+             } else {
+-                eg_depth_to_vram(s, (uint64_t)w[2] << 8, (uint32_t)((gsize)zd >> 32), (uint32_t)(gsize)zd, rows);
++                eg_depth_to_vram(s, zbase, (uint32_t)((gsize)zd >> 32), (uint32_t)(gsize)zd, rows);
+             }
+         }
++        }
+         gpointer sd;
+         if (g_hash_table_lookup_extended(s->sdirty, GSIZE_TO_POINTER((gsize)w[2] << 8), NULL, &sd)) {
+             /* a stencil surface a draw wrote, sampled as FMT_8 (the D/S readback extract's res 1 at

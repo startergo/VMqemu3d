@@ -1,0 +1,156 @@
+From: startergo
+Subject: [PATCH] ati-evergreen: texture wrap — 1D don't-care axis, border colour channel map, 3D mirror modes on T
+
+Three wrap/border defects of the emulated HD 5870's texture path, found through piglit-2012's texwrap tests (which
+pass on the real HD 5770 under 10.6.8):
+
+- 1D textures: Apple's driver copies the clamp mode to all three axes of the sampler (SQ_TEX_SAMPLER_WORD0
+  00f00124 = CLAMP_HALF_BORDER on X, Y and Z), and the device forced the 1D texture's T clamp code to 0; the
+  border weight function then blended the border on that don't-care axis. An axis whose clamp code is WRAP,
+  MIRROR, CLAMP_LAST_TEXEL or MIRROR_ONCE_LAST_TEXEL now never contributes a border weight.
+- Border colour: the driver writes the raw GL RGBA border into TD_PS_SAMPLERn_BORDER_*; the hardware samples it as
+  a texel of the texture's format, through the resource's DST_SEL. The border colour now goes through the same
+  channel map (ALPHA, LUMINANCE_ALPHA and RGBA4 borders were permuted).
+- 3D textures: the T axis handled clamp codes 0, 5 and 7 only; MIRRORED_REPEAT (1) and MIRROR_CLAMP_TO_EDGE (3)
+  returned row 0 where the mirrored row belongs.
+
+Measured on a Snow Leopard 10.6.8 guest: 71 texwrap tests that pass on the real card — 0 pass before, 21 after
+(8 1D, 9 border colour, 4 3D); three new glfeat cases (texwrap_clamp_1d, texwrap_border_formats, texwrap_3d_mirror)
+fail before and pass after; glfeat 156 cases = 155 pass / 1 known fail. The remaining 50 rows are refused texture
+formats and their upload draws, not this path.
+
+---
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index a4fcf408f..2add0b3a9 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -1645,11 +1645,11 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                                       be shared with the same program sampling the cube at level 0 only) */
+             imask |= d->tcmp[i] ? 0x1000000u << i : 0;  /* (SAMPLE_C slots: their own EG_SMCn, below) */
+         }
+-        uint64_t volk = 0;      /* 3D textures (slots 0-2): depth and Z / Y modes are compiled into EG_SMPn; 54 bits,
+-                                 * 18 per slot ([16] y mirror once, [17] z mirror once), so the pipeline key
+-                                 * carries it beside its tag (pkb[0]) */
++        uint64_t volk = 0;      /* 3D textures (slots 0-2): depth and Z / Y modes are compiled into EG_SMPn; 60 bits,
++                                 * 20 per slot ([16] y mirror once, [17] z mirror once, [18] y MIRRORED_REPEAT,
++                                 * [19] z MIRRORED_REPEAT), so the pipeline key carries it beside its tag (pkb[0]) */
+         for (int i = 0; i < d->ntex && i < 3; i++) {
+-            volk |= (uint64_t)(d->vol[i] & 0x3ffff) << (18 * i);
++            volk |= (uint64_t)(d->vol[i] & 0xfffff) << (20 * i);
+         }
+         /* PA_SC_AA_CONFIG of this draw (EgMetalSurface.samples): a multisampled pass differs from a
+          * single-sample one in its rasterSampleCount and its target texture, so the key carries it too */
+@@ -1692,7 +1692,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                                       i, i];
+                 } else if (i < 3 && d->vol[i]) {
+                     [src appendFormat:@"#define EG_TEX%d texture2d<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_vol##m(t, s, c, d, v, f, %uu)\n",
+-                                      i, i, d->vol[i] & 0x3ffff];
++                                      i, i, d->vol[i] & 0xfffff];
+                 } else if (d->tcmp[i]) {
+                     [src appendFormat:@"#define EG_TEX%d depth2d<float>\n#define EG_SMC%d(t, s, c, d, m, v, f, r) egt_d##m(t, s, c, v, r)\n", i, i];
+                 }
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 2939e92bb..322ee019a 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -1188,13 +1188,20 @@ static const char PRELUDE2[] =
+     "}\n"
+     /* a 3D texture as a 2D texture with its slices one under the other, d.w / depth rows apart (the host's view);
+      * q (host, per slot): [12:0] depth, [13] Z filter linear, [14] Z wraps (else clamped), [15] Y wraps (else
+-     * clamped), [16] Y mirror once, [17] Z mirror once (the MIRROR_ONCE codes 5 / 7: fabs before the clamp).
++     * clamped), [16] Y mirror once, [17] Z mirror once (the MIRROR_ONCE codes 3 / 5 / 7: fabs before the clamp),
++     * [18] Y MIRRORED_REPEAT, [19] Z MIRRORED_REPEAT (the periodic mirror).
+      * The row coordinate stays half a texel inside its slice, so filtering never reads the next one */
+     "static float2 egt_vuv(float2 c, uint4 d, float z, uint q) {\n"
+     "  float n = float(q & 0x1fffu), sr = float(d.w) / n, h = float(d.y);\n"
+-    "  float y = (q & 0x8000u) != 0u ? fract(c.y) : clamp((q & 0x10000u) != 0u ? fabs(c.y) : c.y, 0.0f, 1.0f);\n"
++    "  float my = 2.0f * fract(c.y * 0.5f);       /* MIRRORED_REPEAT on Y: the periodic mirror, in [0, 2) */\n"
++    "  float y = (q & 0x8000u) != 0u ? fract(c.y)\n"
++    "          : (q & 0x40000u) != 0u ? (my > 1.0f ? 2.0f - my : my)\n"
++    "          : clamp((q & 0x10000u) != 0u ? fabs(c.y) : c.y, 0.0f, 1.0f);\n"
+     "  float zz0 = (q & 0x20000u) != 0u ? fabs(z) : z;\n"
+-    "  float zz = (q & 0x4000u) != 0u ? zz0 - n * floor(zz0 / n) : clamp(zz0, 0.0f, n - 1.0f);\n"
++    "  float mz = zz0 - 2.0f * n * floor(zz0 / (2.0f * n));      /* z mod 2n, for the periodic mirror */\n"
++    "  float zz = (q & 0x4000u) != 0u ? zz0 - n * floor(zz0 / n)\n"
++    "           : (q & 0x80000u) != 0u ? (mz > n ? 2.0f * n - mz : mz)\n"
++    "           : clamp(zz0, 0.0f, n - 1.0f);\n"
+     "  return float2(c.x * float(d.x) / float(d.z), (zz * sr + clamp(y * h, 0.5f, h - 0.5f)) / float(d.w));\n"
+     "}\n"
+     "static float4 egt_vsmp(texture2d<float> t, sampler s, float2 c, uint4 d, float z, uint q, float v, bool b) {\n"
+@@ -1225,6 +1232,11 @@ static const char PRELUDE2[] =
+     "}\n"
+     /* the border weight of one wrap axis: q is the SQ_TEX_SAMPLER_WORD0 CLAMP code (see eg_tex_extras), x the
+      * coordinate in texels (the unnormalised RECT coordinate as-is), n the size, lin both filters linear.
++     *   0..3 WRAP / MIRROR / CLAMP_LAST_TEXEL / MIRROR_ONCE_LAST_TEXEL: the axis is not in a border mode, it
++     *     never samples the border, whatever x carries — weight 0.  A 1D resource's forced CLAMP_Y = 0 and a
++     *     2D draw with e.g. WRAP_S + CLAMP_TO_BORDER_T reach this with q < 4; before this guard the q = 0 axis
++     *     fell through to the nearest / ramp branch and blended the border through a don't-care axis (piglit
++     *     texwrap-1D 2026-11-25: "Expected: 255 0 0 204 Observed: 26 229 128 204", 8 rows)
+      *   4 CLAMP_HALF_BORDER (GL_CLAMP): x clamps to [0, n] first; nearest never blends a border (the edge texel),
+      *     linear ramps 0.5 at the edge to 0 at a texel centre (measured on the real HD 5770, tests/texwrap/twprobe)
+      *   5 MIRROR_ONCE_HALF_BORDER (GL_MIRROR_CLAMP): |x|, then 4's rules
+@@ -1234,6 +1246,7 @@ static const char PRELUDE2[] =
+      * GL blends the border into the filter per axis; axes combine as 1 - (1-w)(...) (piglit sample_nearest:
+      * 0.5 / 0.75 / 0.875 for 1 / 2 / 3 axes outside). */
+     "static float egt_wa(uint q, float x, float n, bool lin) {\n"
++    "  if (q < 4u) return 0.0f;\n"
+     "  if (q == 5u || q == 7u) x = fabs(x);\n"
+     "  if (q == 4u || q == 5u) {\n"
+     "    if (!lin) return 0.0f;\n"
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 43dfb95a8..ab6c47384 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -4632,14 +4632,18 @@ have_programs:
+         if (vol) {
+             /* WORD1 TEX_DEPTH [26:14] (evergreend.h S_030004_TEX_DEPTH); slices padded like cube faces.  Sampler
+              * word 0: CLAMP_Y [5:3], CLAMP_Z [8:6] (0 SQ_TEX_WRAP), Z_FILTER [14:13] (2 linear); a MIRROR_ONCE
+-             * code (5 / 7) on Y / Z fabs's the coordinate (bit 16 / 17) before the wrap-or-clamp of egt_vuv */
++             * code (3 MIRROR_ONCE_LAST_TEXEL, 5, 7) on Y / Z fabs's the coordinate (bit 16 / 17) before the
++             * wrap-or-clamp of egt_vuv; the MIRROR code 1 (GL_MIRRORED_REPEAT) mirrors periodically (bit 18 /
++             * 19 — the vol field grows to 20 bits per slot, 3 slots = 60 bits of volk) */
+             uint32_t depth = ((w[1] >> 14) & 0x1fff) + 1, sw0 = s->st[5][pg->psb.tex_samp[i] * 3];
++            uint32_t cy = (sw0 >> 3) & 7, cz = (sw0 >> 6) & 7;
+             rows = depth * eg_cube_rows(s, w, md.tex[i].h);
+             md.tex[i].h = rows;
+-            md.vol[i] = depth | (((sw0 >> 13) & 3) == 2 ? 1u << 13 : 0) | (((sw0 >> 6) & 7) == 0 ? 1u << 14 : 0) |
+-                        (((sw0 >> 3) & 7) == 0 ? 1u << 15 : 0) |
+-                        ((((sw0 >> 3) & 7) & 5) == 5 ? 1u << 16 : 0) |
+-                        ((((sw0 >> 6) & 7) & 5) == 5 ? 1u << 17 : 0);
++            md.vol[i] = depth | (((sw0 >> 13) & 3) == 2 ? 1u << 13 : 0) | (cz == 0 ? 1u << 14 : 0) |
++                        (cy == 0 ? 1u << 15 : 0) |
++                        ((cy == 3 || (cy & 5) == 5) ? 1u << 16 : 0) |
++                        ((cz == 3 || (cz & 5) == 5) ? 1u << 17 : 0) |
++                        (cy == 1 ? 1u << 18 : 0) | (cz == 1 ? 1u << 19 : 0);
+         }
+         if (to >= 0) {
+             uint64_t fit = ((uint64_t)s->vram_mb * MiB - to) / md.tex[i].pitch;
+@@ -4819,6 +4823,28 @@ have_programs:
+         for (int k = 0; k < 4; k++) {
+             md.tsw[i][k] = egm_packed16_sel(tf, (w[4] >> (16 + 3 * k)) & 7);
+         }
++        /* the border colour the driver keeps in TD_PS_SAMPLERn_BORDER_RED..ALPHA (or the type constants of
++         * SQ_TEX_SAMPLER_WORD0 BORDER_COLOR_TYPE) is the GL RGBA border, and the hardware samples it as a
++         * texel of the texture's format: it goes through the same DST_SEL (GL_ALPHA -> (1,1,1,bc.a),
++         * GL_LUMINANCE_ALPHA -> (L,L,L,A) with L = bc.r, a 4:4:4:4 storage unswizzles).  The blend runs in
++         * the Metal texture's component space (egt_bc mixes the raw sample, tsw4 maps after the blend), so
++         * the border is inverted through the sel: output j takes component tsw[j] (4 = 0, 5 = 1, never a
++         * storage channel); a replicated component (L / I: several j on one channel) takes the border's R,
++         * so j descends and j = 0 writes last.  Without this the permuted borders of the 2026-11-26
++         * texclamp cluster B: piglit texwrap-*-bordercolor (255,255,255,26), (26,26,26,229),
++         * (229,128,204,26) where (255,255,255,204), (26,26,26,204), (26,229,128,204) belong. */
++        if (md.tsw[i][0] != 4 || md.tsw[i][1] != 4 || md.tsw[i][2] != 4 || md.tsw[i][3] != 4) {
++            float bc[4];
++            memcpy(bc, md.tx[2 * i], sizeof(bc));
++            for (int k = 0; k < 4; k++) {
++                md.tx[2 * i][k] = 0.0f;
++            }
++            for (int j = 3; j >= 0; j--) {
++                if (md.tsw[i][j] < 4) {
++                    md.tx[2 * i][md.tsw[i][j]] = bc[j];
++                }
++            }
++        }
+     }
+ 
+     /* vertex-shader textures: VS resource n is resource 176 + n, VS sampler n is sampler 18 + n (Mesa

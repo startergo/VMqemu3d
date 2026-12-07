@@ -1,0 +1,162 @@
+From: startergo
+Subject: [PATCH] memory, tcg: memory_region_enable_lockless_io (backport of the QEMU 10.1 API)
+
+A device can mark an MMIO region as needing no BQL: TCG loads and stores to it
+(do_ld_mmio_beN, do_ld16_mmio_beN, do_st_mmio_leN, do_st16_mmio_leN) and
+prepare_mmio_access() then skip taking the lock, and the region's reentrancy
+guard is disabled. Regions that do not opt in behave exactly as before.
+
+Used by ati-evergreen-stub (mmio-lockless) so the CP_RB_WPTR ring kick, about
+13k writes/s under glmark2, no longer serialises the vCPUs on the BQL; the
+device takes the BQL itself for every other register.
+
+---
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 1040af2d2..6d1e028e9 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -1968,6 +1968,17 @@ static uint64_t int_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
+     return ret_be;
+ }
+ 
++
++/* BQL for a TCG MMIO access unless the region dispatches without it (memory_region_enable_lockless_io) */
++static inline bool tcg_mmio_bql_lock(MemoryRegion *mr)
++{
++    if (mr->lockless_io || bql_locked()) {
++        return false;
++    }
++    bql_lock();
++    return true;
++}
++
+ static uint64_t do_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
+                                uint64_t ret_be, vaddr addr, int size,
+                                int mmu_idx, MMUAccessType type, uintptr_t ra)
+@@ -1983,9 +1994,13 @@ static uint64_t do_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
+     section = io_prepare(&mr_offset, cpu, full->xlat_section, attrs, addr, ra);
+     mr = section->mr;
+ 
+-    BQL_LOCK_GUARD();
+-    return int_ld_mmio_beN(cpu, full, ret_be, addr, size, mmu_idx,
+-                           type, ra, mr, mr_offset);
++    bool unlock = tcg_mmio_bql_lock(mr);
++    uint64_t r = int_ld_mmio_beN(cpu, full, ret_be, addr, size, mmu_idx,
++                                 type, ra, mr, mr_offset);
++    if (unlock) {
++        bql_unlock();
++    }
++    return r;
+ }
+ 
+ static Int128 do_ld16_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
+@@ -2004,11 +2019,14 @@ static Int128 do_ld16_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
+     section = io_prepare(&mr_offset, cpu, full->xlat_section, attrs, addr, ra);
+     mr = section->mr;
+ 
+-    BQL_LOCK_GUARD();
++    bool unlock = tcg_mmio_bql_lock(mr);
+     a = int_ld_mmio_beN(cpu, full, ret_be, addr, size - 8, mmu_idx,
+                         MMU_DATA_LOAD, ra, mr, mr_offset);
+     b = int_ld_mmio_beN(cpu, full, ret_be, addr + size - 8, 8, mmu_idx,
+                         MMU_DATA_LOAD, ra, mr, mr_offset + size - 8);
++    if (unlock) {
++        bql_unlock();
++    }
+     return int128_make128(b, a);
+ }
+ 
+@@ -2524,9 +2542,13 @@ static uint64_t do_st_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
+     section = io_prepare(&mr_offset, cpu, full->xlat_section, attrs, addr, ra);
+     mr = section->mr;
+ 
+-    BQL_LOCK_GUARD();
+-    return int_st_mmio_leN(cpu, full, val_le, addr, size, mmu_idx,
+-                           ra, mr, mr_offset);
++    bool unlock = tcg_mmio_bql_lock(mr);
++    uint64_t r = int_st_mmio_leN(cpu, full, val_le, addr, size, mmu_idx,
++                                 ra, mr, mr_offset);
++    if (unlock) {
++        bql_unlock();
++    }
++    return r;
+ }
+ 
+ static uint64_t do_st16_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
+@@ -2544,11 +2566,15 @@ static uint64_t do_st16_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
+     section = io_prepare(&mr_offset, cpu, full->xlat_section, attrs, addr, ra);
+     mr = section->mr;
+ 
+-    BQL_LOCK_GUARD();
++    bool unlock = tcg_mmio_bql_lock(mr);
+     int_st_mmio_leN(cpu, full, int128_getlo(val_le), addr, 8,
+                     mmu_idx, ra, mr, mr_offset);
+-    return int_st_mmio_leN(cpu, full, int128_gethi(val_le), addr + 8,
+-                           size - 8, mmu_idx, ra, mr, mr_offset + 8);
++    uint64_t r = int_st_mmio_leN(cpu, full, int128_gethi(val_le), addr + 8,
++                                 size - 8, mmu_idx, ra, mr, mr_offset + 8);
++    if (unlock) {
++        bql_unlock();
++    }
++    return r;
+ }
+ 
+ /*
+diff --git a/include/exec/memory.h b/include/exec/memory.h
+index ef6af5cae..f25bf36d9 100644
+--- a/include/exec/memory.h
++++ b/include/exec/memory.h
+@@ -808,6 +808,9 @@ struct MemoryRegion {
+ 
+     /* For devices designed to perform re-entrant IO into their own IO MRs */
+     bool disable_reentrancy_guard;
++    /* backport of upstream memory_region_enable_lockless_io(): accesses are dispatched without the BQL; the
++     * region's handlers take it themselves where they need it */
++    bool lockless_io;
+ };
+ 
+ struct IOMMUMemoryRegion {
+@@ -2253,6 +2256,12 @@ void memory_region_set_flush_coalesced(MemoryRegion *mr);
+  */
+ void memory_region_clear_flush_coalesced(MemoryRegion *mr);
+ 
++/**
++ * memory_region_enable_lockless_io: dispatch this region's MMIO/PIO accesses without the BQL
++ * (backport of the upstream QEMU 10.1 API).  The region's callbacks must do their own locking.
++ */
++void memory_region_enable_lockless_io(MemoryRegion *mr);
++
+ /**
+  * memory_region_add_eventfd: Request an eventfd to be triggered when a word
+  *                            is written to a location.
+diff --git a/system/memory.c b/system/memory.c
+index 94cb60c83..b199d4c4e 100644
+--- a/system/memory.c
++++ b/system/memory.c
+@@ -2559,6 +2559,13 @@ void memory_region_set_flush_coalesced(MemoryRegion *mr)
+     mr->flush_coalesced_mmio = true;
+ }
+ 
++void memory_region_enable_lockless_io(MemoryRegion *mr)
++{
++    mr->lockless_io = true;
++    /* the reentrancy guard is per-device state that is not safe to touch concurrently */
++    mr->disable_reentrancy_guard = true;
++}
++
+ void memory_region_clear_flush_coalesced(MemoryRegion *mr)
+ {
+     qemu_flush_coalesced_mmio_buffer();
+diff --git a/system/physmem.c b/system/physmem.c
+index 0c2652c25..71f620247 100644
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -2863,7 +2863,7 @@ bool prepare_mmio_access(MemoryRegion *mr)
+ {
+     bool release_lock = false;
+ 
+-    if (!bql_locked()) {
++    if (!mr->lockless_io && !bql_locked()) {
+         bql_lock();
+         release_lock = true;
+     }

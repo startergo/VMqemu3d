@@ -1,0 +1,371 @@
+From: startergo
+Subject: [PATCH] ati-evergreen: gradient sampling, lambda-relative explicit LOD, INTERP omod pairs, position w
+
+Shader-translator and sampler fixes for explicit-LOD, gradient and projective texturing in Apple's 10.6.8 driver:
+
+- SAMPLE_G / SAMPLE_C_G with the SET_GRADIENTS_H / SET_GRADIENTS_V pair that precedes them (the driver builds the
+  gradients from GET_GRADIENTS of the coordinate); GET_GRADIENTS writes all four components.
+- The INTERP output modifier applies to the instruction pair (texture2DProj folds a constant 2.0 there).
+- An explicit LOD is lambda, relative to the base level; MIN/MAX_LOD clamp in the same space; a MIP_FILTER 0 sample
+  reads the base level's slice.
+- The fragment position input's w is the clip w (Metal's [[position]].w is 1/w).
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870): piglit-2012 rows that pass on the real HD 5770 —
+ARB_shader_texture_lod glsl-fs-shadow2DGradARB-{01..09,cumulative}, tex-miplevel-selection-texture2DLod{,-lod},
+shaders glsl-fs-texture2dproj{,-2,-bias,-bias-2}, glsl-fs-texture2drect-proj3/-proj4, fragcoord_w,
+glsl-derivs-swizzle, glsl-clamp-vertex-color, glsl-vs-clamp-1 — 0 -> 22 of 28. glfeat 172 cases = 168 pass / 4 fail
+(point_smooth_stipple, tf_query, tf_query_discard, tex_lod_bias — the last fails the same way on the previous build).
+
+---
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 4da28d8c6..8e7b14dbb 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -1729,34 +1729,41 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             }
+             for (int i = 0; i < d->ntex; i++) {
+                 if (imask & (2u << i)) {
+-                    [src appendFormat:@"#define EG_TEX%d texture2d<uint>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_u(t, c, d, %s)\n",
+-                                      i, i, d->unnorm[i] ? "true" : "false"];
++                    [src appendFormat:@"#define EG_TEX%d texture2d<uint>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_u(t, c, d, %s)\n"
++                                      "#define EG_SMG%d(t, s, c, d, f, h, v) egt_u(t, c, d, %s)\n",
++                                      i, i, d->unnorm[i] ? "true" : "false", i, d->unnorm[i] ? "true" : "false"];
+                 } else if (d->cube[i] && (imask & (0x100000000ull << i))) {
+                     /* a cube with its mip levels: a texture2d_array (slice = face, level = the guest's level,
+                      * measured layout — mip_view); the face is the slice, the coordinate does not move with the level */
+-                    [src appendFormat:@"#define EG_TEX%d texture2d_array<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_cubearr##m(t, s, c, d, v, f)\n",
+-                                      i, i];
++                    [src appendFormat:@"#define EG_TEX%d texture2d_array<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_cubearr##m(t, s, c, d, v, f)\n"
++                                      "#define EG_SMG%d(t, s, c, d, f, h, v) egt_gamarr0(t, s, c, d, f, h, v)\n",
++                                      i, i, i];
+                 } else if (d->cube[i]) {
+-                    [src appendFormat:@"#define EG_TEX%d texture2d<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_cube##m(t, s, c, d, v, f)\n",
+-                                      i, i];
++                    [src appendFormat:@"#define EG_TEX%d texture2d<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_cube##m(t, s, c, d, v, f)\n"
++                                      "#define EG_SMG%d(t, s, c, d, f, h, v) egt_cube0(t, s, c, d, 0.0f, f)\n",
++                                      i, i, i];
+                 } else if (i < 3 && d->vol[i]) {
+-                    [src appendFormat:@"#define EG_TEX%d texture2d<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_vol##m(t, s, c, d, v, f, %uu)\n",
+-                                      i, i, d->vol[i] & 0xfffff];
++                    [src appendFormat:@"#define EG_TEX%d texture2d<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_vol##m(t, s, c, d, v, f, %uu)\n"
++                                      "#define EG_SMG%d(t, s, c, d, f, h, v) egt_vol0(t, s, c, d, 0.0f, f, %uu)\n",
++                                      i, i, d->vol[i] & 0xfffff, i, d->vol[i] & 0xfffff];
+                 } else if (d->tarr[i] && (imask & (0x200000000ull << i))) {
+                     /* an array with its mip levels: a texture2d_array (slice = layer, level = the guest's
+                      * level, the level-major layer layout — mip_view); the layer count is bound rows /
+                      * pad8(declared height) of the tdim the stub kept (d.w = the stacked rows) */
+-                    [src appendFormat:@"#define EG_TEX%d texture2d_array<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_amarr##m(t, s, c, d, v, f)\n#define EG_SMC%d(t, s, c, d, m, v, f, r) egt_cmp(egt_amarr##m(t, s, c, d, v, f).x, r, tx[%d])\n",
+-                                      i, i, i, 2 * i + 1];
++                    [src appendFormat:@"#define EG_TEX%d texture2d_array<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_amarr##m(t, s, c, d, v, f)\n#define EG_SMC%d(t, s, c, d, m, v, f, r) egt_cmp(egt_amarr##m(t, s, c, d, v, f).x, r, tx[%d])\n"
++                                      "#define EG_SMG%d(t, s, c, d, f, h, v) egt_gamarr0(t, s, c, d, f, h, v)\n",
++                                      i, i, i, 2 * i + 1, i];
+                 } else if (d->tarr[i]) {
+                     /* a 1D/2D array texture: one 2D texture with its layers one under the other (egt_auv picks
+                      * the layer from the face argument — the coordinate's Z).  SAMPLE_C keeps its
+                      * after-the-sample compare (egt_cmp, the slot's tx flags): a multi-layer array is not a
+                      * tcmp depth2d_array (the tcmp gate in the stub) */
+-                    [src appendFormat:@"#define EG_TEX%d texture2d<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_arr##m(t, s, c, d, v, f)\n#define EG_SMC%d(t, s, c, d, m, v, f, r) egt_cmp(egt_arr##m(t, s, c, d, v, f).x, r, tx[%d])\n",
+-                                      i, i, i, 2 * i + 1];
++                    [src appendFormat:@"#define EG_TEX%d texture2d<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_arr##m(t, s, c, d, v, f)\n#define EG_SMC%d(t, s, c, d, m, v, f, r) egt_cmp(egt_arr##m(t, s, c, d, v, f).x, r, tx[%d])\n"
++                                      "#define EG_SMG%d(t, s, c, d, f, h, v) egt_arr0(t, s, c, d, 0.0f, f)\n",
++                                      i, i, i, 2 * i + 1, i];
+                 } else if (d->tcmp[i]) {
+-                    [src appendFormat:@"#define EG_TEX%d depth2d<float>\n#define EG_SMC%d(t, s, c, d, m, v, f, r) egt_d##m(t, s, c, v, r)\n", i, i];
++                    [src appendFormat:@"#define EG_TEX%d depth2d<float>\n#define EG_SMC%d(t, s, c, d, m, v, f, r) egt_d##m(t, s, c, v, r)\n"
++                                      "#define EG_SMGC%d(t, s, c, d, f, r, h, v) egt_gd0(t, s, c, r, h, v)\n", i, i, i];
+                 }
+             }
+             [src appendString:@(d->msl)];
+@@ -1994,8 +2001,15 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             if (nl > 1) {
+                 uint32_t mf = (w >> 15) & 3;
+                 sd.mipFilter = mf == 2 ? MTLSamplerMipFilterLinear : MTLSamplerMipFilterNearest;
+-                sd.lodMinClamp = MIN(MAX((d->samp1[i] & 0xfff) / 256.0f, (float)d->tex[i].mbase), (float)(nl - 1));
+-                sd.lodMaxClamp = MAX(sd.lodMinClamp, MIN(((d->samp1[i] >> 12) & 0xfff) / 256.0f, (float)(nl - 1)));
++                /* MIN_LOD / MAX_LOD are lambda (base-relative) clamps — GL clamps level = base + lambda to
++                 * [base + minlod, base + maxlod], the hardware adds BASE_LEVEL after the clamp (the real
++                 * Mac's answers, piglit tex-miplevel-selection-texture2DLod-lod-bias: baselevel 4, minlod 3,
++                 * maxlod 3 expects level 5 = min(4+3, last); the guest clamped to the base with the plain
++                 * MIN(MAX(minlod, mbase), last) reading).  Metal's clamps are absolute levels, so mbase joins
++                 * both bounds; the cap stays the last level of the view. */
++                sd.lodMinClamp = MIN((float)d->tex[i].mbase + (d->samp1[i] & 0xfff) / 256.0f, (float)(nl - 1));
++                sd.lodMaxClamp = MAX(sd.lodMinClamp,
++                                     MIN((float)d->tex[i].mbase + ((d->samp1[i] >> 12) & 0xfff) / 256.0f, (float)(nl - 1)));
+             }
+             sd.normalizedCoordinates = !d->unnorm[i];
+             sd.sAddressMode = am(w & 7);
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index f125945c8..d8e40f74c 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -72,6 +72,9 @@ typedef struct Ctx {
+     int loops, open;                /* LOOP_START_DX10 count / nesting (per-thread for loops) */
+     int idx;                        /* ALU word0 [28:26] INDEX_MODE of the instruction being decoded */
+     int *ar_used;                   /* set when MOVA_INT / a relative operand appeared (only then is ar declared) */
++    int ghv[2];                     /* the H / V gradient a following SAMPLE_G of this TEX clause consumes: the
++                                     * GPR + 1 of SET_GRADIENTS_H / _V (r600d.h:3741-3742), 0 when not set */
++    int gsel[2][4];                 /* its four source selects */
+ } Ctx;
+ 
+ static void fail(Ctx *c, const char *fmt, ...)
+@@ -523,6 +526,16 @@ static void alu_clause(Ctx *c, uint32_t addr, uint32_t count, const int kb[2], c
+             }
+             if (omod) {
+                 bp(c->o, "      r[%d] *= %s;\n", sl, omod == 1 ? "2.0f" : omod == 2 ? "4.0f" : "0.5f");
++                /* the INTERP unit works in pairs (x+y, z+w): a pair leader's omod scales BOTH results and the
++                 * follower's own omod field is don't-care (the pair is one interpolation instruction on the
++                 * hardware).  Apple's driver folds a projection's constant divide into slot x's omod alone —
++                 * texture2DProj(tex, vec3(uv, 2.0)) compiles to INTERP omod /2 on slots x and z and the y result
++                 * reads halved on the real card (piglit glsl-fs-texture2dproj*, 2026-11-27); our per-slot
++                 * reading left t undivided and the row blue where red was expected */
++                if ((sl == 0 || sl == 2) && !strncmp(op->name, "INTERP_", 7) && i + 1 < ng && ops[i + 1] &&
++                    slot_of[i + 1] == sl + 1 && !strcmp(op->name, ops[i + 1]->name)) {
++                    bp(c->o, "      r[%d] *= %s;\n", sl + 1, omod == 1 ? "2.0f" : omod == 2 ? "4.0f" : "0.5f");
++                }
+             }
+             if (clamp) {
+                 bp(c->o, "      r[%d] = saturate(r[%d]);\n", sl, sl);
+@@ -713,9 +726,24 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         bp(c->o, "    }\n");
+         return;
+     }
++    if (op == 0x0b || op == 0x0c) {
++        /* SET_GRADIENTS_H / SET_GRADIENTS_V (r600d.h:3741-3742): no destination — the src register's selected
++         * components become the H / V gradient the SAMPLE_G (0x14) / SAMPLE_C_G (0x1c) of the SAME TEX clause
++         * samples with (Mesa sfn_instr_tex.cpp emit_set_gradients; r600_asm.c:1542 starts a fresh CF at
++         * SET_GRADIENTS_H so the gradients and the sample always share one clause).  Apple's driver builds them
++         * from GET_GRADIENTS of the (negated) coordinate — the shadow2DGradARB programs, 2026-11-27.  The
++         * SAMPLE guards below (coordinate types, offsets, selectors) do not apply: those word bits are
++         * don't-care here. */
++        c->ghv[op == 0x0b ? 0 : 1] = src + 1;
++        memcpy(c->gsel[op == 0x0b ? 0 : 1], ssel, sizeof ssel);
++        return;
++    }
+     if (op != 0x07 && op != 0x08 && op != 0x10 && op != 0x11 && op != 0x12 && op != 0x13 &&
+-        !((op == 0x18 || op == 0x1a) && c->stage == 2)) {
+-        /* SAMPLE, SAMPLE_L, SAMPLE_LB, SAMPLE_LZ, GET_GRADIENTS_H/V; SAMPLE_C / SAMPLE_C_LB in a pixel shader */
++        !((op == 0x18 || op == 0x1a || op == 0x14 || op == 0x1c) && c->stage == 2) &&
++        op != 0x0b && op != 0x0c) {
++        /* SAMPLE, SAMPLE_L, SAMPLE_LB, SAMPLE_LZ, GET_GRADIENTS_H/V; SAMPLE_C / SAMPLE_C_LB, SAMPLE_G /
++         * SAMPLE_C_G and the SET_GRADIENTS pair in a pixel shader.  The rest of the gradient family
++         * (0x15-0x17, 0x1d-0x1f) falls to the named refusal below. */
+         fail(c, "texture instruction %#x", op);
+         return;
+     }
+@@ -736,14 +764,40 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         if (c->stage == 0) {
+             bp(c->o, "    { float4 t = 0.0f;\n");
+         } else {
+-            bp(c->o, "    { float4 t = float4(%s(float2(R[%d].%c, R[%d].%c)), 0.0f, 0.0f);\n",
+-               op == 0x07 ? "dfdx" : "dfdy", src, CH[ssel[0]], src, CH[ssel[1]]);
++            /* the per-component derivative of the four selected source components: dFdx(v.ywxz) selects
++             * (y, w, x, z) and every selected component's derivative is a result component (piglit
++             * glsl-derivs-swizzle: its z/w probes read 0 with the two-component form).  The 4 / 5 selects
++             * are the 0 / 1 constants (eg_sq.h V_SQ_TEX_WORD2_SRC_SEL). */
++            char sc[4][24];
++            for (int k = 0; k < 4; k++) {
++                snprintf(sc[k], sizeof(sc[k]), ssel[k] == 4 ? "0.0f" : ssel[k] == 5 ? "1.0f" : "R[%d].%c",
++                         ssel[k] == 4 || ssel[k] == 5 ? 0 : src, CH[ssel[k] & 3]);
++            }
++            bp(c->o, "    { float4 t = %s(float4(%s, %s, %s, %s));\n",
++               op == 0x07 ? "dfdx" : "dfdy", sc[0], sc[1], sc[2], sc[3]);
+         }
+         dst_swizzle(c, dst, sel, "t");
+         bp(c->o, "    }\n");
+         return;
+     }
+-    k = tex_slot(c, res, samp, unnorm, c->stage == 2 && (op == 0x18 || op == 0x1a));
++    if ((op >= 0x14 && op <= 0x17) || (op >= 0x1c && op <= 0x1f)) {
++        /* the gradient sample family (r600d.h:3749-3751, 3755-3757): SAMPLE_G 0x14 and SAMPLE_C_G 0x1c with the
++         * clause's SET_GRADIENTS pair are translated; the _L / _LB / _LZ variants (an explicit level or bias
++         * beside the gradients) have no MSL form and refuse. */
++        if (c->stage != 2) {
++            fail(c, "texture instruction %#x in stage %d (gradients are fragment-only)", op, c->stage);
++            return;
++        }
++        if (op != 0x14 && op != 0x1c) {
++            fail(c, "texture instruction %#x (level/bias beside the gradients)", op);
++            return;
++        }
++        if (!c->ghv[0] || !c->ghv[1]) {
++            fail(c, op == 0x14 ? "SAMPLE_G without SET_GRADIENTS" : "SAMPLE_C_G without SET_GRADIENTS");
++            return;
++        }
++    }
++    k = tex_slot(c, res, samp, unnorm, c->stage == 2 && (op == 0x18 || op == 0x1a || op == 0x1c));
+     /* the level of detail (r600_isa.c opcodes): SAMPLE implicit (pixel shader; derivatives), SAMPLE_L the level in
+      * the coordinate's W select, SAMPLE_LB implicit plus a bias in W, SAMPLE_LZ level 0, SAMPLE_C_LB implicit plus
+      * the W-select bias beside its Z-select reference (r600d.h:3756); a vertex shader has no derivatives, so
+@@ -776,9 +830,46 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+     } else {
+         /* the sampler's LOD bias (tx[2k + 1].x) joins an implicit level of detail (m 1); border colour: egt_bc */
+         char lvb[64];
+-        snprintf(lvb, sizeof(lvb), m ? "(%s + tx[%d].x)" : "%s", lv, 2 * k + 1);
++        if (m) {
++        snprintf(lvb, sizeof(lvb), "(%s + tx[%d].x)", lv, 2 * k + 1);   /* the implicit LOD + the sampler's bias */
++    } else {
++        snprintf(lvb, sizeof(lvb), "(%s + float((as_type<uint>(tx[%d].y) >> 12) & 0xfu))", lv, 2 * k + 1);
++        /* m 0: the explicit lambda is base-relative — add the mip path's base level from the tx flags' bits
++         * [15:12] (0 when there is no mip path) */
++    }
+         bp(c->o, "    { float2 tc = float2(R[%d].%c, R[%d].%c);\n", src, CH[ssel[0]], src, CH[ssel[1]]);
+-        if (op == 0x18 || op == 0x1a) {
++        if (op == 0x14 || op == 0x1c) {
++            /* SAMPLE_G (0x14) / SAMPLE_C_G (0x1c) with the gradients this clause's SET_GRADIENTS_H / _V pair
++             * loaded (Apple's texture2DGradARB / shadow2DGradARB, the 2026-11-27 captures): H.xy and V.xy as the
++             * MSL gradient2d vectors.  SAMPLE_C_G keeps the SAMPLE_C layout (r600d.h:3755): src.xy texcoord,
++             * src.z the face / array index, src.w the depth reference.  The LOD bias does not join a gradient
++             * sample (Metal has no bias + gradient form; noted with the mip sampler's clamps, which still
++             * apply). */
++            char gc[2][2][16];
++            for (int j = 0; j < 2; j++) {
++                for (int q = 0; q < 2; q++) {
++                    int g = c->ghv[j] - 1, se = c->gsel[j][q];
++                    snprintf(gc[j][q], sizeof(gc[j][q]), se == 4 ? "0.0f" : se == 5 ? "1.0f" : "R[%d].%c",
++                             se < 4 ? g : 0, CH[se & 3]);
++                }
++            }
++            char gh[48], gv[48];
++            snprintf(gh, sizeof(gh), "float2(%s, %s)", gc[0][0], gc[0][1]);
++            snprintf(gv, sizeof(gv), "float2(%s, %s)", gc[1][0], gc[1][1]);
++            if (op == 0x1c) {
++                char rf[32];
++                if (ssel[3] < 4) {
++                    snprintf(rf, sizeof(rf), "R[%d].%c", src, CH[ssel[3]]);
++                } else {
++                    snprintf(rf, sizeof(rf), "%s", ssel[3] == 5 ? "1.0f" : "0.0f");
++                }
++                bp(c->o, "      float4 t = tsw4(egt_bc(float4(EG_SMGC%d(t%d, s%d, tc, tdim[%d], %s, %s, %s, %s)), tc, %s,"
++                   " tdim[%d], tx[%d], tx[%d]), tsw[%d]);\n", k, k, k, k, fz, rf, gh, gv, fz, k, 2 * k, 2 * k + 1, k);
++            } else {
++                bp(c->o, "      float4 t = tsw4(egt_bc(EG_SMG%d(t%d, s%d, tc, tdim[%d], %s, %s, %s), tc, %s, tdim[%d],"
++                   " tx[%d], tx[%d]), tsw[%d]);\n", k, k, k, k, fz, gh, gv, fz, k, 2 * k, 2 * k + 1, k);
++            }
++        } else if (op == 0x18 || op == 0x1a) {
+             /* SAMPLE_C (glfeat shadow_compare: "SAMPLE_C R0.x___, R0.xy0z"): the reference is the coordinate's W
+              * select.  SAMPLE_C_LB (0x1a, piglit glsl-fs-shadow2D-bias: "SAMPLE_C_LB R0.x___, R0.xyzw"): the
+              * reference is the Z select and W carries the LOD bias instead (r600d.h:3756: src.xy texcoord,
+@@ -811,6 +902,8 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+ 
+ static void fetch_clause(Ctx *c, uint32_t addr, uint32_t count)
+ {
++    c->ghv[0] = c->ghv[1] = 0;   /* the gradients are clause state: SET_GRADIENTS_H/V load them for the
++                                  * SAMPLE_G / SAMPLE_C_G of the SAME clause (r600_asm.c:1542 keeps them there) */
+     for (uint32_t i = 0; i < count && !c->err; i++) {
+         size_t p = (size_t)addr * 8 + i * 16;
+         tex_fetch(c, w32(c, p), w32(c, p + 4), w32(c, p + 8));
+@@ -1150,6 +1243,14 @@ static const char PRELUDE2[] =
+     "static float4 egt_f1(texture2d<float> t, sampler s, float2 c, uint4 d, float v) {\n"
+     "  return t.sample(s, c * float2(d.xy) / float2(d.zw), bias(v));\n"
+     "}\n"
++    /* egt_g0: SAMPLE_G (0x14) — the gradients this TEX clause's SET_GRADIENTS_H / _V loaded, H and V as the
++     * two MSL gradient2d vectors (Apple's texture2DGradARB; the driver's V gradient comes from the negated
++     * coordinate — dFdy of it — and the LOD a sign-insensitive max over the four components).  The sampler's
++     * own LOD bias does not reach a gradient2d sample (Metal has no bias + gradient form) — an approximation
++     * noted with the mip sampler's lodMinClamp / lodMaxClamp, which still apply. */
++    "static float4 egt_g0(texture2d<float> t, sampler s, float2 c, uint4 d, float2 h, float2 v) {\n"
++    "  return t.sample(s, c * float2(d.xy) / float2(d.zw), gradient2d(h, v));\n"
++    "}\n"
+     /* a 1D/2D array texture as a 2D texture with its layers one under the other, pad8(height) rows apart
+      * (measured 2026-11-26: fbo-generatemipmap-array's 128x1x4 layers 0x1000 = 8 x 512 apart, its 128x128x4
+      * level-0 block 0x10000 = 4 x 64 KiB, maxlayers' 1x1x256 layers 0x100 = 8 x 32): d.xy the declared size,
+@@ -1190,6 +1291,13 @@ static const char PRELUDE2[] =
+     "                     clamp(c.y * float(d.y), 0.5f, float(d.y) - 0.5f)) / float2(d.xy);\n"
+     "  return t.sample(s, uv, uint(clamp(rint(f), 0.0f, n - 1.0f)), bias(v));\n"
+     "}\n"
++    "static float4 egt_gamarr0(texture2d_array<float> t, sampler s, float2 c, uint4 d, float f, float2 h, float2 v) {\n"
++    "  float sr = ceil(float(d.y) / 8.0f) * 8.0f;\n"
++    "  float n = floor(float(d.w) / sr + 0.5f);\n"
++    "  float2 uv = float2(clamp(c.x * float(d.x), 0.5f, float(d.x) - 0.5f),\n"
++    "                     clamp(c.y * float(d.y), 0.5f, float(d.y) - 0.5f)) / float2(d.xy);\n"
++    "  return t.sample(s, uv, uint(clamp(rint(f), 0.0f, n - 1.0f)), gradient2d(h, v));\n"
++    "}\n"
+     /* CUBE: the GL cube-map face table (tc, sc, 2 * major axis, face 0..5 = +X -X +Y -Y +Z -Z) */
+     "static float4 egx_cube(float3 v) {\n"
+     "  float ax = fabs(v.x), ay = fabs(v.y), az = fabs(v.z);\n"
+@@ -1329,6 +1437,10 @@ static const char PRELUDE2[] =
+     "static float egt_d1(depth2d<float> t, sampler s, float2 c, float v, float r) {\n"
+     "  return t.sample_compare(s, c, r, bias(v));\n"
+     "}\n"
++    /* SAMPLE_C_G (0x1c): the shadow compare with the clause's SET_GRADIENTS pair — Apple's shadow2DGradARB */
++    "static float egt_gd0(depth2d<float> t, sampler s, float2 c, float r, float2 h, float2 v) {\n"
++    "  return t.sample_compare(s, c, r, gradient2d(h, v));\n"
++    "}\n"
+     "static float4 egt_u(texture2d<uint> t, float2 c, uint4 d, bool un) {\n"
+     "  float2 sz = float2(d.zw);\n"
+     "  return as_type<float4>(t.read(uint2(clamp(floor(un ? c : c * float2(d.xy)), float2(0.0f), sz - 1.0f))));\n"
+@@ -1646,6 +1758,11 @@ char *egx_translate_lc(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+          * unnormalised, or its bytes not readable): sample, filter, compare (the approximation above) */
+         bp(&o, "#ifndef EG_SMC%d\n#define EG_SMC%d(t, s, c, d, m, v, f, r) egt_cmp(egt_f##m(t, s, c, d, v).x, r, tx[%d])\n#endif\n",
+            i, i, 2 * i + 1);
++        /* the gradient forms' defaults (the host's overrides follow the EG_SMP / EG_SMC ones) */
++        bp(&o, "#ifndef EG_SMG%d\n#define EG_SMG%d(t, s, c, d, f, h, v) egt_g0(t, s, c, d, h, v)\n#endif\n",
++           i, i);
++        bp(&o, "#ifndef EG_SMGC%d\n#define EG_SMGC%d(t, s, c, d, f, r, h, v) egt_cmp(egt_g0(t, s, c, d, h, v).x, r, tx[%d])\n#endif\n",
++           i, i, 2 * i + 1);
+     }
+     if (zexp || ncol > 1) {
+         bp(&o, "struct EgFOut { EG_OUT c [[color(0)]];");
+@@ -1677,7 +1794,10 @@ char *egx_translate_lc(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+            " float fdepth = in.pos.z;\n"
+            "  uint st = 0u; bool pred = false; uint stk[32]; int sp = 0;%s\n"
+            "  for (int i = 0; i < 128; i++) R[i] = 0.0f;\n"
+-           "  if (eg_posaddr < 128u) R[eg_posaddr] = in.pos;   /* SPI_PS_IN_CONTROL_0.POSITION_ENA */\n"
++           "  if (eg_posaddr < 128u) R[eg_posaddr] = float4(in.pos.xyz, 1.0f / in.pos.w);   /* SPI_PS_IN_CONTROL_0\n"
++    "   * POSITION_ENA: Metal's [[position]] carries (win x, y, z, 1/w) — the hardware's position input keeps\n"
++    "   * the CLIP w in the fourth component (Apple's gl_FragCoord.w programs are RECIP of it, piglit\n"
++    "   * fragcoord_w: w = 2.0 in the VS wants 0.5 out; glsl-fs-fragcoord-zw-perspective's colour probes) */\n"
+            "  if ((eg_ffinfo & 0x8000u) != 0u) { R[(eg_ffinfo >> 8) & 0x7fu][(eg_ffinfo >> 4) & 3u] ="
+            " eg_ff ? 1.0f : -1.0f; }   /* SPI_PS_IN_CONTROL_1.FRONT_FACE_ENA: +1.0 front / -1.0 back */\n"
+            "  float4 vin[%d] = {", cols.s ? cols.s : "", p_ar ? " int ar = 0;" : "", np);
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index b83b84934..b58651d8b 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -4871,6 +4871,28 @@ have_programs:
+         md.tex[i].pitch = (((w[0] >> 6) & 0xfff) + 1) * 8 * tb;
+         md.tex[i].w = ((w[0] >> 18) & 0x3fff) + 1;
+         md.tex[i].h = (w[1] & 0x3fff) + 1;
++        /* a non-mip-filtered sample (sampler WORD0 MIP_FILTER 0 — GL NEAREST / LINEAR) still samples the BASE
++         * level (WORD4 [31:28]), not level 0: the mip path further below is not taken, and binding level 0's
++         * slice read the wrong level whenever BASE_LEVEL > 0 (piglit tex-miplevel-selection-texture2DLod{,
++         * -lod,-lod-bias}: baselevel 1, mipfilter "no", expected level 1 / observed level 0, 2026-11-27).
++         * Rebase the VRAM view to level b's slice: level 0 is the resource base, levels 1.. start at WORD3 at
++         * egm_mip_bytes' offsets, a level's block is pow2-at-least-8 of (lw >> b) x (lh >> b) — the same
++         * layout mip_view walks (egm_mip_pitch).  The normalized coordinate is level-independent, so the
++         * declared tdim becomes the level's own size (the egt_f0 rescale stays a no-op). */
++        {
++            uint32_t b = (w[4] >> 28) & 0xf;
++            if (b && b <= (w[5] & 0xf) && !cube && !vol && !(arr && layers > 1) &&
++                !((s->st[5][pg->psb.tex_samp[i] * 3] >> 15) & 3)) {
++                int64_t mo = eg_vram_off(s, (uint64_t)w[3] << 8);
++                if (mo >= 0) {
++                    to = mo + egm_mip_bytes(md.tex[i].w, md.tex[i].h, b, tb);
++                    md.tex[i].pitch = egm_pow2_at_least(md.tex[i].w >> b ? md.tex[i].w >> b : 1, 8) * tb;
++                    md.tex[i].w = md.tex[i].w >> b ? md.tex[i].w >> b : 1;
++                    md.tex[i].h = md.tex[i].h >> b ? md.tex[i].h >> b : 1;
++                    md.tex[i].nlev = 1;
++                }
++            }
++        }
+         md.tdim[i][0] = md.tex[i].w;
+         md.tdim[i][1] = md.tex[i].h;
+         gpointer zd;
+@@ -5272,6 +5294,17 @@ have_programs:
+                 md.tex[i].mip_off = mo;
+                 md.tex[i].nlev = (w[5] & 0xf) + 1;
+                 md.tex[i].mbase = w[4] >> 28;     /* GL: level max(base, lambda): the sampler's LOD floor */
++                if (md.tex[i].mbase) {
++                    /* the base level also reaches the shader: SAMPLE_L's operand is lambda (base-relative —
++                     * Apple's driver passes scale - baselevel, piglit tex-miplevel-selection-texture2DLod:
++                     * baselevel 1, scale 2 expects level 2, the guest sampled 1) and the level it samples is
++                     * base + lambda; the MSL adds it back from the tx flags' bits [15:12] (egt_bc's own use
++                     * of the flags stops at bit 11) */
++                    uint32_t fl;
++                    memcpy(&fl, &md.tx[2 * i + 1][1], 4);
++                    fl |= (md.tex[i].mbase & 0xf) << 12;
++                    memcpy(&md.tx[2 * i + 1][1], &fl, 4);
++                }
+                 md.tex[i].lw = md.tdim[i][0];
+                 md.tex[i].lh = md.tdim[i][1];
+                 if (cube) {

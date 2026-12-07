@@ -1,0 +1,198 @@
+From: startergo
+Subject: [PATCH] tcg, x86: opt-in host scheduling and TLB switches for an x86 guest on Apple silicon
+
+All off unless their environment variable is set to 1:
+- QEMU_VCPU_QOS: vCPU threads and the main-loop thread at user-interactive QoS, so a
+  thread preempted while it holds the BQL gets a core back first on an oversubscribed host
+  (Snow Leopard spinlock / TLB-IPI timeout panics with -smp 4 at host load ~30).
+- PVG_TCG_TSO: each MTTCG vCPU thread switches on the hardware x86 memory ordering
+  (thread_set_x86_64_compat, looked up with dlsym; fails closed), and blocks it translates
+  leave out the barriers that emulate x86 ordering.  x86 guests only.
+- PVG_TCG_KEEP_PHYS_TLB: a CR3 write keeps the MMU_PHYS_IDX TLB (the page-table walker's
+  guest-physical index); every other index, the jump cache and all other flushes as before,
+  and the full flush in SMM.
+PVG_TCG_TSO and PVG_TCG_KEEP_PHYS_TLB are ported from nfzerox/VirtualIntelMacOnAppleSilicon
+(Source/vendor/qemu, GPL-2.0).
+
+---
+diff --git a/accel/tcg/tcg-accel-ops-mttcg.c b/accel/tcg/tcg-accel-ops-mttcg.c
+index bdcc385ae..1bcfb8807 100644
+--- a/accel/tcg/tcg-accel-ops-mttcg.c
++++ b/accel/tcg/tcg-accel-ops-mttcg.c
+@@ -24,6 +24,14 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#ifdef __APPLE__
++#include <pthread/qos.h>
++#endif
++#if defined(__APPLE__) && defined(__aarch64__)
++#include <dlfcn.h>
++#include <mach/kern_return.h>
++#endif
++#include "hw/core/cpu.h"
+ #include "system/tcg.h"
+ #include "system/replay.h"
+ #include "system/cpu-timers.h"
+@@ -69,6 +77,39 @@ static void *mttcg_cpu_thread_fn(void *arg)
+     assert(tcg_enabled());
+     g_assert(!icount_enabled());
+ 
++#ifdef __APPLE__
++    /* QEMU_VCPU_QOS=1 (opt-in): vCPU threads at user-interactive QoS.  On an oversubscribed host a vCPU preempted while
++     * it holds the BQL stalls every other vCPU; the guest sees CPUs that ignore interrupts for seconds (Snow Leopard
++     * "Spinlock acquisition timed out" / "TLB invalidation IPI timeout" panics with -smp 4 at host load ~30).  The
++     * scheduler prefers user-interactive threads over default-QoS work, so a BQL holder gets back on a core first. */
++    {
++        const char *q = getenv("QEMU_VCPU_QOS");
++        if (q && !strcmp(q, "1")) {
++            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++        }
++    }
++#endif
++#if defined(__APPLE__) && defined(__aarch64__)
++    /* PVG_TCG_TSO=1: hardware x86 memory ordering for this vCPU thread before it translates or runs any block.
++     * thread_set_x86_64_compat (libsystem_kernel, private, Rosetta's TSO switch) is kernel-managed thread state
++     * restored across context switches.  Fail closed: without it, blocks without ordering barriers are unsafe. */
++    const char *tso = getenv("PVG_TCG_TSO");
++    if (tso && !strcmp(tso, "1")) {
++        kern_return_t (*enable)(uint32_t) = dlsym(RTLD_DEFAULT, "thread_set_x86_64_compat");
++        kern_return_t r = enable ? enable(1) : KERN_NOT_SUPPORTED;
++        if (strcmp(target_name(), "x86_64") && strcmp(target_name(), "i386")) {
++            fprintf(stderr, "PVG_TCG_TSO: hardware TSO is for x86 guests\n");
++            exit(EXIT_FAILURE);
++        }
++        if (r != KERN_SUCCESS) {
++            fprintf(stderr, "PVG_TCG_TSO: hardware TSO unavailable on CPU %d (%d)\n", cpu->cpu_index, r);
++            exit(EXIT_FAILURE);
++        }
++        tcg_host_tso_enabled();
++        fprintf(stderr, "PVG_TCG_TSO: hardware TSO on for CPU %d\n", cpu->cpu_index);
++    }
++#endif
++
+     rcu_register_thread();
+     force_rcu.notifier.notify = mttcg_force_rcu;
+     force_rcu.cpu = cpu;
+diff --git a/accel/tcg/tcg-accel-ops.h b/accel/tcg/tcg-accel-ops.h
+index 6feeb3f3e..e104a5ce8 100644
+--- a/accel/tcg/tcg-accel-ops.h
++++ b/accel/tcg/tcg-accel-ops.h
+@@ -19,4 +19,7 @@ int tcg_cpu_exec(CPUState *cpu);
+ void tcg_handle_interrupt(CPUState *cpu, int mask);
+ void tcg_cpu_init_cflags(CPUState *cpu, bool parallel);
+ 
++/* the calling vCPU thread runs with the host's hardware x86 memory ordering (PVG_TCG_TSO) */
++void tcg_host_tso_enabled(void);
++
+ #endif /* TCG_ACCEL_OPS_H */
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index 7c897854e..160ba94ea 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -65,9 +65,23 @@
+ #include "tb-internal.h"
+ #include "internal-common.h"
+ #include "internal-target.h"
++#include "tcg-accel-ops.h"
+ #include "tcg/perf.h"
+ #include "tcg/insn-start-words.h"
+ 
++/*
++ * PVG_TCG_TSO=1 (opt-in): every MTTCG vCPU thread runs with Apple silicon's hardware TSO
++ * (tcg-accel-ops-mttcg.c), so code it translates leaves out the barriers that emulate x86 memory ordering.
++ * Per thread: a block translated by a thread without TSO keeps them.  From nfzerox/VirtualIntelMacOnAppleSilicon
++ * (Source/vendor/qemu, GPL-2.0), ported to 10.0.12.
++ */
++static __thread bool host_tso_enabled;
++
++void tcg_host_tso_enabled(void)
++{
++    host_tso_enabled = true;
++}
++
+ TBContext tb_ctx;
+ 
+ /*
+@@ -355,6 +369,11 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
+ #else
+     tcg_ctx->guest_mo = TCG_MO_ALL;
+ #endif
++    if (host_tso_enabled) {
++        /* the host supplies x86's implicit ordering: no barriers for it.  Explicit tcg_gen_mb, atomics and the
++         * slow-path device barriers are untouched. */
++        tcg_ctx->guest_mo &= ~(TCG_MO_LD_LD | TCG_MO_LD_ST | TCG_MO_ST_ST);
++    }
+ 
+  restart_translate:
+     trace_translate_block(tb, pc, tb->tc.ptr);
+diff --git a/system/main.c b/system/main.c
+index 1c0220673..1e25c5e6e 100644
+--- a/system/main.c
++++ b/system/main.c
+@@ -39,12 +39,24 @@
+ 
+ #ifdef CONFIG_DARWIN
+ #include <CoreFoundation/CoreFoundation.h>
++#include <pthread/qos.h>
+ #endif
+ 
+ static void *qemu_default_main(void *opaque)
+ {
+     int status;
+ 
++#ifdef CONFIG_DARWIN
++    /* QEMU_VCPU_QOS=1: the main-loop thread (BQL holder for device emulation and timers) at user-interactive QoS,
++     * see tcg-accel-ops-mttcg.c */
++    {
++        const char *q = getenv("QEMU_VCPU_QOS");
++        if (q && !strcmp(q, "1")) {
++            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++        }
++    }
++#endif
++
+     replay_mutex_lock();
+     bql_lock();
+     status = qemu_main_loop();
+diff --git a/target/i386/helper.c b/target/i386/helper.c
+index 891f7bac4..92c17c0a9 100644
+--- a/target/i386/helper.c
++++ b/target/i386/helper.c
+@@ -170,12 +170,36 @@ void cpu_x86_update_cr0(CPUX86State *env, uint32_t new_cr0)
+ 
+ /* XXX: in legacy PAE mode, generate a GPF if reserved bits are set in
+    the PDPT */
++/*
++ * PVG_TCG_KEEP_PHYS_TLB=1 (opt-in): a CR3 write keeps the MMU_PHYS_IDX TLB.  That index maps guest-physical
++ * addresses to their host backing for the page-table walker (excp_helper.c ptw_idx); CR3 cannot change it.  All
++ * other indexes and the TB jump cache are flushed as before (tlb_flush_by_mmuidx clears the jump cache), and
++ * memory-topology, dirty-tracking, A20, CR0/CR4 and explicit invalidations keep their full flushes.  In SMM the full
++ * flush stays (RSM reloads CR3 before clearing HF_SMM; the physical index also caches secure attributes).
++ * From nfzerox/VirtualIntelMacOnAppleSilicon (Source/vendor/qemu, GPL-2.0), ported to 10.0.12.
++ */
++#ifndef CONFIG_USER_ONLY
++static bool x86_tcg_keep_phys_tlb;
++
++static void __attribute__((constructor)) x86_tcg_keep_phys_tlb_init(void)
++{
++    const char *v = getenv("PVG_TCG_KEEP_PHYS_TLB");
++    x86_tcg_keep_phys_tlb = v && !strcmp(v, "1");
++}
++#endif
++
+ void cpu_x86_update_cr3(CPUX86State *env, target_ulong new_cr3)
+ {
+     env->cr[3] = new_cr3;
+     if (env->cr[0] & CR0_PG_MASK) {
+         qemu_log_mask(CPU_LOG_MMU,
+                         "CR3 update: CR3=" TARGET_FMT_lx "\n", new_cr3);
++#ifndef CONFIG_USER_ONLY
++        if (x86_tcg_keep_phys_tlb && tcg_enabled() && !(env->hflags & HF_SMM_MASK)) {
++            tlb_flush_by_mmuidx(env_cpu(env), ((1u << NB_MMU_MODES) - 1) & ~(1u << MMU_PHYS_IDX));
++            return;
++        }
++#endif
+         tlb_flush(env_cpu(env));
+     }
+ }

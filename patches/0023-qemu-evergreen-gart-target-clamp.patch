@@ -1,0 +1,90 @@
+From: startergo
+Subject: [PATCH] ati-evergreen-stub: clamp GART colour targets to the mapped prefix
+
+Apple's 10.6.8 ATI driver uploads glBufferSubData data into a GART (system-memory) vertex buffer with a byte-copy
+draw whose colour target is the buffer itself, declared 16384 x 16384 (COLOR_8, pitch 16384) and cut by the
+scissor. The GART-target branch sized the target as pitch x height = 256 MiB, above the 64 MiB cap, and refused
+the draw ("colour target not readable"): the buffer kept its old bytes and every later draw read the old vertices
+(a draw 150 ms later included; glFinish before the rewrite hid it).
+
+eg_mapped_prefix() walks the target range page by page through the translation eg_mem_rw uses; the target's
+height is clamped to ceil(mapped / pitch), only the mapped bytes are read into a zeroed host copy, and the 64 MiB
+refusal stays for ranges that really are mapped that far. The write-back sends only bytes the draw changed, so
+rows past the draw's coverage are never written.
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870): a 5-variant VBO-rewrite test failed on the previous
+build and passes on the real HD 5770; with this change all 9 variants pass; with the clamp removed the original
+failure and refusal return. glfeat 142 pass / 1 known fail; glmark2 texture/terrain/refract/buffer within 0.3-5 %.
+
+---
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 3b56220a6..3d3023aec 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -874,6 +874,26 @@ static bool eg_mem_rw(AtiEgStub *s, uint64_t mc, void *buf, uint32_t len, bool w
+     return true;
+ }
+ 
++/* the length of the [mc, mc + len) prefix that translates (page granularity).  Apple's byte-copy targets over a
++ * buffer (glBufferSubData staging -> VBO) are declared 16384 x 16384 COLOR_8 with the scissor left at the whole
++ * window, while the GART maps only the driver's allocation: that mapped prefix is the copy's real extent. */
++static uint32_t eg_mapped_prefix(AtiEgStub *s, uint64_t mc, uint32_t len)
++{
++    uint32_t a = 0;
++
++    while (a < len) {
++        uint32_t n = MIN(len - a, 0x1000 - ((mc + a) & 0xfff));
++        uint64_t x;
++        int k = eg_xlate(s, mc + a, &x);
++
++        if (k == EG_MEM_NONE || (k == EG_MEM_VRAM && x + n > (uint64_t)s->vram_mb * MiB)) {
++            break;
++        }
++        a += n;
++    }
++    return a;
++}
++
+ /* [mc, mc + len) when the GART maps it to guest-physical pages that are contiguous and inside guest RAM: its byte
+  * offset in that RAM block (the Metal buffer of eg_metal_set_guest_ram) */
+ static bool eg_gart_ram(AtiEgStub *s, uint64_t mc, uint64_t len, uint64_t *ram_off)
+@@ -3967,11 +3987,26 @@ have_programs:
+     uint64_t rt_mc = (uint64_t)CTX(0x28c60 + cbr) << 8;
+     if (off < 0) {      /* system memory through the GART: rendered in a copy, written back after the draw */
+         size_t len = (size_t)md.rt.pitch * md.rt.h;
++        /* Apple's byte-copy target over a buffer is declared 16384 x 16384 COLOR_8 (DIM 3fff3fff) and the scissor
++         * is left at the whole window, but the GART maps only the driver's allocation: clamp the copy to that
++         * mapped prefix (measured: glBufferSubData of an 8 KiB GL_DYNAMIC_DRAW VBO, pitch 16384, base GART
++         * 0011209000 — the unclamped 256 MiB read was refused and the VBO stayed stale).  Only bytes the draw
++         * changed are written back, so rows past its coverage never reach guest memory. */
++        uint32_t mapped = eg_mapped_prefix(s, rt_mc, (uint32_t)MIN((uint64_t)len, 64 * MiB));
++
++        if (mapped) {
++            md.rt.h = MIN(md.rt.h, mapped / md.rt.pitch + (mapped % md.rt.pitch ? 1 : 0));
++            len = (size_t)md.rt.pitch * md.rt.h;
++        }
++        if (!mapped || len > 64 * MiB) {
++            eg_refuse(s, "colour target not readable");
++            return;
++        }
+         if (md.rt_ds) {
+             /* the D/S readback extract: rt_host holds the float image the draw renders (16 B/pixel), the original
+              * staging bytes are kept separately for the packed write-back */
+-            rt_orig = g_malloc(len);
+-            if (len > 64 * MiB || !eg_mem_rw(s, rt_mc, rt_orig, len, false)) {
++            rt_orig = g_malloc0(len);
++            if (!eg_mem_rw(s, rt_mc, rt_orig, mapped, false)) {
+                 eg_refuse(s, "colour target not readable");
+                 return;
+             }
+@@ -3979,8 +4014,8 @@ have_programs:
+             md.rt.off = 0;
+             md.rt_host = rt_host;
+         } else {
+-            rt_host = g_malloc(len);
+-            if (len > 64 * MiB || !eg_mem_rw(s, rt_mc, rt_host, len, false)) {
++            rt_host = g_malloc0(len);
++            if (!eg_mem_rw(s, rt_mc, rt_host, mapped, false)) {
+                 eg_refuse(s, "colour target not readable");
+                 return;
+             }

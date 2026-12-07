@@ -1,0 +1,68 @@
+From: startergo
+Subject: [PATCH] ati-evergreen: 32-byte mip row padding for 1/2-byte formats; de-pack the 10_10_10_2 staging
+
+- A plain 2D mip level's row is padded to at least 32 bytes as well as 8 texels (measured from CB_COLOR0_DIM of the
+  driver's clear draws: a 5_6_5 chain stores its 8-wide levels as 16x8 surfaces, pitch 32). The old 8-texel model
+  was right only for 4-byte texels, so 1- and 2-byte format chains read the wrong level bases.
+- The 10_10_10_2 render route de-packs the target's existing words into its RGBA32F staging before a draw. The
+  staging was zero-filled, so a draw covering part of the target (a scissored blit clear) packed zeros over the rest.
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870): piglit-2012 rows that pass on the real HD 5770 —
+fbo/fbo-clear-formats, ARB_texture_rg/fbo-clear-formats and -float, fbo/, ARB_texture_rg/ and EXT_texture_sRGB/
+fbo-generatemipmap-formats — 0 -> 6; texwrap for R8, RG8, R16, RGB4, RGB5, RGBA4, RGB5_A1, LUMINANCE8, RGB10,
+RGB10_A2, RGBA2, R3_G3_B2 still pass. A depth/stencil sweep of 121 rows: 110 pass (109 before).
+
+---
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 4b805a253..666b860f2 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -636,7 +636,12 @@ static uint32_t mip_levels(EgMetal *m, const EgMetalSurface *s, uint64_t *lo, ui
+             sz = (uint64_t)sl[l] * s->tarr;
+         } else {
+             uint32_t w = MAX(1u, s->lw >> l), h = MAX(1u, s->lh >> l);
+-            uint32_t pw = pow2_at_least(w, 8), ph = pow2_at_least(h, 8);
++            /* the level's row is padded to at least 32 bytes as well as 8 texels: the 5_6_5 mip chain of
++             * fbo-clear-formats stores its 8-wide levels as 16x8 surfaces (pitch 32, 256 B apart), while the
++             * 8_8_8_8 chain's are 8x8 (pitch 32, 256 B apart) — measured from the CB_COLOR0_DIM of the clear
++             * draws, boot 5's grade log 2026-11-27.  bpp 1 keeps the old 8-texel model wrong by 4x. */
++            uint32_t minw = MAX(8u, 32u / (uint32_t)bpp);
++            uint32_t pw = pow2_at_least(w, minw), ph = pow2_at_least(h, 8);
+             lp[l] = pw * bpp;
+             sz = (uint64_t)pw * ph * bpp;
+         }
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 5e28ac01a..fc017c12e 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -4375,6 +4375,30 @@ have_programs:
+             rt_host = g_malloc0((size_t)md.rt.w * 16 * md.rt.h);
+             md.rt.off = 0;
+             md.rt_host = rt_host;
++            if (md.rt_ds == 0x1b) {
++                /* the staging holds the shader exports of the WHOLE target, so a partial-coverage draw (a blt
++                 * clear covers one scissored quadrant) must start from the surface's own content de-packed,
++                 * or the pack below writes zeros over every texel the draw did not touch: fbo-clear-formats's
++                 * GL_RGB10/GL_RGB10_A2 read (0,0,0,1) that way (measured 2026-11-27, boot 6).  The field order
++                 * and the COMP_SWAP table are the pack's own, so the round-trip is exact. */
++                static const uint8_t sw4f[4][4] = {
++                    { 0, 1, 2, 3 }, { 2, 1, 0, 3 }, { 3, 2, 1, 0 }, { 3, 0, 1, 2 },
++                };
++                const uint8_t *sw = sw4f[md.rt_pk10 - 1];
++                const uint32_t *src = (const uint32_t *)(const void *)rt_orig;
++                float *f = (float *)(void *)rt_host;
++                uint32_t rw = md.rt.pitch / 4;
++                for (uint32_t y = 0; y < md.rt.h; y++) {
++                    for (uint32_t x = 0; x < md.rt.w && x < rw; x++) {
++                        uint32_t wd = src[(size_t)y * rw + x];
++                        uint32_t q[4] = { wd & 3, (wd >> 2) & 0x3ff, (wd >> 12) & 0x3ff, (wd >> 22) & 0x3ff };
++                        float *p = f + ((size_t)y * md.rt.w + x) * 4;
++                        for (int k = 0; k < 4; k++) {
++                            p[sw[k]] = (float)q[k] / (k ? 1023.0f : 3.0f);
++                        }
++                    }
++                }
++            }
+         } else {
+             rt_host = g_malloc0(len);
+             if (!eg_mem_rw(s, rt_mc, rt_host, mapped, false)) {

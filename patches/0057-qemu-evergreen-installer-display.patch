@@ -1,0 +1,158 @@
+From 6213b62dd9889cc8dfc2c76eb01eea1d38abd408 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 16:30:00 -0500
+Subject: [PATCH] ati-evergreen-stub: what the 10.6.4 installer's ATI driver and
+ the Mac Edition ROM need (BARs, 0x17a4, 27 MHz counter, V_BLANK, SMC)
+
+Five changes, each found by tracing the Mac OS X 10.6.4 restore DVD (ATI5000Controller 6.2.0) and the HD 5870
+Mac Edition ROM's EFI UGA driver (CypLangur.efi) on the emulated card:
+- BAR0 VRAM and BAR2 registers are 64-bit, as on the real card. CypLangur.efi asks PciIo for logical BAR 1
+  and used an unset descriptor with the 32-bit layout. The BARs must stay below 4 GiB (10.6 drops the device
+  above it); the AppleOvmfPkg firmware opens no 64-bit window by default.
+- 0x17a4 bit 2 reads as set: CypLangur.efi's gate for installing UGA and publishing the ATY,* properties.
+- 0x3f40/0x3f38: a 27 MHz counter of guest time latched on a write of 1 (the UGA driver's Delay).
+- CRTC_STATUS (0x6e8c + crtc) V_BLANK for 0.7 ms of each 60 Hz frame while the CRTC is enabled (the 10.6.4
+  driver waited 2 s around its memory-clock change).
+- SMC: a 64 KiB SRAM behind SMC_SRAM_ADDR/SMC_SRAM_DATA (0x200/0x204) and SMC_MSG (0x20c) answered OK.
+  PowerPlay's TF_PhwCypress_InitSMCTable / PopulateMCRegTable read the uploaded firmware header back and
+  failed; PP_Initialize failed, the controller was never marked initialized, and the second framebuffer
+  open met a NULL connector (kernel panic in ATIConnector::getDetailedTimings).
+
+Test (VMqemu3d app build, firmware AppleOvmfPkg 5097241, romfile = the Mac Edition ROM): the 10.6.4 DVD shows
+"Install Mac OS X" at 1920x1080. Installed 10.6.8 with the PC ROM: Setup Assistant, screendump byte-identical
+to the build before the change.
+---
+ hw/display/ati-evergreen-stub.c | 83 +++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 79 insertions(+), 4 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index b9de0adfd..70cb079b7 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -20,8 +20,17 @@
+  *   DDC GPIO blocks 0x6430..0x648c: open-drain lines; the DVI DDC (0x6450) has an EDID (edid-xres x edid-yres);
+  *   HW_REV (0x5564): the device id in [19:4] (ATI5000Controller::getDeviceId reads (HW_REV & 0xffff0) >> 4).
+  *
+- * Layout as the R5xx stub: BAR0 VRAM (prefetchable), BAR2 registers (128 KiB, evergreen), BAR4 I/O; 32-bit BARs
+- * (10.6.8's PCI configurator dropped a device placed above 4 GiB).
++ *   0x3f40/0x3f38: a write of 1 to 0x3f40 latches a 27 MHz counter of guest virtual time into 0x3f38 (the UGA
++ *     driver's microsecond delay polls it);
++ *   CRTC_STATUS (0x6e8c + crtc): V_BLANK for 0.7 ms of each 60 Hz frame of guest time while the CRTC is enabled;
++ *   SMC_SRAM_ADDR/SMC_SRAM_DATA (0x200/0x204): a 64 KiB SMC SRAM (auto-increment unless bit 16 of the address);
++ *   SMC_MSG (0x20c): every host message is answered OK (HOST_SMC_RESP = 1); the SMC firmware itself is not run;
++ *   0x17a4: bit 2 reads as set.  The Mac Edition ROM's UGA driver (CypLangur.efi) gates its whole display setup
++ *     (UgaDraw, AppleFramebufferInfo, the ATY,* properties) on (0x17a4 & 4); hardware meaning not known.
++ *
++ * Layout as the real card: BAR0 64-bit prefetchable VRAM, BAR2 64-bit registers (128 KiB, evergreen), BAR4 I/O.
++ * The BARs must be placed below 4 GiB (10.6.8's PCI configurator dropped a device placed above 4 GiB): the firmware
++ * must not open a 64-bit MMIO window (OVMF: opt/ovmf/X-PciMmio64Mb=0).
+  *
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
+@@ -63,6 +72,26 @@ OBJECT_DECLARE_SIMPLE_TYPE(AtiEgStub, ATI_EG_STUB)
+ #define EG_IO_SIZE      256
+ #define MM_INDEX        0x0000
+ #define MM_DATA         0x0004
++#define EG_REG_17A4     0x17a4  /* CypLangur.efi: display setup only when bit 2 is set (see the header) */
++#define EG_17A4_UGA_GATE 0x4
++#define EG_CNT27_LATCH  0x3f40  /* write 1: latch the 27 MHz reference counter into EG_CNT27 */
++#define EG_CNT27        0x3f38
++#define SMC_SRAM_ADDR   0x200   /* [15:0] byte address; bit 16 SMC_SRAM_AUTO_INC_DIS */
++#define SMC_SRAM_DATA   0x204
++#define SMC_MSG         0x20c   /* [7:0] HOST_SMC_MSG, [15:8] HOST_SMC_RESP (1 = OK) */
++#define EG_FRAME_NS     16666667ull     /* CRTC_STATUS V_BLANK timing: 60 Hz frames ... */
++#define EG_VBLANK_NS    700000ull       /* ... with a 0.7 ms vertical blank (45 of 1125 lines at 1080p) */
++static int eg_crtc_status_reg(hwaddr r)
++{
++    static const uint32_t crtc[6] = { 0, 0xc00, 0x9800, 0xa400, 0xb000, 0xbc00 };
++
++    for (int i = 0; i < 6; i++) {
++        if (r == 0x6e8c + crtc[i]) {    /* EVERGREEN_CRTC_STATUS */
++            return i;
++        }
++    }
++    return -1;
++}
+ #define CONFIG_MEMSIZE  0x5428
+ #define CONFIG_APER_SIZE 0x5430     /* CPU-visible VRAM in MB: ATIRadeonX3000AMDR8xxHWMemory::getHWMemoryApertureSize
+                                      * reads dword 0x150c << 20; the visible size is min(this, CONFIG_MEMSIZE) and the
+@@ -158,6 +187,7 @@ struct AtiEgStub {
+     PCIDevice parent_obj;
+     MemoryRegion vram, mmio, io;
+     uint8_t regs[EG_MMIO_SIZE] QEMU_ALIGNED(8);
++    uint32_t smc_sram[0x10000 / 4];  /* the SMC's 64 KiB SRAM behind SMC_SRAM_ADDR / SMC_SRAM_DATA (big-endian dwords as written) */
+     uint32_t rcount[EG_MMIO_SIZE / 4], wcount[EG_MMIO_SIZE / 4];
+     uint32_t rcount_prev[EG_MMIO_SIZE / 4], wcount_prev[EG_MMIO_SIZE / 4], mwcount[EG_MMIO_SIZE / 4];     /* eg_perf: reads per register in the last interval */
+     uint32_t rwin_r[EG_MMIO_SIZE / 4], rwin_w[EG_MMIO_SIZE / 4];      /* diag regwin: the counters at the window begin */
+@@ -473,6 +503,23 @@ static uint64_t eg_reg_read(AtiEgStub *s, hwaddr off, unsigned size, const char
+         stl_le_p(&s->regs[r], st | (s->hpd & hpd_bit[(r - DC_HPD1_INT_STATUS) / 0xc] ? DC_HPDx_SENSE : 0));
+     } else if ((off & ~3) == CONFIG_APER_SIZE) {
+         stl_le_p(&s->regs[CONFIG_APER_SIZE], s->vram_mb);     /* BAR0 maps all of VRAM */
++    } else if ((off & ~3) == SMC_SRAM_DATA) {
++        uint32_t a = ldl_le_p(&s->regs[SMC_SRAM_ADDR]);
++
++        stl_le_p(&s->regs[SMC_SRAM_DATA], s->smc_sram[(a & 0xfffc) / 4]);
++        if (!(a & (1u << 16)) && (off & 3) + size == 4) {
++            stl_le_p(&s->regs[SMC_SRAM_ADDR], (a & ~0xffffu) | ((a + 4) & 0xffff));
++        }
++    } else if (eg_crtc_status_reg(off & ~3) >= 0) {
++        /* CRTC_STATUS V_BLANK (bit 0) of an enabled CRTC: set for the first EG_VBLANK_NS of each 60 Hz frame of guest
++         * virtual time.  The 10.6.4 driver polls it while it changes the memory clock and otherwise waits 2 s */
++        hwaddr r = off & ~3;
++        bool on = ldl_le_p(&s->regs[r - 0x1c]) & 1;     /* CRTC_CONTROL (0x6e70 + crtc) bit 0: CRTC_MASTER_EN */
++        uint64_t ph = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) % EG_FRAME_NS;
++
++        stl_le_p(&s->regs[r], (ldl_le_p(&s->regs[r]) & ~1u) | (on && ph < EG_VBLANK_NS ? 1u : 0));
++    } else if ((off & ~3) == EG_REG_17A4) {
++        stl_le_p(&s->regs[EG_REG_17A4], ldl_le_p(&s->regs[EG_REG_17A4]) | EG_17A4_UGA_GATE);
+     } else if ((off & ~3) == HW_REV) {
+         stl_le_p(&s->regs[HW_REV], (uint32_t)s->dev_id << 4);
+     } else if ((off & ~3) == P1PLL_CNTL || (off & ~3) == P2PLL_CNTL || (off & ~3) == DCPLL_CNTL) {
+@@ -531,6 +578,28 @@ static void eg_reg_write(AtiEgStub *s, hwaddr off, uint64_t val, unsigned size,
+         hwaddr ix = (off & ~3) - 0xc;
+         stl_le_p(&s->regs[ix], (ldl_le_p(&s->regs[ix]) + 1) & 0xff);
+     }
++    if ((off & ~3) == SMC_SRAM_DATA && (off & 3) == 0 && size == 4) {
++        /* the SMC's SRAM: PowerPlay uploads the SMC firmware and its tables through this window and reads the
++         * firmware header's table locations back (rv770_CopyBytesToSmc / rv770_ReadSmcSramDword) */
++        uint32_t a = ldl_le_p(&s->regs[SMC_SRAM_ADDR]);
++
++        s->smc_sram[(a & 0xfffc) / 4] = (uint32_t)val;
++        if (!(a & (1u << 16))) {
++            stl_le_p(&s->regs[SMC_SRAM_ADDR], (a & ~0xffffu) | ((a + 4) & 0xffff));
++        }
++    }
++    if ((off & ~3) == SMC_MSG) {
++        /* the SMC firmware is not run: every host message is answered "OK" (HOST_SMC_RESP = 1), which is what
++         * rv770_SendMsgToSmc polls for */
++        uint32_t m = ldl_le_p(&s->regs[SMC_MSG]);
++
++        stl_le_p(&s->regs[SMC_MSG], (m & ~0xff00u) | ((m & 0xff) ? 0x100u : 0));
++    }
++    if ((off & ~3) == EG_CNT27_LATCH && (val & 1)) {
++        /* latch the free-running 27 MHz counter (guest virtual time) into 0x3f38; CypLangur.efi's Delay(us) writes
++         * 1 here and polls 0x3f38 until it has advanced by us * 27 + 1 (32-bit wraparound handled by the driver) */
++        stl_le_p(&s->regs[EG_CNT27], (uint32_t)muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), 27, 1000));
++    }
+     if ((off & ~3) == D1_VBLANK_STATUS) {
+         /* VBLANK_ACK clears VBLANK_OCCURRED and the display interrupt status bit; OCCURRED is not guest-writable */
+         uint32_t w = ldl_le_p(&s->regs[D1_VBLANK_STATUS]);
+@@ -7341,8 +7410,14 @@ static void eg_realize(PCIDevice *dev, Error **errp)
+     memory_region_init_io(&s->mmio, OBJECT(s), &eg_mmio_ops, s, "ati-evergreen.mmio", EG_MMIO_SIZE);
+     memory_region_enable_lockless_io(&s->mmio);     /* the handlers take the BQL themselves (eg_mmio_read/write) */
+     memory_region_init_io(&s->io, OBJECT(s), &eg_io_ops, s, "ati-evergreen.io", EG_IO_SIZE);
+-    pci_register_bar(dev, 0, PCI_BASE_ADDRESS_MEM_TYPE_32 | PCI_BASE_ADDRESS_MEM_PREFETCH, &s->vram);
+-    pci_register_bar(dev, 2, PCI_BASE_ADDRESS_MEM_TYPE_32, &s->mmio);
++    /*
++     * The real HD 5870's layout: BAR0 64-bit prefetchable VRAM (0x10/0x14), BAR2 64-bit registers (0x18/0x1c),
++     * BAR4 I/O (0x20).  The Mac Edition ROM's UGA driver (CypLangur.efi) tests bit 0 of BAR1 and, when it is
++     * clear, asks PciIo for the registers as logical BAR 1 without checking the status: with 32-bit BARs that
++     * index is the empty slot at 0x14 and the driver faults on the descriptor it never received.
++     */
++    pci_register_bar(dev, 0, PCI_BASE_ADDRESS_MEM_TYPE_64 | PCI_BASE_ADDRESS_MEM_PREFETCH, &s->vram);
++    pci_register_bar(dev, 2, PCI_BASE_ADDRESS_MEM_TYPE_64, &s->mmio);
+     pci_register_bar(dev, 4, PCI_BASE_ADDRESS_SPACE_IO, &s->io);
+ 
+     {
+-- 
+2.39.0

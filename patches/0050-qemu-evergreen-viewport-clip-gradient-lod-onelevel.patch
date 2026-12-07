@@ -1,0 +1,326 @@
+From: startergo
+Subject: [PATCH] ati-evergreen: guest viewport-rect clip; explicit-gradient LOD as the texel-Jacobian operator norm; one-level textures at level 0; TEX-run loops from 64 clauses
+
+- Metal's viewport is the guest's viewport rect: the stub never applied the PA frustum x/y clip, so a draw with a
+  half-size viewport leaked one column of texels past its edge (x=255 instead of 256). The clip rect is
+  voff +- |vscale| only when the axis offset enable is on; VTX_XY_FMT / CLIP_DISABLE (window-space) draws get the full
+  target rect (stencil pattern POINTLISTs with VTE offsets off and a denormal XSCALE otherwise clipped to 2 px).
+- Explicit-gradient samples (SAMPLE_G, texture2DGradARB) take the LOD as the largest singular value of the texel
+  Jacobian, measured on the reference HD 5770 (texgradprobe sweeps). Implicit-LOD samples keep Metal's hardware LOD:
+  computing the same reading per sample cost glmark terrain 2.3x (105-124 vs 237-328 FPS); speed and visible
+  correctness take precedence over the piglit row arb_shader_texture_lod-texgrad, which stays open (its implicit half
+  reads 0.952941 / 0.047059 vs 0.843137 / 0.156863 at (0,0)).
+- A 2D slot whose bound texture has fewer than 2 levels samples with an explicit level(0).
+- TEX-run loops are emitted from 64 identical clauses (was 512); glfeat fp_chain passes at h512 / h1024 / h2048.
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870): glfeat 183 / 6 (no new failure); the 123-row LOD /
+viewport / clip / scissor / stencil set and the 191-row open-list chunk fail only rows that fail on the parent;
+glmark terrain / texture / refract / phong / jellyfish within noise of the parent in three of four interleaved pairs;
+re-verified 2026-12-01 against 4f0ea0091.
+
+---
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index d62cbdd85..6bc8c1b93 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -1743,6 +1743,11 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             imask |= d->tcmp[i] ? 0x1000000u << i : 0;  /* (SAMPLE_C slots: their own EG_SMCn, below) */
+             imask |= d->tarr[i] && d->tex[i].nlev < 2 ? 0x2000000u << i : 0;  /* (a level-0 array: the stacked
+                                       view, its own EG_SMPn / EG_SMCn, below) */
++            imask |= d->tex[i].nlev < 2 && !(d->cube[i] || (i < 3 && d->vol[i]) || d->tarr[i] || d->tcmp[i])
++                ? 0x4000000ull << i : 0;   /* (a plain 2D slot without a mip chain: egt_nm — the LOD
++                                      lambda compiled out, its own EG_SMPn / EG_SMGn, below.  The
++                                      int / cube / vol / array / compare slots keep their own forms,
++                                      and their own imask bits, first) */
+         }
+         uint64_t volk = 0;      /* 3D textures (slots 0-2): depth and Z / Y modes are compiled into EG_SMPn; 60 bits,
+                                  * 20 per slot ([16] y mirror once, [17] z mirror once, [18] y MIRRORED_REPEAT,
+@@ -1819,6 +1824,16 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                 } else if (d->tcmp[i]) {
+                     [src appendFormat:@"#define EG_TEX%d depth2d<float>\n#define EG_SMC%d(t, s, c, d, m, v, f, r) egt_d##m(t, s, c, v, r)\n"
+                                       "#define EG_SMGC%d(t, s, c, d, f, r, h, v) egt_gd0(t, s, c, r, h, v)\n", i, i, i];
++                } else if (d->tex[i].nlev < 2) {
++                    /* a plain 2D slot whose bound texture has no mip chain: every LOD form samples
++                     * level 0, so the slot compiles to egt_nm (the lambda of egt_f1 / egt_g0 gone —
++                     * the m / v / f / h / v call-site operands too).  The slot's own sampler keeps
++                     * its MIN/MAX_LOD clamps; on a one-level texture they cannot move the sample. */
++                    [src appendFormat:@"#define EG_SMP%d(t, s, c, d, m, v, f) egt_nm(t, s, c, d)\n"
++                                      "#define EG_SMC%d(t, s, c, d, m, v, f, r) egt_cmp(egt_nm(t, s, c, d).x, r, tx[%d])\n"
++                                      "#define EG_SMG%d(t, s, c, d, f, h, v) egt_nm(t, s, c, d)\n"
++                                      "#define EG_SMGC%d(t, s, c, d, f, r, h, v) egt_cmp(egt_nm(t, s, c, d).x, r, tx[%d])\n",
++                                      i, i, 2 * i + 1, i, i, 2 * i + 1];
+                 }
+             }
+             [src appendString:@(d->msl)];
+@@ -2208,7 +2223,10 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             }
+             m->st_passes++;
+         }
+-        MTLViewport vp = { 0, 0, d->rt.w, d->rt.h, 0, 1 };
++        /* Metal clips x/y at NDC 1 of ITS viewport — set it to the guest's viewport rect (vprect, window
++         * coordinates, y-down: vprect.y is the top edge).  RECTLIST keeps the full target (vprect = the
++         * target rect), so its mapping is unchanged.  The z range stays [0,1] as before. */
++        MTLViewport vp = { d->va.vprect[0], d->va.vprect[1], d->va.vprect[2], d->va.vprect[3], 0, 1 };
+         /* the scissor stays inside the attachment (a target cut to the rows that exist is shorter than it) */
+         uint32_t sx = MIN(d->scissor[0], rs.w), sy = MIN(d->scissor[1], rs.h);
+         MTLScissorRect sr = { sx, sy, MIN(d->scissor[2], rs.w - sx), MIN(d->scissor[3], rs.h - sy) };
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 956b89d0f..50d11a204 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -838,13 +838,14 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         snprintf(fz, sizeof(fz), "%s", ssel[2] == 5 ? "1.0f" : "0.0f");
+     }
+     if (c->stage == 0) {
+-        bp(c->o, "    { float4 t = tsw4(egt_f0(%s%d, %s%d, float2(R[%d].%c, R[%d].%c), %s[%d], %s), %s[%d]);\n", tp, k,
++        /* the vertex stage has no tx flags (its samples are level-explicit, m 0 — fl unused) */
++        bp(c->o, "    { float4 t = tsw4(egt_f0(%s%d, %s%d, float2(R[%d].%c, R[%d].%c), %s[%d], %s, float4(0.0f)), %s[%d]);\n", tp, k,
+            sp_, k, src, CH[ssel[0]], src, CH[ssel[1]], dp, k, lv, wp, k);
+     } else {
+         /* the sampler's LOD bias (tx[2k + 1].x) joins an implicit level of detail (m 1); border colour: egt_bc */
+         char lvb[64];
+         if (m) {
+-        snprintf(lvb, sizeof(lvb), "(%s + tx[%d].x)", lv, 2 * k + 1);   /* the implicit LOD + the sampler's bias */
++        snprintf(lvb, sizeof(lvb), "(%s + tx[%d].x)", lv, 2 * k + 1);   /* the sampler's bias joins egt_f1's rho */
+     } else {
+         snprintf(lvb, sizeof(lvb), "egt_lv(%s, tx[%d])", lv, 2 * k + 1);
+         /* m 0: the explicit lambda is base-relative — egt_lv adds the mip path's base level from the tx
+@@ -853,11 +854,10 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         bp(c->o, "    { float2 tc = float2(R[%d].%c, R[%d].%c);\n", src, CH[ssel[0]], src, CH[ssel[1]]);
+         if (op == 0x14 || op == 0x1c) {
+             /* SAMPLE_G (0x14) / SAMPLE_C_G (0x1c) with the gradients this clause's SET_GRADIENTS_H / _V pair
+-             * loaded (Apple's texture2DGradARB / shadow2DGradARB, the 2026-11-27 captures): H.xy and V.xy as the
+-             * MSL gradient2d vectors.  SAMPLE_C_G keeps the SAMPLE_C layout (r600d.h:3755): src.xy texcoord,
+-             * src.z the face / array index, src.w the depth reference.  The LOD bias does not join a gradient
+-             * sample (Metal has no bias + gradient form; noted with the mip sampler's clamps, which still
+-             * apply). */
++             * loaded (Apple's texture2DGradARB / shadow2DGradARB, the 2026-11-27 and this worktree's 2026-11-30
++             * row captures: H = dP/dx of the coordinate, V = dP/dy of the negated coordinate).  SAMPLE_C_G
++             * keeps the SAMPLE_C layout (r600d.h:3755): src.xy texcoord, src.z the face / array index, src.w
++             * the depth reference.  The LOD bias does not join a gradient sample (kept approximation). */
+             char gc[2][2][16];
+             for (int j = 0; j < 2; j++) {
+                 for (int q = 0; q < 2; q++) {
+@@ -1129,11 +1129,14 @@ static void program(Ctx *c, const uint8_t *fs, size_t fs_len, EgxBind *fsb)
+                  * device with the exact generated statement shape (tests: 1016 chained samples pass, 1017
+                  * return 0; two independent 515-sample chains pass; a for-loop of 8192 iterations of the
+                  * same statement passes) — the limit is the static count of dependent sample statements,
+-                 * not the instruction count and not the dynamic depth.  The loop is semantically identical
+-                 * to the unrolled clauses: the clause words are equal (same instruction, same registers,
+-                 * same count), a TEX clause cannot change st, and the gradients a clause sets are re-set
+-                 * from the same registers each iteration.  Only runs that reach for Metal's cliff loop;
+-                 * shorter ones keep the unrolled form so no other program's MSL changes. */
++                 * not the instruction count and not the dynamic depth.  The operator-norm LOD (2026-11-30)
++                 * roughly doubled each sample's statement count (dfdx + dfdy + egt_rho + the window), and
++                 * the cliff halved with it: glfeat fp_chain's 512-hop chain (a 510-clause run) returns
++                 * black while the 448-hop one is exact.  The threshold is now 64, an order below the
++                 * measured ~450-sample cliff, so any chain that could reach it loops; the loop is
++                 * semantically identical to the unrolled clauses: the clause words are equal (same
++                 * instruction, same registers, same count), a TEX clause cannot change st, and the
++                 * gradients a clause sets are re-set from the same registers each iteration. */
+                 uint32_t addr = w0 & 0xffffff, cnt = ((w1 >> 10) & 0x3f) + 1, run = 1;
+                 while ((pc + run) * 8 + 8 <= c->len) {
+                     uint32_t n1 = w32(c, (pc + run) * 8 + 4);
+@@ -1150,7 +1153,7 @@ static void program(Ctx *c, const uint8_t *fs, size_t fs_len, EgxBind *fsb)
+                     }
+                     run++;
+                 }
+-                if (run >= 512) {
++                if (run >= 64) {
+                     bp(c->o, "    // TEX @%u x%u (a run of %u identical clauses - looped, see the comment"
+                              " in ati-evergreen-shader.c)\n    if (st == 0u) {\n"
+                              "      for (uint egr = 0u; egr < %uu; egr++) {\n", addr, run, run, run);
+@@ -1328,19 +1331,71 @@ static const char PRELUDE2[] =
+     "  }\n"
+     "  return v;\n"
+     "}\n"
+-    "static float4 egt_f0(texture2d<float> t, sampler s, float2 c, uint4 d, float v) {\n"
++    "static float4 egt_f0(texture2d<float> t, sampler s, float2 c, uint4 d, float v, float4 fl) {\n"
++    "  (void)fl;\n"
+     "  return t.sample(s, c * float2(d.xy) / float2(d.zw), level(v));\n"
+     "}\n"
+-    "static float4 egt_f1(texture2d<float> t, sampler s, float2 c, uint4 d, float v) {\n"
++    /* egt_nm: a plain 2D slot whose bound texture has NO mip chain (EgMetalSurface.nlev < 2 — the
++     * common case: an NPOT texture the driver declines to mipmap, a plain GL_RGBA 2D texture, or the
++     * stub's 1x1 dummy).  Such a slot samples level 0 whatever its LOD would be: that is exactly
++     * what egt_wc's tx-flag bit-16 rule returns (the flags' [16] is the mip-chain bit) and what a
++     * one-level Metal texture does with any level() argument, so this form is the lambda of
++     * egt_f1 / egt_g0 COMPILED OUT for the slot — the host defines EG_SMPn / EG_SMGn to it when the
++     * slot's bound texture has nlev < 2 (metal.m, the imask override).  The macro drops the m / v / f
++     * / h / v operands at the call sites, so the guest's own LOD ALU (egt_lv) and the tx loads go
++     * dead too.  The slot's own sampler keeps its MIN/MAX_LOD clamps: on a one-level texture they
++     * cannot move the sample off level 0 either way. */
++    "static float4 egt_nm(texture2d<float> t, sampler s, float2 c, uint4 d) {\n"
++    "  return t.sample(s, c * float2(d.xy) / float2(d.zw), level(0.0f));\n"
++    "}\n"
++    /* egt_rho / egt_wc: the implicit and the gradient LODs are computed in MSL because Metal's own formulas
++     * are both wrong against the hardware, each in its own way. Measured on the reference HD 5770
++     * (texgradprobe E/G sweeps, 2026-11-30, this worktree's scratch): the real rho is the LARGEST SINGULAR
++     * VALUE (operator 2-norm) of the texel-space Jacobian J = [[ds/dx, ds/dy],[dt/dx, dt/dy]] scaled by
++     * (tx, ty) per row — for the implicit sample, the implicit + bias form and the gradient forms alike,
++     * every tuple, both halves. Metal's implicit LOD runs a few % low and is not a function of the singular
++     * values alone (E6 vs E8: equal eigenvalues, 2.098 vs 2.901); Metal's gradient2d() is the max over the
++     * two gradient vectors' norms (the E sweep's colmax: G2 1.5 vs the hardware's 2.098). So the LOD is
++     * built here: rho from the two screen-axis derivative vectors in level-0 texels, then the MIN/MAX_LOD
++     * window; without a mip chain (the tx flags' bit 16) the level is 0. The bias v joins the implicit form
++     * only — the sampler's LOD bias does not reach a gradient sample, the approximation kept from the
++     * gradient2d form. Column / row sign flips (the driver's negated V gradient) do not move the singular
++     * values, so no sign handling is needed. */
++    "static float egt_rho(float2 gx, float2 gy) {\n"
++    "  float tr = dot(gx, gx) + dot(gy, gy);\n"
++    "  float dt = gx.x * gy.y - gx.y * gy.x;\n"
++    "  return sqrt(0.5f * (tr + sqrt(max(tr * tr - 4.0f * dt * dt, 0.0f))));\n"
++    "}\n"
++    "static float egt_wc(float l, float4 fl) {\n"
++    "  if ((as_type<uint>(fl.y) & 0x10000u) == 0u) {\n"
++    "    return 0.0f;\n"
++    "  }\n"
++    "  float h = floor(fl.w / 4096.0f);\n"
++    "  return clamp(l, (fl.w - h * 4096.0f) / 256.0f, h / 256.0f);\n"
++    "}\n"
++    /* egt_f1: Metal's own implicit level of detail plus the bias v.  The operator-norm LOD (egt_rho) is the
++     * real hardware's reading, but computing it per sample cost the draw path its speed (glmark terrain
++     * 71-90 FPS with it vs 284 on the default binary, 2026-12-01): the rho chain ran dfdx + dfdy + log2 +
++     * the window per SAMPLE site, unrolled by Metal per site.  Metal's implicit LOD is close (the canary
++     * runs a few percent low); the MIN/MAX_LOD window is the mip sampler's lodMinClamp / lodMaxClamp again
++     * (the approximation the parent had), so fl is unused here — kept in the signature for the m==0 /
++     * gradient forms.  The operator norm stays on the explicit-gradient path (egt_g0, SAMPLE_G), where the
++     * driver's own gradients arrive and the reading is exact. */
++    "static float4 egt_f1(texture2d<float> t, sampler s, float2 c, uint4 d, float v, float4 fl) {\n"
++    "  (void)fl;\n"
+     "  return t.sample(s, c * float2(d.xy) / float2(d.zw), bias(v));\n"
+     "}\n"
+-    /* egt_g0: SAMPLE_G (0x14) — the gradients this TEX clause's SET_GRADIENTS_H / _V loaded, H and V as the
+-     * two MSL gradient2d vectors (Apple's texture2DGradARB; the driver's V gradient comes from the negated
+-     * coordinate — dFdy of it — and the LOD a sign-insensitive max over the four components).  The sampler's
+-     * own LOD bias does not reach a gradient2d sample (Metal has no bias + gradient form) — an approximation
+-     * noted with the mip sampler's lodMinClamp / lodMaxClamp, which still apply. */
+-    "static float4 egt_g0(texture2d<float> t, sampler s, float2 c, uint4 d, float2 h, float2 v) {\n"
+-    "  return t.sample(s, c * float2(d.xy) / float2(d.zw), gradient2d(h, v));\n"
++    /* egt_g0: SAMPLE_G (0x14): the gradients arrive as the two screen-axis derivative vectors (h =
++     * SET_GRADIENTS_H = dP/dx, v = SET_GRADIENTS_V = dP/dy, the driver negating the coordinate for the V
++     * one — the negation does not move the singular values). The LOD is computed here with egt_rho (the
++     * real hardware's operator norm, the 2026-11-30 texgradprobe G sweep: the card measures 2.098/3.014 on
++     * G1/G4 where Metal's gradient2d gives 1.5/2.098). Metal has no bias + gradient form, so the sampler's
++     * LOD bias does not join (the approximation kept); the MIN/MAX_LOD window joins through egt_wc as the
++     * mip sampler's clamps did. */
++    "static float4 egt_g0(texture2d<float> t, sampler s, float2 c, uint4 d, float2 h, float2 v, float4 fl) {\n"
++    "  float2 cd = c * float2(d.xy) / float2(d.zw);\n"
++    "  float2 gx = h * float2(d.xy), gy = v * float2(d.xy);\n"
++    "  return t.sample(s, cd, level(egt_wc(log2(egt_rho(gx, gy)), fl)));\n"
+     "}\n"
+     /* a 1D/2D array texture as a 2D texture with its layers one under the other, pad8(height) rows apart
+      * (measured 2026-11-26: fbo-generatemipmap-array's 128x1x4 layers 0x1000 = 8 x 512 apart, its 128x128x4
+@@ -1757,7 +1812,7 @@ char *egx_translate_lc(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     if (np > 8) {
+         snprintf(ptail, sizeof ptail, " uint pmap2[%d];", np - 8);
+     }
+-    bp(&o, "struct EgxVArgs { float4 vscale; float4 voff; float4 target; uint4 prim; uint map[8]; uint vbo[8];"
++    bp(&o, "struct EgxVArgs { float4 vscale; float4 voff; float4 vprect; uint4 prim; uint map[8]; uint vbo[8];"
+            " uint vbs[8]; uint vbf[8]; uint pmap[8]; uint idx[4]; uint pos[4]; float4 ucp[6]; uint4 ucpena;"
+            " float4 psize; uint4 lstip; uint pvfirst;%s };\n", ptail);
+     bp(&o, "%s", PRELUDE2);
+@@ -1964,11 +2019,14 @@ char *egx_translate_lc(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         bp(&o, "  for (uint i = 0u; i < 6u; i++) r.cd[i] = ((va.ucpena.x >> i) & 1u) != 0u ? dot(va.ucp[i], o.pos) : 1.0f;\n");
+     }
+     bp(&o,
+-           "  /* PA viewport transform to window coordinates, then window -> Metal NDC over the render target */\n"
++           "  /* PA viewport transform to window coordinates, then window -> Metal NDC over the draw's viewport\n"
++           "   * rect (va.vprect): Metal clips x/y at NDC 1, which is the guest PA's frustum clip — the viewport\n"
++           "   * rect, not the target.  The ndc->pixel round trip is the identity (pixel = vprect.x + (ndc+1)/2\n"
++           "   * * vprect.z = win.x), for either sign of vscale, so only the clip rect changes. */\n"
+            "  float w = o.pos.w;\n"
+            "  float3 win = o.pos.xyz / w * va.vscale.xyz + va.voff.xyz;\n"
+-           "  o.pos = float4((win.x / va.target.x * 2.0f - 1.0f) * w, (1.0f - win.y / va.target.y * 2.0f) * w,"
+-           " win.z * w, w);\n"
++           "  o.pos = float4(((win.x - va.vprect.x) * 2.0f / va.vprect.z - 1.0f) * w,"
++           " (1.0f - (win.y - va.vprect.y) * 2.0f / va.vprect.w) * w, win.z * w, w);\n"
+            "  r.pos = o.pos;\n  r.psz = va.psize.y != 0.0f ? clamp(o.vpsz, 1.0f, 511.0f) : va.psize.x;\n  r.vpsz = 0.0f;\n",
+            va_.s, va_.s, va_.s, va_.s, va_.s, va_.s, va_.s);
+     for (int i = 0; i < np; i++) {
+@@ -1977,17 +2035,17 @@ char *egx_translate_lc(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     bp(&o, "  return r;\n}\n");
+     free(vp.s); free(va_.s); free(ve.s);
+     for (int i = 0; i < psb->ntex; i++) {
+-        bp(&o, "#ifndef EG_TEX%d\n#define EG_TEX%d texture2d<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_f##m(t, s, c, d, v)\n#endif\n",
+-           i, i, i);
++        bp(&o, "#ifndef EG_TEX%d\n#define EG_TEX%d texture2d<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_f##m(t, s, c, d, v, tx[%d])\n#endif\n",
++           i, i, i, 2 * i + 1);
+         /* a SAMPLE_C slot the host does not bind as a compare texture (not FMT_32_FLOAT, mipmapped, cube, 3D,
+          * unnormalised, or its bytes not readable): sample, filter, compare (the approximation above) */
+-        bp(&o, "#ifndef EG_SMC%d\n#define EG_SMC%d(t, s, c, d, m, v, f, r) egt_cmp(egt_f##m(t, s, c, d, v).x, r, tx[%d])\n#endif\n",
+-           i, i, 2 * i + 1);
++        bp(&o, "#ifndef EG_SMC%d\n#define EG_SMC%d(t, s, c, d, m, v, f, r) egt_cmp(egt_f##m(t, s, c, d, v, tx[%d]).x, r, tx[%d])\n#endif\n",
++           i, i, 2 * i + 1, 2 * i + 1);
+         /* the gradient forms' defaults (the host's overrides follow the EG_SMP / EG_SMC ones) */
+-        bp(&o, "#ifndef EG_SMG%d\n#define EG_SMG%d(t, s, c, d, f, h, v) egt_g0(t, s, c, d, h, v)\n#endif\n",
+-           i, i);
+-        bp(&o, "#ifndef EG_SMGC%d\n#define EG_SMGC%d(t, s, c, d, f, r, h, v) egt_cmp(egt_g0(t, s, c, d, h, v).x, r, tx[%d])\n#endif\n",
++        bp(&o, "#ifndef EG_SMG%d\n#define EG_SMG%d(t, s, c, d, f, h, v) egt_g0(t, s, c, d, h, v, tx[%d])\n#endif\n",
+            i, i, 2 * i + 1);
++        bp(&o, "#ifndef EG_SMGC%d\n#define EG_SMGC%d(t, s, c, d, f, r, h, v) egt_cmp(egt_g0(t, s, c, d, h, v, tx[%d]).x, r, tx[%d])\n#endif\n",
++           i, i, 2 * i + 1, 2 * i + 1);
+     }
+     if (zexp || ncol > 1) {
+         bp(&o, "struct EgFOut { EG_OUT c [[color(0)]];");
+diff --git a/hw/display/ati-evergreen-shader.h b/hw/display/ati-evergreen-shader.h
+index 766a838f0..34f369ff2 100644
+--- a/hw/display/ati-evergreen-shader.h
++++ b/hw/display/ati-evergreen-shader.h
+@@ -85,7 +85,9 @@ char *egx_translate_lc(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+ typedef struct EgxVArgs {
+     float vscale[4];                /* PA_CL_VPORT_{X,Y,Z}SCALE (1 when the VTE bit is off) */
+     float voff[4];                  /* PA_CL_VPORT_{X,Y,Z}OFFSET (0 when off) */
+-    float target[4];                /* render target width, height */
++    float vprect[4];                /* the viewport rect in window coords (x0, y0, w, h): Metal's clip volume.
++                                     * The guest PA's frustum x/y clip is NDC 1 = its viewport rect (voff +- |vscale|);
++                                     * RECTLIST keeps the full target (its corners are absolute window coords) */
+     uint32_t prim[4];               /* [0] guest vertices per primitive (3 rect, 4 quad, 3 list), [1] rect,
+                                      * [2] Metal vertices per primitive (6 rect/quad, 3 list),
+                                      * [3] 1 fan: triangle t = corners 0, t + 1, t + 2; 2 strip: t, t + 1, t + 2;
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 875fe06e1..59604e6bb 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -4771,9 +4771,39 @@ have_programs:
+             md.va.vscale[k] = 1.0f;
+             md.va.voff[k] = 0.0f;
+         }
++        if (k < 2 && (vte & 0x100)) {
++            /* VTX_XY_FMT (VTE bit 8): the position is already window-space x/y — the hardware skips the xy
++             * viewport transform entirely (Mesa evergreen_state.c:3704-3708 sets it for
++             * vs_position_window_space; the stencil-pattern POINTLIST draws carry VTE 0x305 with VPORT scale
++             * registers at 1.0 anyway, and Apple's driver pairs the bit with CLIP_DISABLE) */
++            md.va.vscale[k] = 1.0f;
++            md.va.voff[k] = 0.0f;
++        }
++    }
++    /* the viewport rect in window coordinates: Metal's clip volume.  The guest PA clips x/y at NDC 1,
++     * i.e. at its viewport rect = voff +- |vscale| (RECTLIST excluded above: its corners are absolute
++     * window coords with vscale/voff forced to 1/0, so it keeps the full-target mapping) */
++    if (prim == 0x11 || (vte & 0x100) || (CTX(0x28810) & 0x10000)) {
++        /* RECTLIST corners, VTX_XY_FMT window-space positions, or CLIP_DISABLE (PA_CL_CLIP_CNTL bit 16 —
++         * the bit Apple's driver sets together with VTX_XY_FMT, 0x90000 on the blits / 0x10000 on the
++         * stencil-pattern points): the guest PA does no NDC frustum clip, so Metal's NDC-1 clip volume must
++         * be the whole target.  The scissor still clips.  (Without this, the stencil-pattern POINTLIST
++         * draws — VTE 0x305, offsets disabled — got vprect = 0 +- 1 = a 2-unit box and the whole pattern
++         * was clipped away: fbo-stencil-*-(drawpixels|copypixels) fail 12/12.) */
++        md.va.vprect[0] = 0.0f;
++        md.va.vprect[1] = 0.0f;
++        md.va.vprect[2] = md.rt.w ? md.rt.w : 1.0f;
++        md.va.vprect[3] = md.rt.h ? md.rt.h : 1.0f;
++    } else {
++        for (int k = 0; k < 2; k++) {
++            float half = fabsf(md.va.vscale[k]);
++            if (half < 1e-6f) {   /* a degenerate viewport: keep the divide finite, rasterizes nothing */
++                half = 1e-6f;
++            }
++            md.va.vprect[k] = md.va.voff[k] - half;
++            md.va.vprect[2 + k] = 2.0f * half;
++        }
+     }
+-    md.va.target[0] = md.rt.w;
+-    md.va.target[1] = md.rt.h;
+     /* user clip planes: PA_CL_CLIP_CNTL [5:0] UCP_ENA_n, planes PA_CL_UCP_n_{X,Y,Z,W} at 0x285bc + 16 n (clip space;
+      * measured: glClipPlane (-1, 0, 0, 64) under the 128-pixel ortho wrote UCP_0 (-64, 0, 0, 0)) */
+     md.va.ucpena[0] = CTX(0x28810) & 0x3f;

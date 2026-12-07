@@ -1,0 +1,477 @@
+From: startergo
+Subject: [PATCH] virtio-gpu-virgl: upload only changed rows of 2D resources, without the BQL
+
+TRANSFER_TO_HOST_2D on a virgl device re-uploaded the whole rectangle every
+time, under the BQL, on the main loop; a full-screen 2D guest (the Snow
+Leopard IOKit framebuffer path) kept the vCPUs waiting on that lock.
+
+- xfer-skip (default on): keep a host copy of each 2D resource's last
+  upload; compare the guest rows against it and upload only the rows that
+  changed, or nothing when none did. The copy is dropped when the resource's
+  backing changes and invalidated by 3D transfers, context attach and
+  SUBMIT_3D on a context the resource is attached to, so 3D writes are never
+  hidden.
+- xfer-unlocked (default on): uploads of 256 KiB or more drop the BQL around
+  the renderer call; a device reset waits on xfer_cond while one is running.
+- xfer-stats (read-only QOM string): counts, rows compared/uploaded, bytes
+  and time spent comparing and uploading.
+
+Applies on top of 0011/0012 (virtio-gpu odaki v2).
+
+---
+diff --git a/hw/display/virtio-gpu-gl.c b/hw/display/virtio-gpu-gl.c
+index 30151268b..d804beea9 100644
+--- a/hw/display/virtio-gpu-gl.c
++++ b/hw/display/virtio-gpu-gl.c
+@@ -104,6 +104,14 @@ static void virtio_gpu_gl_reset(VirtIODevice *vdev)
+     VirtIOGPU *g = VIRTIO_GPU(vdev);
+     VirtIOGPUGL *gl = VIRTIO_GPU_GL(vdev);
+ 
++    /*
++     * A 2D upload may be running on the main loop with the BQL dropped;
++     * the scanout teardown below must not race it.
++     */
++    while (gl->xfer_busy) {
++        qemu_cond_wait_bql(&gl->xfer_cond);
++    }
++
+     virtio_gpu_reset(vdev);
+ 
+     /*
+@@ -187,6 +195,55 @@ static void virtio_gpu_gl_device_unrealize(DeviceState *qdev)
+     g_array_unref(g->capset_ids);
+ }
+ 
++static bool gl_get_xfer_skip(Object *obj, Error **errp)
++{
++    return qatomic_read(&VIRTIO_GPU_GL(obj)->xfer_skip);
++}
++
++static void gl_set_xfer_skip(Object *obj, bool v, Error **errp)
++{
++    qatomic_set(&VIRTIO_GPU_GL(obj)->xfer_skip, v);
++}
++
++static bool gl_get_xfer_unlocked(Object *obj, Error **errp)
++{
++    return qatomic_read(&VIRTIO_GPU_GL(obj)->xfer_unlocked);
++}
++
++static void gl_set_xfer_unlocked(Object *obj, bool v, Error **errp)
++{
++    qatomic_set(&VIRTIO_GPU_GL(obj)->xfer_unlocked, v);
++}
++
++static char *gl_get_xfer_stats(Object *obj, Error **errp)
++{
++    VirtIOGPUGL *gl = VIRTIO_GPU_GL(obj);
++
++    return g_strdup_printf("n=%" PRIu64 " skipped=%" PRIu64
++                           " fallback=%" PRIu64 " unlocked=%" PRIu64
++                           " rows_in=%" PRIu64 " rows_up=%" PRIu64
++                           " bytes_up=%" PRIu64 " cmp_ns=%" PRIu64
++                           " up_ns=%" PRIu64,
++                           gl->xfer_n, gl->xfer_skipped, gl->xfer_fallback,
++                           gl->xfer_unlocked_n, gl->xfer_rows_in,
++                           gl->xfer_rows_up, gl->xfer_bytes_up,
++                           gl->xfer_cmp_ns, gl->xfer_up_ns);
++}
++
++static void virtio_gpu_gl_instance_init(Object *obj)
++{
++    VirtIOGPUGL *gl = VIRTIO_GPU_GL(obj);
++
++    qemu_cond_init(&gl->xfer_cond);
++    gl->xfer_skip = true;
++    gl->xfer_unlocked = true;
++}
++
++static void virtio_gpu_gl_instance_finalize(Object *obj)
++{
++    qemu_cond_destroy(&VIRTIO_GPU_GL(obj)->xfer_cond);
++}
++
+ static void virtio_gpu_gl_class_init(ObjectClass *klass, void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+@@ -204,12 +261,22 @@ static void virtio_gpu_gl_class_init(ObjectClass *klass, void *data)
+     vdc->unrealize = virtio_gpu_gl_device_unrealize;
+     vdc->reset = virtio_gpu_gl_reset;
+     device_class_set_props(dc, virtio_gpu_gl_properties);
++
++    object_class_property_add_bool(klass, "xfer-skip",
++                                   gl_get_xfer_skip, gl_set_xfer_skip);
++    object_class_property_add_bool(klass, "xfer-unlocked",
++                                   gl_get_xfer_unlocked,
++                                   gl_set_xfer_unlocked);
++    object_class_property_add_str(klass, "xfer-stats",
++                                  gl_get_xfer_stats, NULL);
+ }
+ 
+ static const TypeInfo virtio_gpu_gl_info = {
+     .name = TYPE_VIRTIO_GPU_GL,
+     .parent = TYPE_VIRTIO_GPU,
+     .instance_size = sizeof(VirtIOGPUGL),
++    .instance_init = virtio_gpu_gl_instance_init,
++    .instance_finalize = virtio_gpu_gl_instance_finalize,
+     .class_init = virtio_gpu_gl_class_init,
+ };
+ module_obj(TYPE_VIRTIO_GPU_GL);
+diff --git a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
+index a57f9e0e4..94f6664a1 100644
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -14,6 +14,8 @@
+ #include "qemu/osdep.h"
+ #include "qemu/error-report.h"
+ #include "qemu/iov.h"
++#include "qemu/timer.h"
++#include "qemu/main-loop.h"
+ #include "trace.h"
+ #include "hw/virtio/virtio.h"
+ #include "hw/virtio/virtio-gpu.h"
+@@ -53,8 +55,30 @@ struct virtio_gpu_virgl_resource {
+     /* A MAP_BLOB is suspended at the cmdq head (renderer_blocked held)
+      * until the in-flight unmap of this resource finalizes. */
+     bool map_blocked;
++
++    /* 2D resources: the guest backing as attached, and (xfer-skip) a host
++     * copy of what was last uploaded, laid out at the resource stride. */
++    bool is2d;
++    bool ctx_attached;          /* sticky: a context may render into it */
++    struct iovec *xiov;
++    unsigned int xniov;
++    uint8_t *shadow;
++    size_t shadow_len;
++    bool shadow_valid;          /* whole shadow equals the host texture */
+ };
+ 
++static void virgl_res_drop_backing(struct virtio_gpu_virgl_resource *res)
++{
++    res->xiov = NULL;
++    res->xniov = 0;
++    g_free(res->shadow);
++    res->shadow = NULL;
++    res->shadow_len = 0;
++    res->shadow_valid = false;
++}
++
++static void virgl_invalidate_ctx_shadows(VirtIOGPU *g);
++
+ static struct virtio_gpu_virgl_resource *
+ virtio_gpu_virgl_find_resource(VirtIOGPU *g, uint32_t resource_id)
+ {
+@@ -168,6 +192,7 @@ virtio_gpu_virgl_finish_unmap(VirtIOGPU *g,
+     }
+     virgl_renderer_resource_unref(res->base.resource_id);
+     QTAILQ_REMOVE(&g->reslist, &res->base, next);
++    virgl_res_drop_backing(res);
+     g_free(res);
+ 
+     virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
+@@ -400,6 +425,7 @@ void virtio_gpu_virgl_resource_destroy(VirtIOGPU *g,
+      * clear res->iov so the base destroy does not free it again. */
+     res->iov = NULL;
+     res->iov_cnt = 0;
++    virgl_res_drop_backing(vres);
+ 
+     virgl_renderer_resource_unref(res->resource_id);
+ 
+@@ -442,6 +468,7 @@ static void virgl_cmd_create_resource_2d(VirtIOGPU *g,
+     res->base.format = c2d.format;
+     res->base.resource_id = c2d.resource_id;
+     res->base.dmabuf_fd = -1;
++    res->is2d = true;
+     QTAILQ_INSERT_HEAD(&g->reslist, &res->base, next);
+ 
+     args.handle = c2d.resource_id;
+@@ -560,6 +587,7 @@ static void virgl_cmd_resource_unref(VirtIOGPU *g,
+ 
+     QTAILQ_REMOVE(&g->reslist, &res->base, next);
+ 
++    virgl_res_drop_backing(res);
+     g_free(res);
+ }
+ 
+@@ -748,15 +776,106 @@ static void virgl_cmd_submit_3d(VirtIOGPU *g,
+     }
+ 
+     virgl_renderer_submit_cmd(buf, cs.hdr.ctx_id, cs.size / 4);
++    virgl_invalidate_ctx_shadows(g);
+ 
+ out:
+     g_free(buf);
+ }
+ 
++/* Forward cursor over an iovec: seek to an absolute offset. */
++typedef struct {
++    const struct iovec *iov;
++    unsigned int n, i;
++    size_t base;                /* absolute offset of iov[i] */
++} VirglIovCur;
++
++static bool virgl_iov_seek(VirglIovCur *c, size_t off)
++{
++    if (off < c->base) {
++        c->i = 0;
++        c->base = 0;
++    }
++    while (c->i < c->n && off >= c->base + c->iov[c->i].iov_len) {
++        c->base += c->iov[c->i].iov_len;
++        c->i++;
++    }
++    return c->i < c->n;
++}
++
++/*
++ * Bring len bytes of shadow up to date with the guest bytes at off.
++ * Returns 1 if any differed, 0 if none, -1 if the iovec is too short.
++ */
++static int virgl_iov_sync(VirglIovCur *c, size_t off, uint8_t *dst, size_t len)
++{
++    int changed = 0;
++
++    while (len) {
++        size_t in, n;
++        const uint8_t *src;
++
++        if (!virgl_iov_seek(c, off)) {
++            return -1;
++        }
++        in = off - c->base;
++        n = MIN(len, c->iov[c->i].iov_len - in);
++        src = (const uint8_t *)c->iov[c->i].iov_base + in;
++        if (memcmp(src, dst, n)) {
++            memcpy(dst, src, n);
++            changed = 1;
++        }
++        dst += n;
++        off += n;
++        len -= n;
++    }
++    return changed;
++}
++
++static void virgl_invalidate_ctx_shadows(VirtIOGPU *g)
++{
++    struct virtio_gpu_simple_resource *sres;
++
++    QTAILQ_FOREACH(sres, &g->reslist, next) {
++        struct virtio_gpu_virgl_resource *r =
++            container_of(sres, struct virtio_gpu_virgl_resource, base);
++        if (r->shadow_valid && r->ctx_attached) {
++            r->shadow_valid = false;
++        }
++    }
++}
++
++static void virgl_xfer_write(VirtIOGPU *g, uint32_t id, uint32_t stride,
++                             struct virtio_gpu_box *box, uint64_t offset,
++                             struct iovec *iov, unsigned int niov)
++{
++    VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
++    /* Only uploads big enough to matter leave the BQL. */
++    bool unlock = qatomic_read(&gl->xfer_unlocked) && bql_locked() &&
++                  (uint64_t)box->w * box->h * 4 >= 256 * KiB;
++    int64_t t0 = get_clock();
++
++    if (unlock) {
++        gl->xfer_busy = true;
++        bql_unlock();
++    }
++    virgl_renderer_transfer_write_iov(id, 0, 0, stride, 0,
++                                      (struct virgl_box *)box,
++                                      offset, iov, niov);
++    if (unlock) {
++        bql_lock();
++        gl->xfer_busy = false;
++        qemu_cond_broadcast(&gl->xfer_cond);
++        gl->xfer_unlocked_n++;
++    }
++    gl->xfer_up_ns += get_clock() - t0;
++}
++
+ static void virgl_cmd_transfer_to_host_2d(VirtIOGPU *g,
+                                           struct virtio_gpu_ctrl_command *cmd)
+ {
++    VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
+     struct virtio_gpu_transfer_to_host_2d t2d;
++    struct virtio_gpu_virgl_resource *res;
+     struct virtio_gpu_box box;
+ 
+     VIRTIO_GPU_FILL_CMD(t2d);
+@@ -769,13 +888,79 @@ static void virgl_cmd_transfer_to_host_2d(VirtIOGPU *g,
+     box.h = t2d.r.height;
+     box.d = 1;
+ 
+-    virgl_renderer_transfer_write_iov(t2d.resource_id,
+-                                      0,
+-                                      0,
+-                                      0,
+-                                      0,
+-                                      (struct virgl_box *)&box,
+-                                      t2d.offset, NULL, 0);
++    gl->xfer_n++;
++    gl->xfer_rows_in += box.h;
++
++    res = virtio_gpu_virgl_find_resource(g, t2d.resource_id);
++    if (qatomic_read(&gl->xfer_skip) && res && res->is2d && res->xiov &&
++        box.w && box.h &&
++        (uint64_t)box.x + box.w <= res->base.width &&
++        (uint64_t)box.y + box.h <= res->base.height &&
++        (uint64_t)res->base.width * res->base.height * 4 <= 256 * MiB) {
++        /* Every virtio-gpu 2D format is 4 bytes per pixel. */
++        uint32_t stride = res->base.width * 4;
++        size_t row = (size_t)box.w * 4;
++        size_t need = (size_t)stride * res->base.height;
++        VirglIovCur cur = { .iov = res->xiov, .n = res->xniov };
++        int64_t t0 = get_clock();
++        int64_t first = -1, last = -1;
++        uint32_t r;
++
++        if (res->shadow_len != need) {
++            g_free(res->shadow);
++            res->shadow = g_malloc0(need);
++            res->shadow_len = need;
++            res->shadow_valid = false;
++        }
++        for (r = 0; r < box.h; r++) {
++            uint8_t *dst = res->shadow +
++                           (size_t)(box.y + r) * stride + (size_t)box.x * 4;
++            int c = virgl_iov_sync(&cur, t2d.offset + (uint64_t)r * stride,
++                                   dst, row);
++            if (c < 0) {
++                break;
++            }
++            if (c || !res->shadow_valid) {
++                if (first < 0) {
++                    first = r;
++                }
++                last = r;
++            }
++        }
++        gl->xfer_cmp_ns += get_clock() - t0;
++
++        if (r == box.h) {
++            struct iovec siov = { res->shadow, res->shadow_len };
++
++            if (first < 0) {
++                gl->xfer_skipped++;
++                return;
++            }
++            box.y += first;
++            box.h = last - first + 1;
++            gl->xfer_rows_up += box.h;
++            gl->xfer_bytes_up += (uint64_t)box.h * row;
++            virgl_xfer_write(g, t2d.resource_id, stride, &box,
++                             (uint64_t)box.y * stride + (uint64_t)box.x * 4,
++                             &siov, 1);
++            if (!res->shadow_valid && t2d.r.x == 0 && t2d.r.y == 0 &&
++                t2d.r.width == res->base.width &&
++                t2d.r.height == res->base.height) {
++                res->shadow_valid = true;
++            }
++            return;
++        }
++        /* Backing shorter than the box: let the renderer judge it. */
++        res->shadow_valid = false;
++        gl->xfer_fallback++;
++    }
++
++    if (res) {
++        res->shadow_valid = false;
++    }
++    gl->xfer_rows_up += box.h;
++    gl->xfer_bytes_up += (uint64_t)box.h * box.w * 4;
++    virgl_xfer_write(g, t2d.resource_id, 0, &box, t2d.offset, NULL, 0);
+ }
+ 
+ static void virgl_cmd_transfer_to_host_3d(VirtIOGPU *g,
+@@ -785,6 +970,13 @@ static void virgl_cmd_transfer_to_host_3d(VirtIOGPU *g,
+ 
+     VIRTIO_GPU_FILL_CMD(t3d);
+     trace_virtio_gpu_cmd_res_xfer_toh_3d(t3d.resource_id);
++    {
++        struct virtio_gpu_virgl_resource *r =
++            virtio_gpu_virgl_find_resource(g, t3d.resource_id);
++        if (r) {
++            r->shadow_valid = false;
++        }
++    }
+ 
+     virgl_renderer_transfer_write_iov(t3d.resource_id,
+                                       t3d.hdr.ctx_id,
+@@ -835,8 +1027,17 @@ static void virgl_resource_attach_backing(VirtIOGPU *g,
+     ret = virgl_renderer_resource_attach_iov(att_rb.resource_id,
+                                              res_iovs, res_niov);
+ 
+-    if (ret != 0)
++    if (ret != 0) {
+         virtio_gpu_cleanup_mapping_iov(g, res_iovs, res_niov);
++    } else {
++        struct virtio_gpu_virgl_resource *res =
++            virtio_gpu_virgl_find_resource(g, att_rb.resource_id);
++        if (res) {
++            virgl_res_drop_backing(res);
++            res->xiov = res_iovs;
++            res->xniov = res_niov;
++        }
++    }
+ }
+ 
+ static void virgl_resource_detach_backing(VirtIOGPU *g,
+@@ -848,6 +1049,13 @@ static void virgl_resource_detach_backing(VirtIOGPU *g,
+ 
+     VIRTIO_GPU_FILL_CMD(detach_rb);
+     trace_virtio_gpu_cmd_res_back_detach(detach_rb.resource_id);
++    {
++        struct virtio_gpu_virgl_resource *res =
++            virtio_gpu_virgl_find_resource(g, detach_rb.resource_id);
++        if (res) {
++            virgl_res_drop_backing(res);
++        }
++    }
+ 
+     virgl_renderer_resource_detach_iov(detach_rb.resource_id,
+                                        &res_iovs,
+@@ -869,6 +1077,14 @@ static void virgl_cmd_ctx_attach_resource(VirtIOGPU *g,
+                                         att_res.resource_id);
+ 
+     virgl_renderer_ctx_attach_resource(att_res.hdr.ctx_id, att_res.resource_id);
++    {
++        struct virtio_gpu_virgl_resource *res =
++            virtio_gpu_virgl_find_resource(g, att_res.resource_id);
++        if (res) {
++            res->ctx_attached = true;
++            res->shadow_valid = false;
++        }
++    }
+ }
+ 
+ static void virgl_cmd_ctx_detach_resource(VirtIOGPU *g,
+diff --git a/include/hw/virtio/virtio-gpu.h b/include/hw/virtio/virtio-gpu.h
+index 8f64d54e1..69d782469 100644
+--- a/include/hw/virtio/virtio-gpu.h
++++ b/include/hw/virtio/virtio-gpu.h
+@@ -295,6 +295,21 @@ struct VirtIOGPUGL {
+     QSLIST_HEAD(, virtio_gpu_virgl_context_fence) async_fenceq;
+     /* fences retire via async_fence_bh; fence_poll is only a watchdog */
+     bool async_fence_enabled;
++
++    /*
++     * 2D TRANSFER_TO_HOST (switches, both on by default):
++     * xfer_skip: keep a host copy of each 2D resource's last upload and
++     *   send only the rows that differ from it; skip unchanged transfers.
++     * xfer_unlocked: drop the BQL around the renderer upload.  A vCPU
++     *   reset of the device waits on xfer_cond while xfer_busy is set.
++     */
++    bool xfer_skip;
++    bool xfer_unlocked;
++    bool xfer_busy;
++    QemuCond xfer_cond;
++    uint64_t xfer_n, xfer_skipped, xfer_fallback, xfer_unlocked_n;
++    uint64_t xfer_rows_in, xfer_rows_up, xfer_bytes_up;
++    uint64_t xfer_cmp_ns, xfer_up_ns;
+ };
+ 
+ struct VhostUserGPU {

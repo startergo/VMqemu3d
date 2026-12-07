@@ -1,0 +1,94 @@
+From d4ef28852ef73a4a87dc47a62b12a845674e22f8 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 10:58:27 -0500
+Subject: [PATCH] ati-evergreen-stub: ramfb boot display until the driver
+ enables a CRTC
+
+ramfb=on (default): the device sets up a ramfb (fw_cfg etc/ramfb). OVMF's QemuRamfbDxe makes it the
+boot GOP, so the firmware, boot.efi and the kernel's verbose console draw into it. The viewer shows
+the ramfb while no CRTC scans out; ramfb_display_update swaps its surface in only when the firmware
+(re)configures it, so a CRTC switched off for a mode set does not bring the console back. The CRTC
+path replaces any surface it did not make (fb_ds), so after a reboot the driver's frame is not hidden.
+
+Test (VMqemu3d app, 10.6.8 clone, 2 cores): 800x600 console with BdsDxe/boot.efi text and the TianoCore
+logo, then the 10.8.0 kernel's verbose console; at the ATI driver 1920x1080 and Setup Assistant
+(initialize_screen w=780 h=438).
+---
+ hw/display/ati-evergreen-stub.c | 21 ++++++++++++++++++++-
+ 1 file changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index dda04391d..b9de0adfd 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -46,6 +46,7 @@
+ #include "exec/address-spaces.h"
+ #include "hw/i2c/bitbang_i2c.h"
+ #include "hw/display/i2c-ddc.h"
++#include "hw/display/ramfb.h"
+ #include "ui/console.h"
+ #include "ati-evergreen-shader.h"
+ #ifdef CONFIG_DARWIN
+@@ -322,6 +323,11 @@ struct AtiEgStub {
+     bool rt_private_on;
+     /* scanout viewer */
+     QemuConsole *con;
++    /* ramfb=on: the boot display (OVMF QemuRamfbDxe's GOP: firmware, boot.efi, the kernel's verbose console) until the
++     * driver enables a CRTC.  fb_ds: the surface the viewer made, so a console showing the ramfb's is replaced. */
++    bool ramfb_on;
++    RAMFBState *ramfb;
++    DisplaySurface *fb_ds;
+     uint64_t fb_off;
+     uint32_t fb_pitch, fb_w, fb_h;
+     uint8_t *fb_copy;               /* the published frame: VRAM rows + the hardware-cursor overlay */
+@@ -6999,12 +7005,13 @@ static void eg_gfx_update1(AtiEgStub *s)
+             return;
+         }
+         if (a != s->fb_off || pitch != s->fb_pitch || w != s->fb_w || h != s->fb_h || !qemu_console_surface(s->con) ||
+-            surface_width(qemu_console_surface(s->con)) != (int)w) {
++            qemu_console_surface(s->con) != s->fb_ds || surface_width(qemu_console_surface(s->con)) != (int)w) {
+             s->fb_off = a; s->fb_pitch = pitch; s->fb_w = w; s->fb_h = h;
+             g_free(s->fb_copy);
+             s->fb_copy = g_malloc_n((uint64_t)w * h, 4u);
+             DisplaySurface *ds = qemu_create_displaysurface_from(w, h, PIXMAN_x8r8g8b8, w * 4, s->fb_copy);
+             dpy_gfx_replace_surface(s->con, ds);
++            s->fb_ds = ds;
+             s->scan_full = true;    /* a new surface: everything */
+             if (s->log) {
+                 fprintf(s->log, "# viewer: CRTC%d scanout VRAM %#" PRIx64 " %ux%u pitch %u\n", i, a, w, h, pitch);
+@@ -7158,6 +7165,11 @@ static void eg_gfx_update1(AtiEgStub *s)
+         dpy_gfx_update(s->con, u[0], u[1], u[2] - u[0], u[3] - u[1]);
+         return;
+     }
++    /* no CRTC scanning out: the boot display.  ramfb_display_update swaps in the ramfb's surface only when the firmware
++     * (re)configured it, so a CRTC switched off for a mode set does not bring the boot console back. */
++    if (s->ramfb) {
++        ramfb_display_update(s->con, s->ramfb);
++    }
+ }
+ 
+ #ifdef CONFIG_DARWIN
+@@ -7391,6 +7403,12 @@ static void eg_realize(PCIDevice *dev, Error **errp)
+     }
+ #endif
+     s->con = graphic_console_init(DEVICE(dev), 0, &eg_gfx_ops, s);
++    if (s->ramfb_on) {
++        s->ramfb = ramfb_setup(errp);       /* fw_cfg etc/ramfb: OVMF's QemuRamfbDxe makes it the boot GOP */
++        if (!s->ramfb) {
++            return;
++        }
++    }
+ 
+     s->irq_bh = qemu_bh_new(eg_irq_bh, s);
+     qemu_mutex_init(&s->ih_mu);
+@@ -7445,6 +7463,7 @@ static const Property eg_properties[] = {
+     DEFINE_PROP_UINT32("edid-xres", AtiEgStub, edid_xres, 1920),
+     DEFINE_PROP_UINT32("draw-capture", AtiEgStub, draw_cap, 2000),   /* draws recorded in <log>.draws */
+     DEFINE_PROP_BOOL("exec", AtiEgStub, exec, true),                 /* run draws on Metal */
++    DEFINE_PROP_BOOL("ramfb", AtiEgStub, ramfb_on, true),            /* boot display until the driver's CRTC */
+     DEFINE_PROP_BOOL("cursor", AtiEgStub, cursor_on, true),   /* the guest drives CUR_* (measured 2026-11-09) */
+     DEFINE_PROP_BOOL("rt-private", AtiEgStub, rt_private_on, false),   /* Route B: private colour targets
+                                                                           (off: the rt_host getBytes readback crashes on them) */         /* overlay CUR_* as the visible pointer; off until
+-- 
+2.54.0
+

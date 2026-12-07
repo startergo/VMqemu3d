@@ -1,0 +1,123 @@
+From: startergo
+Subject: [PATCH] ati-evergreen: CB_COLOR_CONTROL DEGAMMA_ENABLE encodes the colour target store (sRGB)
+
+The driver turns GL_FRAMEBUFFER_SRGB on with CB_COLOR_CONTROL (0x28808) bit 3 (evergreend.h S_028808_DEGAMMA_ENABLE)
+and nothing else: the full state diff between the sRGB-off/on/off rects is 00cc0010 -> 00cc0018 plus the vertex
+data (Mesa gallium uses CB_COLORn_INFO NUMBER_TYPE 6 for the same effect and never this bit). The device ignored it,
+so the target stored the linear colour. The draw's colour targets (and MRT slots; the bit is global) are now viewed
+with Metal's sRGB pixel format, so the store encodes after blending, which piglit general/framebuffer-srgb's blend
+square requires (encode(0.3 + 0.3) = 0.797741; a fragment-side encode gives 1.0). The bit is in the pipeline key and
+the render-pass join keeps sRGB and linear passes apart.
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870): piglit-2012 general/framebuffer-srgb (pass on the real
+HD 5770) 0 -> 1, passing in three solo runs with 13 controls (sRGB, clear, blending, s3tc, copy rows) and in two runs
+of the 191-row open-list chunk; re-verified 2026-11-30 against 3a3773f6b.
+
+---
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index 64869388b..37a0c1be0 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -172,6 +172,7 @@ typedef struct EgMetalDraw {
+     uint32_t wind[4];
+     uint32_t write_mask;            /* CB_TARGET_MASK[3:0] */
+     uint32_t blend;                 /* CB_BLEND0_CONTROL (bit 30 enable) */
++    uint32_t degamma;               /* CB_COLOR_CONTROL DEGAMMA_ENABLE [3]: the PS export encodes sRGB */
+     float blend_color[4];           /* CB_BLEND_RED/GREEN/BLUE/ALPHA: the constant blend colour (factors 13/14 RGB, 19/20 alpha) */
+     int rop;                        /* 1 + CB_COLOR_CONTROL.ROP3 minterm code, pattern-less logic op; 0 = none */
+     uint32_t st_ctl;                /* stencil, packed from DB_DEPTH_CONTROL (eg_draw): front func [2:0], fail [6:4],
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 187518baf..d62cbdd85 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -1850,15 +1850,16 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                 mfold = (mfold ^ ((uint64_t)(uint32_t)d->mrt[i].fmt << 32 | d->mrt_blend[i])) * 0x100000001b3ull;
+             }
+         }
+-        const uint64_t pkb[6] = { 3 | volk << 8, d->key, (uint64_t)(uint32_t)d->rt.fmt << 32 | (uint32_t)d->blend,
++        const uint64_t pkb[6] = { 3 | volk << 8, d->key, (uint64_t)(uint32_t)d->rt.fmt << 32 | (uint32_t)d->blend |
++                                      (uint64_t)(d->degamma != 0) << 60,       /* 60: DEGAMMA (encoded store) */
+                                   ((uint64_t)(uint32_t)(d->write_mask | d->mrt_mask) << 32 | (d->zkey != 0) |
+                                       (uint64_t)samples << 1 | (uint64_t)st_use << 12) ^ mfold,
+                                   imask, (uint64_t)posaddr << 32 | (uint64_t)ffw << 44 | (uint32_t)d->rop };
+         NSString *pk = kstr(pkb, ^{
+-            NSMutableString *s = [NSMutableString stringWithFormat:@"%llx/%d/%x/%x/%d/%llx/%x/%x/f%x/%llx/s%u",
++            NSMutableString *s = [NSMutableString stringWithFormat:@"%llx/%d/%x/%x/%d/%llx/%x/%x/f%x/%llx/s%u/dg%u",
+                                   (unsigned long long)d->key, d->rt.fmt, d->blend, d->write_mask | d->mrt_mask,
+                                   d->zkey != 0, (unsigned long long)imask,
+-                                  d->rop, posaddr, ffw, (unsigned long long)volk, samples];
++                                  d->rop, posaddr, ffw, (unsigned long long)volk, samples, d->degamma];
+             for (int i = 1; i < 8; i++) {
+                 if ((d->mrt_mask >> (4 * i)) & 0xf) {
+                     [s appendFormat:@"/m%d:%d/%x", i, d->mrt[i].fmt, d->mrt_blend[i]];
+@@ -1881,7 +1882,8 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             if (d->label[0]) {
+                 pd.label = pk;
+             }
+-            ca.pixelFormat = fmt_of(d->rt.fmt);
++            ca.pixelFormat = fmt_of_surf(&d->rt);        /* DEGAMMA: the sRGB variant — blend linear, encode
++                                                         * at store, exactly the CB's NUMBER_SRGB semantics */
+             if (d->zkey) {
+                 pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;       /* the split planes (depth_fill) */
+                 /* only when this draw tests or writes the plane: the pass and the pipeline must agree
+@@ -1904,7 +1906,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                     continue;
+                 }
+                 MTLRenderPipelineColorAttachmentDescriptor *cn = pd.colorAttachments[i];
+-                cn.pixelFormat = fmt_of(d->mrt[i].fmt);
++                cn.pixelFormat = fmt_of_surf(&d->mrt[i]);
+                 cn.writeMask = ((wm & 1) ? MTLColorWriteMaskRed : 0) | ((wm & 2) ? MTLColorWriteMaskGreen : 0) |
+                                ((wm & 4) ? MTLColorWriteMaskBlue : 0) | ((wm & 8) ? MTLColorWriteMaskAlpha : 0);
+                 if (!eg_mtl_blend(cn, i, d->mrt_blend[i], d->rop != 0, egm_is_int(d->mrt[i].fmt), why, why_len)) {
+@@ -1928,11 +1930,13 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             }
+         }
+         /* (st_use computed at the pipeline lookup: the pass below and the pipeline must agree) */
+-        /* join the open render pass: same target and depth buffer, a target in VRAM, and no texture over it */
++        /* join the open render pass: same target and depth buffer, a target in VRAM, and no texture over it.
++         * DEGAMMA on/off are different Metal target formats (the sRGB variant), so they never join. */
+         bool join = !d->nomerge && m->enc && m->cur && !d->rt_host && !d->rt.host && m->enc_zkey == d->zkey &&
+                     m->enc_stencil == (uint32_t)st_use &&
+                     m->enc_rt.off == d->rt.off && m->enc_rt.pitch == d->rt.pitch && m->enc_rt.w == d->rt.w &&
+                     m->enc_rt.h == d->rt.h && m->enc_rt.fmt == d->rt.fmt &&
++                    m->enc_rt.srgb == d->rt.srgb &&
+                     m->enc_rt.samples == d->rt.samples && !d->mrt_mask && !m->enc_mrt;
+         /* Route B: never mix faces — a private-bound draw must not join a shared pass (and vice
+          * versa), or the pass keeps the first binder's face and the private path never hosts it */
+@@ -2010,7 +2014,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             if (!pv) {
+                 goto out;
+             }
+-            id<MTLTexture> pp = (m->rt_private_on && !d->rt_host) ? rt_private(m, &rs, fmt_of(d->rt.fmt), why, why_len) : nil;
++            id<MTLTexture> pp = (m->rt_private_on && !d->rt_host) ? rt_private(m, &rs, fmt_of_surf(&rs), why, why_len) : nil;
+             if (pp) {
+                 rt = [pp retain];            /* +1 like view(): released at out */
+                 m->enc_vram = [pv retain];   /* the VRAM face of this pass's target (Route B) */
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 3586e41a0..875fe06e1 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -4459,6 +4459,15 @@ have_programs:
+         md.rt.w = md.rt.pitch / bpp;
+         md.rt.h = (uint32_t)(((uint64_t)(CTX(0x28c68 + cbr) & 0x3fffff) + 1) * 64 / md.rt.w);
+     }
++    /* CB_COLOR_CONTROL DEGAMMA_ENABLE [3] (evergreend.h S_028808_DEGAMMA_ENABLE): the draw's target stores
++     * the sRGB encoding of the linear fragment colour — measured: Apple's driver toggles exactly this bit
++     * for GL_FRAMEBUFFER_SRGB's on/off rects (the whole state diff of the sRGB canaries, 2026-11-29; Mesa
++     * gallium uses CB_COLORn_INFO NUMBER_TYPE 6 for the same effect, never this bit).  The executor views
++     * the target with the sRGB pixel format: Metal blends in linear and encodes at the store, the same
++     * order as the CB's NUMBER_SRGB (piglit's blend square proves the order: expected encode(2*0.3), a
++     * fragment-side encode would store clamp(2*encode(0.3)) = 1.0 — measured 2026-11-29). */
++    md.degamma = !!(CTX(0x28808) & 8);
++    md.rt.srgb = md.degamma;
+     if (md.rt.fmt == EGM_RGB10A2) {
+         /* COLOR_10_10_10_2 target (the RGB10 / RGB10_A2 texture upload draws, the generatemipmap RGB10 levels,
+          * the FBO clears): the words the guest reads pack r[31:22] g[21:12] b[11:2] a[1:0] (the resource
+@@ -4706,6 +4715,7 @@ have_programs:
+         md.mrt[n].off = o2;
+         md.mrt[n].pitch = pitch2;
+         md.mrt[n].w = md.rt.w;      /* target 0's geometry as cut for the scissor / VRAM end below */
++        md.mrt[n].srgb = md.degamma;        /* DEGAMMA_ENABLE is global in CB_COLOR_CONTROL */
+         md.mrt[n].h = md.rt.h;
+         if ((uint64_t)o2 + (uint64_t)pitch2 * md.mrt[n].h > (uint64_t)s->vram_mb * MiB) {
+             md.mrt[n].h = (uint32_t)(((uint64_t)s->vram_mb * MiB - o2) / pitch2);

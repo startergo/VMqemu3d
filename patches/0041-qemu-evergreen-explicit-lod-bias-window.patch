@@ -1,0 +1,108 @@
+From: startergo
+Subject: [PATCH] ati-evergreen: the sampler LOD bias and MIN/MAX_LOD window join an explicit-LOD sample
+
+An explicit-LOD sample (SAMPLE_L) took only the mip view's base level: the sampler's LOD_BIAS (SQ_TEX_SAMPLER_WORD2
+[13:0], signed, x 256) and its MIN/MAX_LOD window (WORD1) were dropped, so texture2DLod with a biased sampler read
+the unbiased level. The emission is now egt_lv(lambda, tx[2k+1]): base level + bias, clamped to the window when the
+bind packs it (eg_mip_lo at the VRAM and compressed mip bind sites, lo + hi * 4096 in tx[2k+1].w, capped at
+LAST_LEVEL; not for 3D slots, whose .w is the z border weight).
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870): piglit-2012 ARB_shader_texture_lod
+tex-miplevel-selection-texture2DLod-lod-bias (passes on the real HD 5770) 0 -> 1; re-verified 2026-11-28 against
+a5f607797.
+
+---
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index cd2b17acf..268d53760 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -846,9 +846,9 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         if (m) {
+         snprintf(lvb, sizeof(lvb), "(%s + tx[%d].x)", lv, 2 * k + 1);   /* the implicit LOD + the sampler's bias */
+     } else {
+-        snprintf(lvb, sizeof(lvb), "(%s + float((as_type<uint>(tx[%d].y) >> 12) & 0xfu))", lv, 2 * k + 1);
+-        /* m 0: the explicit lambda is base-relative — add the mip path's base level from the tx flags' bits
+-         * [15:12] (0 when there is no mip path) */
++        snprintf(lvb, sizeof(lvb), "egt_lv(%s, tx[%d])", lv, 2 * k + 1);
++        /* m 0: the explicit lambda is base-relative — egt_lv adds the mip path's base level from the tx
++         * flags' bits [15:12] (0 without a mip path), the sampler's LOD bias and the MIN/MAX_LOD window */
+     }
+         bp(c->o, "    { float2 tc = float2(R[%d].%c, R[%d].%c);\n", src, CH[ssel[0]], src, CH[ssel[1]]);
+         if (op == 0x14 || op == 0x1c) {
+@@ -1269,6 +1269,20 @@ static const char PRELUDE2[] =
+     "/* d: the resource's declared width, height and the Metal texture's width, height (a texture is cut to the\n"
+     " * rows that exist: see ati-evergreen-stub.c), so normalised coordinates keep the declared size */\n"
+     "/* egt_f0: level v; egt_f1: implicit level of detail plus bias v (pixel shader only) */\n"
++    "/* egt_lv: the level operand of an explicit sample (m 0, lambda relative to BASE_LEVEL): the mip path's\n"
++    " * base level is in the tx flags' bits [15:12], the sampler's LOD bias in fl.x, and when the flags' bit 16\n"
++    " * is set fl.w packs the MIN/MAX_LOD window (SQ_TEX_SAMPLER_WORD1, x 256 lambda units, relative to the\n"
++    " * base level) as lo + hi * 4096, both x 256 — piglit tex-miplevel-selection-texture2DLod-lod-bias: the\n"
++    " * effective level is clamp(base + lambda + bias, min(base + minlod, last), min(base + maxlod, last))) */\n"
++    "static float egt_lv(float l, float4 fl) {\n"
++    "  uint f = as_type<uint>(fl.y);\n"
++    "  float v = l + float((f >> 12) & 0xfu) + fl.x;\n"
++    "  if ((f & 0x10000u) != 0u) {\n"
++    "    float h = floor(fl.w / 4096.0f);\n"
++    "    v = clamp(v, (fl.w - h * 4096.0f) / 256.0f, h / 256.0f);\n"
++    "  }\n"
++    "  return v;\n"
++    "}\n"
+     "static float4 egt_f0(texture2d<float> t, sampler s, float2 c, uint4 d, float v) {\n"
+     "  return t.sample(s, c * float2(d.xy) / float2(d.zw), level(v));\n"
+     "}\n"
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 9c2c32358..1e0493424 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -2062,6 +2062,35 @@ static void eg_bc_decode(int fmt, const uint8_t *src, uint32_t bpitch, uint32_t
+  * pixel format).  The border colour: WORD0 BORDER_COLOR_TYPE [21:20] 0 transparent black, 1 opaque black,
+  * 2 opaque white, 3 the registers (ps_border).  A cube slot takes no border (its coordinates are not [0, 1]
+  * in the view); a 3D slot also gets its depth in tx[2i+1].w for the z weight. */
++/* pack a mip-view slot's MIN/MAX_LOD window for the MSL (egt_lv): SQ_TEX_SAMPLER_WORD1 MIN_LOD [11:0] and
++ * MAX_LOD [23:12] are x 256 lambda units relative to BASE_LEVEL, the window is an absolute level clamp — piglit
++ * tex-miplevel-selection-texture2DLod-lod-bias expects clamp(base + lambda + bias, min(base + minlod, last),
++ * min(base + maxlod, last)).  The flags word gets bit 16 ("the window is valid") and tx[..].w packs
++ * lo + hi * 4096 (both x 256, so 12 bits each and exactly representable).  Not for a 3D slot: its .w is the z
++ * border weight (egt_bc). */
++static void eg_mip_lo(EgMetalDraw *md, int i, const uint32_t *sw, uint32_t last_level)
++{
++    uint32_t last = last_level * 256u,
++             lo = md->tex[i].mbase * 256u + (sw[1] & 0xfffu),
++             hi = md->tex[i].mbase * 256u + ((sw[1] >> 12) & 0xfffu), fl;
++    if (md->vol[i]) {
++        return;
++    }
++    if (lo > last) {
++        lo = last;
++    }
++    if (hi > last) {
++        hi = last;
++    }
++    if (hi < lo) {
++        hi = lo;
++    }
++    memcpy(&fl, &md->tx[2 * i + 1][1], 4);
++    fl |= 1u << 16;
++    memcpy(&md->tx[2 * i + 1][1], &fl, 4);
++    md->tx[2 * i + 1][3] = (float)(lo + hi * 4096u);
++}
++
+ static void eg_tex_extras(AtiEgStub *s, EgMetalDraw *md, int i, int samp, uint32_t dim, int unnorm, uint32_t w4)
+ {
+     const uint32_t *sw = &s->st[5][samp * 3];
+@@ -5194,6 +5223,7 @@ have_programs:
+                     md.tex[i].lw = md.tex[i].w;
+                     md.tex[i].lh = md.tex[i].h;
+                     md.tex[i].mbase = w[4] >> 28;     /* GL: level max(base, lambda): the sampler's LOD floor */
++                    eg_mip_lo(&md, i, &s->st[5][pg->psb.tex_samp[i] * 3], w[5] & 0xf);
+                     if (md.tex[i].mbase) {
+                         uint32_t fl;
+                         memcpy(&fl, &md.tx[2 * i + 1][1], 4);
+@@ -5490,6 +5520,7 @@ have_programs:
+                 md.tex[i].mip_off = mo;
+                 md.tex[i].nlev = (w[5] & 0xf) + 1;
+                 md.tex[i].mbase = w[4] >> 28;     /* GL: level max(base, lambda): the sampler's LOD floor */
++                eg_mip_lo(&md, i, &s->st[5][pg->psb.tex_samp[i] * 3], w[5] & 0xf);
+                 if (md.tex[i].mbase) {
+                     /* the base level also reaches the shader: SAMPLE_L's operand is lambda (base-relative —
+                      * Apple's driver passes scale - baselevel, piglit tex-miplevel-selection-texture2DLod:

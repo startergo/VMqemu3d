@@ -1,0 +1,14 @@
+diff --git a/hw/usb/dev-hid.c b/hw/usb/dev-hid.c
+index accdd460e..921d70c98 100644
+--- a/hw/usb/dev-hid.c
++++ b/hw/usb/dev-hid.c
+@@ -819,6 +819,9 @@ static const TypeInfo usb_tablet_info = {
+ 
+ static const Property usb_mouse_properties[] = {
+         DEFINE_PROP_UINT32("usb_version", USBHIDState, usb_version, 2),
++        /* as usb-tablet: bind to one console (a relative pointer for a second display) */
++        DEFINE_PROP_STRING("display", USBHIDState, display),
++        DEFINE_PROP_UINT32("head", USBHIDState, head, 0),
+ };
+ 
+ static void usb_mouse_class_initfn(ObjectClass *klass, void *data)

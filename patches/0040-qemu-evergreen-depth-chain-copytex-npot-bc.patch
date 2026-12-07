@@ -1,0 +1,437 @@
+From: startergo
+Subject: [PATCH] ati-evergreen: depth mip chain levels flushed at the measured layout; window-depth copy chain; NPOT compressed levels
+
+- The driver uploads a depth mip chain as seven depth-only draws, one DB surface per level (DB_Z_WRITE_BASE base +
+  {0, 0x800, 0xa00, 0xb00, 0xc00, 0xd00} past the MIP base, DB pitches 256/64/32/32/32/32/32 elements). The
+  zdirty flush at a texture bind walked only level 0, so levels 1..6 sampled stale VRAM. egm_mip_level_off() gives
+  the measured layout (rows padded to >= 32 bytes / 8 texels, heights to >= 8 rows); the bind walks every level, and
+  egm_mip_bytes, the BASE_LEVEL rebase, the cache / dirty / capture ranges follow it (the old 8-texel block model
+  was wrong for bpp < 4).
+- glCopyTexImage from the window depth: the DB -> CB COLOR_16 staging (depth as unorm16), FMT_16 integer textures
+  (EGM_R16UI) and the COLOR_16 UINT target (CB_COLOR0_INFO 00504114, previously refused as number-type).
+- Compressed NPOT chains: a level's slot is its block extent with each side pow2_at_least(ceil(w/4), 8) — the
+  277x277 BC1 chain's blits place levels at 64/32/16/8-block extents where MAX(blocks, 8) read 35/18/9/5 (identical
+  on POT chains). Bisected: 39716f922 pass, aa3376999 pass, 3e1852c1c (0035) fail.
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870): piglit-2012 texturing/depth-level-clamp,
+texturing/texdepth, EXT_texture_compression_s3tc/fbo-generatemipmap-formats, EXT_texture_sRGB/fbo-generatemipmap-formats
+(pass on the real HD 5770) 0 -> 4; re-verified 2026-11-28 against 0f5cc2b31.
+
+---
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index b6c15ff5c..d06cb8533 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -18,7 +18,7 @@
+ 
+ typedef struct EgMetal EgMetal;
+ 
+-enum { EGM_BGRA8, EGM_RGBA8, EGM_R16, EGM_R8, EGM_RG8, EGM_B5G6R5, EGM_R32F, EGM_RGBA32F, EGM_R32UI, EGM_RGBA32UI, EGM_R8UI,
++enum { EGM_BGRA8, EGM_RGBA8, EGM_R16, EGM_R8, EGM_RG8, EGM_B5G6R5, EGM_R32F, EGM_RGBA32F, EGM_R32UI, EGM_RGBA32UI, EGM_R8UI, EGM_R16UI,
+        EGM_RGBA16F, EGM_BGR5A1, EGM_ABGR4, EGM_A1BGR5, EGM_RGBA16, EGM_RG16, EGM_R16F, EGM_RG16F, EGM_RG32F,
+        EGM_RGB10A2, EGM_RG11B10F, EGM_RGB9E5F, EGM_RGB10A2_UNP,
+        EGM_NONE /* no colour output (depth-only draw): a private dummy target, nothing written */ };
+@@ -29,7 +29,7 @@ enum { EGM_BGRA8, EGM_RGBA8, EGM_R16, EGM_R8, EGM_RG8, EGM_B5G6R5, EGM_R32F, EGM
+  * low-to-high component numbering).  Metal itself has no 10_10_10_2 with the 2-bit channel at the low bits. */
+ 
+ /* integer formats: read and written as raw bits (no conversion, no blending) */
+-static inline int egm_is_int(int f) { return f == EGM_R32UI || f == EGM_RGBA32UI || f == EGM_R8UI; }
++static inline int egm_is_int(int f) { return f == EGM_R32UI || f == EGM_RGBA32UI || f == EGM_R8UI || f == EGM_R16UI; }
+ 
+ typedef struct EgMetalSurface {
+     uint64_t off;                   /* VRAM byte offset */
+@@ -65,22 +65,43 @@ typedef struct EgMetalSurface {
+ } EgMetalSurface;
+ 
+ /* bytes of mip levels 1..nlev-1 from mip_off (the layout described at EgMetalSurface.mip_off) */
+-static inline uint64_t egm_mip_bytes(uint32_t lw, uint32_t lh, uint32_t nlev, uint32_t bpp)
++static inline uint64_t egm_mip_bytes(uint32_t lw, uint32_t lh, uint32_t nlev, uint32_t bpp);
++
++static inline uint32_t egm_pow2_at_least(uint32_t v, uint32_t lo)
++{
++    uint32_t p = lo;
++    while (p < v) {
++        p <<= 1;
++    }
++    return p;
++}
++
++/* offset of mip level l (l >= 1) from MIP_ADDRESS: a level's block is (lw >> l) x (lh >> l) texels with the
++ * row padded to at least 32 bytes and 8 texels and the height to at least 8 rows — the same layout mip_view
++ * (ati-evergreen-metal.m) walks.  The 32-byte row was measured 2026-11-27 (fmtclear, the mip-generation
++ * blits' reads); the depth chain's per-level DB surfaces measure it again 2026-11-29 (piglit
++ * texturing/depth-level-clamp, 64x64 DEPTH_COMPONENT, 7 levels): the seven upload draws' DB_Z_WRITE_BASE
++ * values are base + {0, 0, 0x800, 0xa00, 0xb00, 0xc00, 0xd00} and each level's DB_DEPTH_SIZE gives its own
++ * pitch — 256, 64, 32, 32, 32, 32, 32 elements x 64, 32, 16, 8, 8, 8, 8 rows, so level 3's slot is
++ * 16 elements x 8 rows = 256 B, not the 128 B an 8-texel block would be. */
++static inline uint64_t egm_mip_level_off(uint32_t lw, uint32_t lh, uint32_t l, uint32_t bpp)
+ {
+     uint64_t n = 0;
+-    for (uint32_t l = 1; l < nlev && l < 15; l++) {
+-        uint32_t w = lw >> l ? lw >> l : 1, h = lh >> l ? lh >> l : 1, pw = 8, ph = 8;
+-        while (pw < w) {
+-            pw <<= 1;
+-        }
+-        while (ph < h) {
+-            ph <<= 1;
+-        }
++    for (uint32_t k = 1; k < l && k < 15; k++) {
++        uint32_t w = lw >> k ? lw >> k : 1, h = lh >> k ? lh >> k : 1;
++        uint32_t mw = 32u / bpp;             /* the row is padded to at least 32 bytes / 8 texels */
++        uint32_t pw = egm_pow2_at_least(w, mw > 8u ? mw : 8u);
++        uint32_t ph = egm_pow2_at_least(h, 8);
+         n += (uint64_t)pw * ph * bpp;
+     }
+     return n;
+ }
+ 
++static inline uint64_t egm_mip_bytes(uint32_t lw, uint32_t lh, uint32_t nlev, uint32_t bpp)
++{
++    return egm_mip_level_off(lw, lh, nlev, bpp);
++}
++
+ /* an array texture's mip chain (EgMetalSurface.tarr > 1): the same level layout as the plain 2D one (a
+  * level's layer the micro-tile slice of (lw >> l) x (lh >> l), width and height rounded up to a power of two
+  * at least 8), every level holding ALL the layers one after the other — the cube's level-major shape with N
+@@ -101,14 +122,6 @@ static inline uint64_t egm_arr_mip_bytes(uint32_t lw, uint32_t lh, uint32_t nlev
+  * at least 8 — and each level's 6-face block is padded to a power of two bytes: 0x600 used, the next level
+  * 0x800 on (6 x a power of two rounds up to 8 x it).  Level 0 is not part of the chain: the faces sit at the
+  * resource base, pad8(height) rows apart, and MIP_ADDRESS (WORD3) points at level 1. */
+-static inline uint32_t egm_pow2_at_least(uint32_t v, uint32_t lo)
+-{
+-    uint32_t p = lo;
+-    while (p < v) {
+-        p <<= 1;
+-    }
+-    return p;
+-}
+ /* row pitch / face stride / level block of cube mip level l (l >= 1) of lw x lh faces at bpp bytes a texel */
+ static inline uint32_t egm_cube_mip_pitch(uint32_t lw, uint32_t l, uint32_t bpp)
+ {
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 0c801216c..053d87f5e 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -146,6 +146,7 @@ static MTLPixelFormat fmt_of(int f)
+     case EGM_R32UI: return MTLPixelFormatR32Uint;
+     case EGM_RGBA32UI: return MTLPixelFormatRGBA32Uint;
+     case EGM_R8UI: return MTLPixelFormatR8Uint;
++    case EGM_R16UI: return MTLPixelFormatR16Uint;
+     case EGM_RGBA16F: return MTLPixelFormatRGBA16Float;
+     case EGM_RG16: return MTLPixelFormatRG16Unorm;
+     case EGM_R16F: return MTLPixelFormatR16Float;
+@@ -479,7 +480,7 @@ static NSUInteger bpp_of_pf(MTLPixelFormat pf)
+     case MTLPixelFormatR32Float: case MTLPixelFormatR32Uint: case MTLPixelFormatBGRA8Unorm:
+     case MTLPixelFormatBGRA8Unorm_sRGB:
+     case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB: return 4;
+-    case MTLPixelFormatR16Unorm: case MTLPixelFormatRG8Unorm: case MTLPixelFormatB5G6R5Unorm:
++    case MTLPixelFormatR16Unorm: case MTLPixelFormatR16Uint: case MTLPixelFormatRG8Unorm: case MTLPixelFormatB5G6R5Unorm:
+     case MTLPixelFormatBGR5A1Unorm: case MTLPixelFormatABGR4Unorm: case MTLPixelFormatA1BGR5Unorm: return 2;
+     case MTLPixelFormatRG16Unorm: return 4;
+     case MTLPixelFormatR16Float: return 2;
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 3a1911cce..9c2c32358 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -2128,6 +2128,14 @@ static int eg_tex_fmt(uint32_t f, uint32_t num, uint32_t *bpp)
+         *bpp = 4;
+         return EGM_R32UI;
+     }
++    if (f == 0x05 && num == 1) {
++        *bpp = 2;
++        return EGM_R16UI;       /* FMT_16 NUM_FORMAT_INT: the depth-copy extract samples the COLOR_16 staging
++                                 * as raw u16 bits (measured 2026-11-29, piglit copyteximage: the extract's
++                                 * source, refused "texture res 0: type 2 dim 1 format 0x5 num 1" before —
++                                 * the driver reads the staging it just wrote bit-exact, then exports the
++                                 * bits into the COLOR_16 UINT staging texture) */
++    }
+     /* float formats: NUM_FORMAT does not apply (the driver sends 0 or 2: glfeat tex_rgba16f had num 2) */
+     switch (f) {
+     case 0x0e: *bpp = 4; return EGM_R32F;       /* FMT_32_FLOAT (also a DEPTH_COMPONENT texture's storage) */
+@@ -2366,6 +2374,32 @@ static void eg_depth_to_vram(AtiEgStub *s, uint64_t zb, uint32_t zinfo, uint32_t
+     eg_note(s, note);
+ }
+ 
++/* One zdirty entry (a depth plane a draw wrote into `zbase`, not yet converted to VRAM) at a texture bind:
++ * the body of the resource-base, cube-face and mip-level walks in eg_draw_exec1 — the entry's own DB pitch and
++ * row count decide the layout (the resource's view may declare the parent's pitch), a colour view or a smaller
++ * plane at the base retires it, else the plane's image is written to VRAM bounded by the plane's allocation. */
++static void eg_zdirty_flush(AtiEgStub *s, uint64_t zbase, gpointer zd, uint32_t bcf0, uint32_t resrows)
++{
++    g_hash_table_remove(s->zdirty, GSIZE_TO_POINTER((gsize)zbase));
++    uint32_t rows = ((((uint32_t)(gsize)zd >> 11) & 0x7ff) + 1) * 8;
++    if (resrows > rows) {
++        rows = resrows;
++    }
++    uint32_t pw = 0, ph = 0;
++    uint32_t epitch = (((uint32_t)(gsize)zd & 0x7ff) + 1) * 8, erows = (((uint32_t)(gsize)zd >> 11) & 0x7ff) + 1;
++    if ((bcf0 != 0x11 && bcf0 != 0x0e && bcf0 != 0x05 && bcf0 != 0x01) ||
++        (s->mtl && eg_metal_ds_plane_get(s->mtl, zbase, 0, &pw, &ph) == 0 &&
++         (uint64_t)epitch * erows * 8 > (uint64_t)pw * ph)) {
++        char note[160];
++        snprintf(note, sizeof(note), "zdirty entry at %010" PRIx64 " retired: the surface there was"
++                 " re-created (view fmt %#x, entry %ux%u, plane %ux%u)", zbase, bcf0,
++                 epitch, erows * 8, pw, ph);
++        eg_note(s, note);
++    } else {
++        eg_depth_to_vram(s, zbase, (uint32_t)((gsize)zd >> 32), (uint32_t)(gsize)zd, rows);
++    }
++}
++
+ /*
+  * The stencil plane of a DB surface as linear bytes at `sb` (DB_STENCIL base), one byte per texel of `pitch` pixels
+  * per row — the image the driver's D/S readback extract samples as FMT_8 (res 1 of vs 00984400 / ps 00986000, base
+@@ -2444,7 +2478,7 @@ static int eg_ds_copy_to_staging(AtiEgStub *s)
+         return 0;
+     }
+     if (off >= 0) {
+-        h = MIN(h, (uint32_t)(((uint64_t)s->vram_mb * MiB - off) / ((uint64_t)pitch * (fmt == 0x1c ? 8 : 4))));
++        h = MIN(h, (uint32_t)(((uint64_t)s->vram_mb * MiB - off) / ((uint64_t)pitch * (fmt == 0x1c ? 8 : fmt == 0x05 ? 2 : 4))));
+     }
+     r = eg_metal_read_ds(s->mtl, (uint64_t)CTX(0x28050) << 8, &d, &st, &tw, &th);
+     if (r < 0) {
+@@ -2458,7 +2492,10 @@ static int eg_ds_copy_to_staging(AtiEgStub *s)
+     }
+     w = MIN(dim ? (dim & 0xffff) + 1 : MIN(tw, pitch), MIN(tw, pitch));
+     h = MIN(h, th);
+-    g_autofree uint32_t *buf = g_malloc_n((size_t)pitch * h, fmt == 0x1c ? 8 : 4);
++    uint32_t bpp = fmt == 0x1c ? 8 : fmt == 0x05 ? 2 : 4;     /* COLOR_X24_8_32_FLOAT / COLOR_16 / the rest */
++    g_autofree uint8_t *buf = g_malloc_n((size_t)pitch * h, bpp);
++    uint16_t *w16 = (uint16_t *)(void *)buf;
++    uint32_t *w32 = (uint32_t *)(void *)buf;
+     for (y = 0; y < h; y++) {
+         for (x = 0; x < w; x++) {
+             float z = d[(size_t)y * tw + x];
+@@ -2470,14 +2507,28 @@ static int eg_ds_copy_to_staging(AtiEgStub *s)
+             if (z > 1) {
+                 z = 1;
+             }
++            if (fmt == 0x05) {      /* COLOR_16: the depth as unorm16.  Apple's glCopyTexImage2D of the window's
++                                     * DEPTH_COMPONENT: the readback is a DB->CB copy into a COLOR_16 staging
++                                     * (captured 2026-11-29, piglit texturing/copyteximage: four per run, one
++                                     * per depth format, CB_COLOR0_INFO 0x00080214 — fmt 5, num 0, swap 0,
++                                     * ARRAY_MODE 1 — 16x16, CB pitch 16 elements, DB the window's Z_16; the
++                                     * driver's CPU then converts the staging into the per-column texture
++                                     * stagings and a depth-only draw copies them into the destination DB
++                                     * surfaces).  Before this branch the copy fell through and the staging
++                                     * kept stale bytes — every GL_DEPTH_COMPONENT column read 0. */
++                uint32_t u = (uint32_t)(z * 65535.0f + 0.5f);
++                w16[(size_t)y * pitch + x] = u > 0xffff ? 0xffff : u;   /* 1.0 * 65535 + .5 rounds to even
++                                                                         * = 2^16, one past unorm16 */
++                continue;
++            }
+             if (fmt == 0x1c) {      /* COLOR_X24_8_32_FLOAT: the 32F depth in bits [31:0], the stencil in [39:32]
+                                      * (Mesa's Z32_FLOAT_S8X24_UINT -> this CB format, r600_state_common.c; the CB
+                                      * name lists the texel's parts MSB-first as 8_24/24_8 do) */
+                 uint32_t zf;
+ 
+                 memcpy(&zf, &z, 4);
+-                buf[((size_t)y * pitch + x) * 2] = zf;
+-                buf[((size_t)y * pitch + x) * 2 + 1] = st[(size_t)y * tw + x];
++                w32[((size_t)y * pitch + x) * 2] = zf;
++                w32[((size_t)y * pitch + x) * 2 + 1] = st[(size_t)y * tw + x];
+                 continue;
+             }
+             z24 = (uint32_t)(z * 16777215.0f + 0.5f);
+@@ -2488,32 +2539,32 @@ static int eg_ds_copy_to_staging(AtiEgStub *s)
+                 z24 = 0xffffff;
+             }
+             if (fmt == 0x13) {      /* COLOR_24_8: depth in [31:8], stencil in [7:0] */
+-                buf[(size_t)y * pitch + x] = z24 << 8 | st[(size_t)y * tw + x];
++                w32[(size_t)y * pitch + x] = z24 << 8 | st[(size_t)y * tw + x];
+             } else {                /* COLOR_8_24 (0x11): stencil in [31:24], depth in [23:0] — measured:
+                                  * boot 44ca3489 read depth from word[23:0] and stencil from word[31:24] */
+-                buf[(size_t)y * pitch + x] = (uint32_t)st[(size_t)y * tw + x] << 24 | z24;
++                w32[(size_t)y * pitch + x] = (uint32_t)st[(size_t)y * tw + x] << 24 | z24;
+             }
+         }
+     }
+-    len = pitch * h * (fmt == 0x1c ? 8 : 4);
++    len = pitch * h * bpp;
+     g_autofree uint8_t *orig = g_malloc0(len);
+     ok = eg_mem_rw(s, cb, orig, len, false);
+     for (size_t a = 0; a < len; ) {
+         size_t b;
+ 
+-        if (ok && orig[a] == ((uint8_t *)buf)[a]) {
++        if (ok && orig[a] == buf[a]) {
+             a++;
+             continue;
+         }
+         b = a + 1;
+-        while (b < len && (orig[b] != ((uint8_t *)buf)[b] || (b + 16 < len && memcmp(orig + b, (uint8_t *)buf + b, 16)))) {
++        while (b < len && (orig[b] != buf[b] || (b + 16 < len && memcmp(orig + b, buf + b, 16)))) {
+             b++;
+         }
+-        eg_mem_rw(s, cb + a, (uint8_t *)buf + a, (uint32_t)(b - a), true);
++        eg_mem_rw(s, cb + a, buf + a, (uint32_t)(b - a), true);
+         a = b;
+     }
+     if (off >= 0) {
+-        eg_pend(s, off, (uint64_t)pitch * (fmt == 0x1c ? 8 : 4) * h);
++        eg_pend(s, off, (uint64_t)pitch * bpp * h);
+     }
+     snprintf(note, sizeof(note), "depth/stencil copied to %010" PRIx64 ": %ux%u of %ux%u pitch %u%s, CB_COLOR0_INFO"
+              " %08x, DB base %010" PRIx64 " DB_Z_INFO %08x", cb, w, h, tw, th, pitch, ok ? "" : " (staging partly"
+@@ -2834,6 +2885,15 @@ static int eg_cb_format(uint32_t info, uint32_t osw[4], uint32_t *bpp, char *why
+             memcpy(osw, rev[swap - 2], 4 * sizeof(osw[0]));
+         }
+         *bpp = 4;
++    } else if (fmt == 0x05 && num == 4 && swap == 0) {
++        /* COLOR_16 UINT: the driver's depth-copy extract writes the unorm16 depth bits here — measured
++         * 2026-11-29, piglit copyteximage's GL_DEPTH_COMPONENT columns: the readback chain is a DB->CB copy
++         * into a COLOR_16 staging, then this draw (CB_COLOR0_INFO 00504114) samples the staging and writes
++         * the bits into the 16x1/16x16 GART staging texture a depth-only draw then copies into the
++         * destination's DB surface.  Refused "number-type" before, the staging texture stayed 0 and every
++         * depth column read 0.  The export carries the bits (EG_OUT's as_type<uint4>), like COLOR_8 UINT. */
++        f = EGM_R16UI;
++        *bpp = 2;
+     } else if (fmt == 0x05 && swap == 0) {
+         f = EGM_R16;
+         *bpp = 2;
+@@ -3919,10 +3979,18 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+      * the D32FS8 readback's float staging — before 2026-11-25 it fell through and was refused
+      * "number-type", so every D32FS8 depth readback read 0: piglit fbo-depth readpixels
+      * GL_DEPTH32F_STENCIL8 14884 failed probes, depthstencil-render-miplevels z32f every level). */
++    /* the DB->CB copy of a depth/stencil readback (eg_ds_copy_to_staging): like the clear, the draw's shaders
++     * cannot reach the depth plane, so this runs before the program stage.  When the copy is not synthesized
++     * (no depth buffer, an unknown CB format, the staging not writable) the draw falls through and the
++     * colour-format check names it.  COLOR_8_24/24_8 (the D24S8 readback), COLOR_X24_8_32_FLOAT (0x1c, the
++     * D32FS8 readback's float staging — before 2026-11-25 it fell through and was refused "number-type", so
++     * every D32FS8 depth readback read 0: piglit fbo-depth readpixels GL_DEPTH32F_STENCIL8 14884 failed
++     * probes, depthstencil-render-miplevels z32f every level) and COLOR_16 (0x05, the plain DEPTH readback's
++     * staging — piglit copyteximage's four GL_DEPTH_COMPONENT columns read 0 before 2026-11-29). */
+     if ((CTX(0x28000) & 0xc) && (CTX(0x28040) & 3) && CTX(0x28050) && CTX(0x28c60)) {
+         uint32_t fmt = (CTX(0x28c70) >> 2) & 0x3f;
+ 
+-        if ((fmt == 0x11 || fmt == 0x13 || fmt == 0x1c) && eg_ds_copy_to_staging(s)) {
++        if ((fmt == 0x11 || fmt == 0x13 || fmt == 0x1c || fmt == 0x05) && eg_ds_copy_to_staging(s)) {
+             s->draws_culled++;
+             return;
+         }
+@@ -4213,7 +4281,7 @@ have_programs:
+          !((fmt == 0x20 || fmt == 0x23 || fmt == 0x0e) && num == 7) &&
+          !((fmt == 0x06 || fmt == 0x10 || fmt == 0x1e || fmt == 0x16) && num == 7) &&
+          !(fmt == 0x1c && num == 7) &&
+-         !(fmt == 0x01 && (num == 4 || num == 5))))) {
++         !((fmt == 0x01 || fmt == 0x05) && (num == 4 || num == 5))))) {
+         const char *clause = ((ctl >> 4) & 7) != 1 ? "mode" :
+                              (md.rop == 0 && ((ctl >> 16) & 0xff) != 0xcc) ? "rop3-pattern" : "number-type";
+         snprintf(why, sizeof(why), "CB_COLOR_CONTROL %08x / CB_COLOR0_INFO %08x: %s", ctl, info, clause);
+@@ -4934,17 +5002,21 @@ have_programs:
+          * slice read the wrong level whenever BASE_LEVEL > 0 (piglit tex-miplevel-selection-texture2DLod{,
+          * -lod,-lod-bias}: baselevel 1, mipfilter "no", expected level 1 / observed level 0, 2026-11-27).
+          * Rebase the VRAM view to level b's slice: level 0 is the resource base, levels 1.. start at WORD3 at
+-         * egm_mip_bytes' offsets, a level's block is pow2-at-least-8 of (lw >> b) x (lh >> b) — the same
+-         * layout mip_view walks (egm_mip_pitch).  The normalized coordinate is level-independent, so the
+-         * declared tdim becomes the level's own size (the egt_f0 rescale stays a no-op). */
++         * egm_mip_level_off's offsets — the same layout mip_view's fill walks (measured for the fill 2026-11-27
++         * fmtclear and again for the driver's per-level DB surfaces 2026-11-29, see egm_mip_level_off).  The
++         * normalized coordinate is level-independent, so the declared tdim becomes the level's own size (the
++         * egt_f0 rescale stays a no-op). */
+         {
+             uint32_t b = (w[4] >> 28) & 0xf;
+             if (b && b <= (w[5] & 0xf) && !cube && !vol && !(arr && layers > 1) &&
+                 !((s->st[5][pg->psb.tex_samp[i] * 3] >> 15) & 3)) {
+                 int64_t mo = eg_vram_off(s, (uint64_t)w[3] << 8);
+                 if (mo >= 0) {
+-                    to = mo + egm_mip_bytes(md.tex[i].w, md.tex[i].h, b, tb);
+-                    md.tex[i].pitch = egm_pow2_at_least(md.tex[i].w >> b ? md.tex[i].w >> b : 1, 8) * tb;
++                    to = mo + egm_mip_level_off(md.tex[i].w, md.tex[i].h, b, tb);
++                    uint32_t mw = 32u / tb;         /* the level's row pitch: the same 32-byte/8-texel
++                                                       * padding mip_view's fill walks (egm_mip_level_off) */
++                    md.tex[i].pitch =
++                        egm_pow2_at_least(md.tex[i].w >> b ? md.tex[i].w >> b : 1, mw > 8u ? mw : 8u) * tb;
+                     md.tex[i].w = md.tex[i].w >> b ? md.tex[i].w >> b : 1;
+                     md.tex[i].h = md.tex[i].h >> b ? md.tex[i].h >> b : 1;
+                     md.tex[i].nlev = 1;
+@@ -4977,38 +5049,29 @@ have_programs:
+              * declares the PARENT's pitch — 128 px over a 32x32 plane — and the write at that pitch ran past
+              * the surface; tex_srgb / tex_rgba32f read 0,0,55,62): the plane's own allocation bounds the write
+              * (eg_metal_depth_to_vram), and a colour view at this base retires the entry (below). */
+-            g_hash_table_remove(s->zdirty, GSIZE_TO_POINTER((gsize)zbase));
+-            uint32_t rows = ((((uint32_t)(gsize)zd >> 11) & 0x7ff) + 1) * 8;
+-            if (md.tex[i].h > rows) {
+-                rows = md.tex[i].h;
+-            }
+-            /* retire when the base no longer holds the entry's surface: the driver reads a DB surface's image
+-             * only through a depth/stencil view — the extract's FMT_24_8 (0x11) / FMT_8 (0x01), a depth
+-             * texture's FMT_32_FLOAT (0x0e) / FMT_24_8 / FMT_16 (0x05, a DEPTH_COMPONENT16 texture — glfeat
+-             * shadow1D_bias's 1D upload is read as words ... 80018005, and its write is the case's own image:
+-             * a first draft of this check without 0x05 failed the case, 2026-11-25).  A colour view at the
+-             * base means the VRAM there was re-used for a colour surface and the D/S surface is gone
+-             * (measured, 2026-11-25: a 1920x1080 and a 1609x1058 FMT 8_8_8_8 resource at dead depth bases;
+-             * the bounded image write put the plane's cleared content — float 3f7fffff — into mrt8's
+-             * attachment, which the driver had allocated over the freed region: glfeat mrt8 read 255,255,127,63
+-             * in every post-sweep run of the failing-side boot).  The same for an entry whose own surface
+-             * (pitch x DB rows) is bigger than the plane at that base: the surface was re-created smaller, and
+-             * a bounded write would still be the wrong layout inside it (dsfamily boot 8: a 512-px entry over
+-             * a 128x128 plane). */
+-            uint32_t pw = 0, ph = 0;
+-            uint32_t epitch = (((uint32_t)(gsize)zd & 0x7ff) + 1) * 8, erows = (((uint32_t)(gsize)zd >> 11) & 0x7ff) + 1;
+-            if ((bcf0 != 0x11 && bcf0 != 0x0e && bcf0 != 0x05 && bcf0 != 0x01) ||
+-                (s->mtl && eg_metal_ds_plane_get(s->mtl, zbase, 0, &pw, &ph) == 0 &&
+-                 (uint64_t)epitch * erows * 8 > (uint64_t)pw * ph)) {
+-                snprintf(why, sizeof(why), "zdirty entry at %010" PRIx64 " retired: the surface there was"
+-                         " re-created (view fmt %#x, entry %ux%u, plane %ux%u)", zbase, bcf0,
+-                         epitch, erows * 8, pw, ph);
+-                eg_note(s, why);
+-            } else {
+-                eg_depth_to_vram(s, zbase, (uint32_t)((gsize)zd >> 32), (uint32_t)(gsize)zd, rows);
++            eg_zdirty_flush(s, zbase, zd, bcf0, md.tex[i].h);
++        }
++        }
++        /* A mip chain's levels are separate DB surfaces too: Apple's depth upload renders level l into
++         * DB_Z_WRITE_BASE MIP + egm_mip_level_off(l) — measured 2026-11-29, piglit texturing/depth-level-clamp
++         * (64x64 DEPTH_COMPONENT, 7 levels): the seven upload draws set base 0x...1090000 (level 0, the
++         * resource's own base the loop above walks), then 0x...1098000 (level 1 = MIP base), 0x...1098800,
++         * 0x...1098a00, 0x...1098b00, 0x...1098c00, 0x...1098d00, each with the level's own DB pitch
++         * (256, 64, 32, 32, 32, 32, 32 elements x 64, 32, 16, 8, 8, 8, 8 rows; the small levels' rides in an
++         * indirect buffer).  Only level 0's entry sits at the resource's own base, so the levels 1..LAST_LEVEL
++         * entries are flushed here — or the mip view keeps reading the stale VRAM the levels were never
++         * written into (the row's level 1..6 probes read 0 / stale bytes where 0.8333 .. 0.0 belong). */
++        if (!cube && !vol && !(arr && layers > 1) && ((w[5] & 0xf) + 1) > 1 && ((w[7] >> 30) == 2)) {
++            int64_t mo = eg_vram_off(s, (uint64_t)w[3] << 8);
++            for (uint32_t l = 1; mo >= 0 && l <= (w[5] & 0xf) && l < 15; l++) {
++                uint64_t zbase = (uint64_t)mo +
++                    egm_mip_level_off(((w[0] >> 18) & 0x3fff) + 1, (w[1] & 0x3fff) + 1, l, tb);
++                if (g_hash_table_lookup_extended(s->zdirty, GSIZE_TO_POINTER((gsize)zbase), NULL, &zd)) {
++                    uint32_t lh = (w[1] & 0x3fff) + 1;
++                    eg_zdirty_flush(s, zbase, zd, bcf0, lh >> l ? lh >> l : 1);
++                }
+             }
+         }
+-        }
+         gpointer sd;
+         if (g_hash_table_lookup_extended(s->sdirty, GSIZE_TO_POINTER((gsize)w[2] << 8), NULL, &sd)) {
+             /* a stencil surface a draw wrote, sampled as FMT_8 (the D/S readback extract's res 1 at
+@@ -5092,7 +5155,18 @@ have_programs:
+                 for (uint32_t l = 1; l < nlev; l++) {
+                     uint32_t wl = md.tex[i].w >> l ? md.tex[i].w >> l : 1,
+                              hl = md.tex[i].h >> l ? md.tex[i].h >> l : 1;
+-                    uint64_t slot = (uint64_t)MAX((wl + 3) / 4, 8) * MAX((hl + 3) / 4, 8) * bs;
++                    /* a level's slot is its block extent, each side a power of two of at least 8 blocks.
++                     * POT measured 2026-11-27 (128x128 BC1: levels at +0x800, +0xa00, +0xb00...); NPOT
++                     * measured 2026-11-29 (piglit EXT_texture_compression_s3tc/fbo-generatemipmap-formats,
++                     * 277x277 BC1 chain, the generate blits' CB targets): level 1 (138x139, 35x35 blocks) at
++                     * MIP+0 with pitch 64 blocks, level 2 (69, 18) at +0x8000 (64x64x8), level 3 (34, 9) at
++                     * +0x2000 (32x32x8), level 4 (17, 5) at +0x800 (16x16x8), levels 5.. at +0x200 (8x8x8)
++                     * — the BC2 chain the same x 16 a block.  pow2_at_least(ceil(w/4), 8) gives exactly
++                     * these and is identical to the old MAX(blocks, 8) on POT chains (blocks are already
++                     * powers of two): the old model read NPOT levels 35/18/9-blocks wide where the driver
++                     * wrote them 64/32/16 — every level of the NPOT subtests sampled the wrong bytes. */
++                    uint64_t slot = (uint64_t)egm_pow2_at_least((wl + 3) / 4, 8) *
++                                    egm_pow2_at_least((hl + 3) / 4, 8) * bs;
+                     need += (uint64_t)wl * hl * px;
+                     mx = MAX(mx, slot);
+                 }
+@@ -5105,7 +5179,8 @@ have_programs:
+                 for (uint32_t l = 1; ok && l < nlev; l++) {
+                     uint32_t wl = md.tex[i].w >> l ? md.tex[i].w >> l : 1,
+                              hl = md.tex[i].h >> l ? md.tex[i].h >> l : 1,
+-                             bw = MAX((wl + 3) / 4, 8), bh = MAX((hl + 3) / 4, 8);
++                             bw = egm_pow2_at_least((wl + 3) / 4, 8),
++                             bh = egm_pow2_at_least((hl + 3) / 4, 8);   /* see the slot comment above */
+                     if (!eg_mem_rw(s, ((uint64_t)w[3] << 8) + lo, lvb, (uint64_t)bw * bh * bs, false)) {
+                         ok = 0;
+                         break;

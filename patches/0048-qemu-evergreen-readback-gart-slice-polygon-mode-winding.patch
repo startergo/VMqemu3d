@@ -1,0 +1,348 @@
+From: startergo
+Subject: [PATCH] ati-evergreen: readback staging SLICE_START shift for GART targets; polygon mode's line/point sides face-selected by winding
+
+- The driver's PBO readback draws each row of the packed image into one row of a system-memory 8_8_8_8
+  LINEAR_GENERAL staging buffer (pitch 16384, CB_COLOR0_DIM the image's own size) at BASE + CB_COLOR0_VIEW
+  SLICE_START bytes (2x2 readback: SLICE_START 0 then 8; 1x1 at 4). The SLICE_START shift path required a VRAM
+  target, so on GART targets every shifted draw wrote at the row's start (the staging read blue, blue, 0, 0). The shift
+  now applies to GART targets too.
+- With different front and back polygon modes, the line or point side became a Metal line/point list drawn for every
+  polygon. The vertex stage now degenerates the polygons of the other face from the post-transform winding of their
+  first three corners: a distinct translation (EgxBind.wind, in the program key like flat; the wind=0 MSL is
+  byte-identical), per-draw parameters at vertex buffer 9 (EgPolySub.wind). Front = (cr < 0) != face_cw: the NDC y
+  is the window y flipped and Metal winds in the framebuffer's row direction.
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870): piglit-2012 fbo/fbo-pbo-readpixels-small and
+general/polygon-mode (pass on the real HD 5770) 0 -> 2, each passing in three solo runs and in two runs of the
+191-row open-list chunk; re-verified 2026-11-29 against 0a10787a3.
+
+---
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index d06cb8533..64869388b 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -166,6 +166,10 @@ typedef struct EgMetalDraw {
+     /* pixels the draw lands right of the target's origin: a linear target whose address is not 256-byte aligned
+      * (CB_COLOR0_VIEW SLICE_START, see ati-evergreen-stub.c); what passes the row's end goes on the next row */
+     uint32_t xshift;
++    /* polygon mode's winding gate, vertex buffer 9 (the MSL variant EgxBind.wind reads it): [0] vid / this = the
++     * polygon the vertex belongs to, [1] the corner block stride, [2] the corner step, [3] flags — 1 the gate
++     * is on, 0x10 keep the back face, 0x20 the front face is CW (as Metal winds it), 0x40 keep none */
++    uint32_t wind[4];
+     uint32_t write_mask;            /* CB_TARGET_MASK[3:0] */
+     uint32_t blend;                 /* CB_BLEND0_CONTROL (bit 30 enable) */
+     float blend_color[4];           /* CB_BLEND_RED/GREEN/BLUE/ALPHA: the constant blend colour (factors 13/14 RGB, 19/20 alpha) */
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 7bf4bdd21..187518baf 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -2256,6 +2256,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         } else {
+             [enc setVertexBytes:d->ix_len ? d->ix : zero length:d->ix_len ? d->ix_len : 16 atIndex:4];
+         }
++        [enc setVertexBytes:d->wind length:sizeof(d->wind) atIndex:9];  /* polygon mode's winding gate */
+         [enc setFragmentBytes:d->cf length:512 * 16 atIndex:0];
+         [enc setFragmentBytes:d->kcp_len ? d->kcp : zero length:d->kcp_len ? d->kcp_len : 16 atIndex:1];
+         [enc setFragmentBytes:d->tsw length:sizeof(d->tsw) atIndex:2];
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index fc1450ff8..956b89d0f 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -1693,10 +1693,13 @@ char *egx_translate_lc(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     Ctx c;
+     int v_ar = 0, p_ar = 0;             /* MOVA_INT / relative operands seen: only then is ar declared */
+     uint32_t flat = psb->flat;          /* an INPUT, not an output: the flat parameter slots (EgxBind.flat) */
++    uint32_t wind = vsb->wind;          /* and the polygon-mode winding gate (EgxBind.wind): both set by the host
++                                         * before the call and given back, not derived from the bytes */
+ 
+     memset(vsb, 0, sizeof(*vsb));
+     memset(psb, 0, sizeof(*psb));
+     psb->flat = flat;
++    vsb->wind = wind;
+     memset(&fsb, 0, sizeof(fsb));
+     why[0] = 0;
+ 
+@@ -1857,7 +1860,8 @@ char *egx_translate_lc(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     }
+     bp(&o, "vertex VOC vmain(uint vid [[vertex_id]], constant float4 *cf [[buffer(0)]],"
+            " constant float4 *kc [[buffer(1)]], constant uchar *vb [[buffer(2)]],"
+-           " constant EgxVArgs &va [[buffer(3)]], constant uchar *ix [[buffer(4)]]%s) {\n", ve.s);
++           " constant EgxVArgs &va [[buffer(3)]], constant uchar *ix [[buffer(4)]]%s%s) {\n",
++           vsb->wind ? ", constant uint4 &pw [[buffer(9)]]" : "", ve.s);
+     if (psb->flat) {
+         /* a flat translation rotates each Metal triangle cyclically so the PROVOKING corner becomes Metal
+          * vertex 0: Metal's [[flat]] reads the FIRST vertex.  GL's provoking vertex is the LAST by default
+@@ -1897,8 +1901,27 @@ char *egx_translate_lc(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     }
+     bp(&o, "  } else {\n"
+            "    o = egvs(eg_ix(base + corner, ix, va), cf, kc, vb, va%s);\n"
+-           "  }\n"
+-           "  /* user clip planes (PA_CL_CLIP_CNTL UCP_ENA_n) on the clip-space position */\n"
++           "  }\n", va_.s);
++    if (vsb->wind) {
++        /* polygon mode: a line or point side of a dual-mode draw is a Metal line or point list, which Metal
++         * culls neither, so the polygons of the other face degenerate — every corner to one point outside
++         * the frustum.  This vertex belongs to polygon vid / pw.x; its corners are the indices at
++         * pw.y * p + pw.z * k (a synthesized line list steps 2, a point list or an untransformed list 1).
++         * The winding of the first three corners as Metal winds it (y up in NDC) picks the face, the same
++         * front-face configuration the fill side's culling uses. */
++        bp(&o, "  if (pw.w != 0u) {\n"
++               "    uint p = vid / pw.x, b = p * pw.y;\n"
++               "    VO g0 = egvs(eg_ix(b, ix, va), cf, kc, vb, va%s), g1 = egvs(eg_ix(b + pw.z, ix, va), cf, kc, vb, va%s),"
++               " g2 = egvs(eg_ix(b + 2u * pw.z, ix, va), cf, kc, vb, va%s);\n"
++               "    float2 q0 = g0.pos.xy / g0.pos.w, q1 = g1.pos.xy / g1.pos.w, q2 = g2.pos.xy / g2.pos.w;\n"
++               "    float cr = (q1.x - q0.x) * (q2.y - q0.y) - (q1.y - q0.y) * (q2.x - q0.x);\n"
++               "    bool front = (cr > 0.0f) != ((pw.w & 32u) != 0u);   /* calibrated: cr > 0 is the front face\n"
++               "                                                            with FACE 0 (the fill side's Metal culling\n"
++               "                                                            keeps the same polygons) */\n"
++               "    if (front == ((pw.w & 16u) != 0u) || (pw.w & 64u) != 0u) { o.pos = float4(4.0f, 4.0f, 0.0f, 1.0f); }\n"
++               "  }\n", va_.s, va_.s, va_.s);
++    }
++    bp(&o, "  /* user clip planes (PA_CL_CLIP_CNTL UCP_ENA_n) on the clip-space position */\n"
+            "  VOC r;\n"
+            "  r.lsd = 0.0f;\n"
+            "  if (va.lstip.x != 0u && va.prim.w >= 3u) {   /* line stipple over a strip / loop: the counter continues over the segments (GL 2.1, the real card, piglit linestipple), not reset per segment */\n"
+diff --git a/hw/display/ati-evergreen-shader.h b/hw/display/ati-evergreen-shader.h
+index 8de18143a..766a838f0 100644
+--- a/hw/display/ati-evergreen-shader.h
++++ b/hw/display/ati-evergreen-shader.h
+@@ -46,6 +46,12 @@ typedef struct EgxBind {
+                                      * the bit on colour inputs in smooth tests with ENA 0 and the real card
+                                      * renders smooth).  Same program bytes + a different mask = a different
+                                      * MSL, so the program key carries it (the rop pattern) */
++    uint32_t wind;                  /* VS only, an INPUT set by the host before egx_translate: the draw splits its
++                                     * polygons per face and one side is a Metal line or point list, which Metal
++                                     * culls neither — the vertex stage degenerates the polygons of the other
++                                     * face from their post-transform winding (the gate reads per-draw
++                                     * parameters from vertex buffer 9).  Same program bytes + the gate = a
++                                     * different MSL, so the program key carries it (the rop pattern) */
+     int nso;                        /* VS only: CF MEM_STREAM writes (0 = no streamout in this program) */
+     struct { uint8_t buf, gpr, mask; uint16_t base; } so[EGX_MAX_SO];
+                                     /* write i: stream-0 buffer `buf`, dword `base + k` of the record gets
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 2c34beb2b..3586e41a0 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -1516,6 +1516,7 @@ typedef struct EgProgAt {
+     uint32_t rop;                   /* the logic-op variant the cached EgProg was translated with */
+     uint32_t lch;                   /* hash of the two stages' loop constants it was translated with */
+     uint32_t flat;                  /* and its flat-mask variant (EgxBIND.flat, the SPI FLAT_SHADE slots) */
++    uint32_t wind;                  /* and its polygon-mode winding-gate variant (EgxBIND.wind) */
+     uint32_t n[3];
+     uint8_t *b[3];
+     EgProg *pg;
+@@ -3088,6 +3089,9 @@ static int eg_cb_format(uint32_t info, uint32_t osw[4], uint32_t *bpp, char *why
+ typedef struct EgPolySub {
+     uint32_t cull, prim[4], map[8], nverts, idx[3];
+     uint32_t *sxi;                  /* synthesized u32 index buffer (NULL: none) */
++    uint32_t wind[4];               /* the winding gate's parameters, vertex buffer 9: [0] vid / this = the
++                                     * polygon, [1] the corner block stride, [2] the corner step, [3] flags
++                                     * (1 on, 0x10 keep the back face, 0x20 the front face is CW, 0x40 none) */
+     int lines, plines;
+ } EgPolySub;
+ 
+@@ -3691,6 +3695,34 @@ static uint32_t eg_ps_in_route(AtiEgStub *s, int i)
+  * colour inputs in smooth tests with ENA 0 and the real card renders smooth (backcolor capture 2026-11-22,
+  * draw #107: INPUT_CNTL_0 0x503, INTERP 0x2490).  An input routed to a point sprite or a DEFAULT_VAL is
+  * not a parameter and cannot be flat. */
++/* Whether a polygon-mode split of this draw needs the per-polygon winding gate in the vertex stage: POLY_MODE
++ * dual (PA_SU_SC_MODE_CNTL [4:3] = 1) splits the draw per face, and a line or point side is a Metal line or
++ * point list, which Metal culls neither — the polygons of the other face (or of the guest's own cull [1:0]) have
++ * to be degenerated from their post-transform winding.  The fill side, the plines wireframe (flat, or a
++ * triangle-class primitive whose line side stays triangles) and equal modes with no cull (every polygon drawn on
++ * purpose) need no gate.  lines: the primitive itself is a line or point, so polygon mode does not apply. */
++static uint32_t eg_pwind(uint32_t sc, uint32_t prim, uint32_t lines, uint32_t flat)
++{
++    if (((sc >> 3) & 3) != 1 || lines || prim == 0x11) {
++        return 0;
++    }
++    uint32_t m[2] = { (sc >> 5) & 7, (sc >> 8) & 7 };
++    bool mixed = m[0] != m[1];
++    if (!mixed && !(sc & 3)) {
++        return 0;
++    }
++    for (int f = 0; f < (mixed ? 2 : 1); f++) {
++        if (m[f] != 0 && m[f] != 1) {
++            continue;   /* fill: Metal culls it */
++        }
++        if (m[f] == 1 && (flat || (mixed && (prim == 0x04 || prim == 0x06 || prim == 0x05 || prim == 0x15)))) {
++            continue;   /* the line side is wireframe triangles (plines): Metal culls it */
++        }
++        return 1;
++    }
++    return 0;
++}
++
+ static uint32_t eg_flat_mask(AtiEgStub *s)
+ {
+     uint32_t mask = 0;
+@@ -4077,6 +4109,10 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+     }
+     uint32_t lch = (uint32_t)eg_fnv((const uint8_t *)vlc, sizeof(vlc),
+                                     eg_fnv((const uint8_t *)plc, sizeof(plc), 0x9e3779b9u));
++    /* the polygon-mode winding gate: whether this draw needs it (a line or point side of a dual-mode draw
++     * that Metal cannot cull) — it rides the key and the pattern entry like flat does, and EgxBind.wind
++     * turns it into a distinct MSL.  Computed from the same state the polygon-mode split below reads. */
++    uint32_t pwind = eg_pwind(CTX(0x28814), prim, md.lines, flat);
+     {
+         uint64_t h = (vsa * 0x9e3779b97f4a7c15ull) ^ (psa * 0xc2b2ae3d27d4eb4full) ^ (fsa * 0x165667b19e3779f9ull);
+         if (!s->pat) {
+@@ -4085,7 +4121,7 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         pa = &s->pat[(h >> 32) % EG_PAT_N];
+     }
+     pg = NULL;
+-    if (pa->pg && pa->rop == (uint32_t)md.rop && pa->lch == lch && pa->flat == flat &&
++    if (pa->pg && pa->rop == (uint32_t)md.rop && pa->lch == lch && pa->flat == flat && pa->wind == pwind &&
+         pa->vsa == vsa && pa->psa == psa && pa->fsa == fsa) {
+         const uint64_t at[3] = { vsa, fsa, psa };
+         uint8_t *cur[3] = { vs, fs, ps };
+@@ -4121,11 +4157,15 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+     if (flat) {     /* and on the flat parameter slots: same program bytes, distinct [[flat]] attributes */
+         key = eg_fnv((const uint8_t *)&flat, sizeof(flat), key);
+     }
++    if (pwind) {    /* and on the polygon-mode winding gate: same program bytes, a distinct vertex function */
++        key = eg_fnv((const uint8_t *)&pwind, sizeof(pwind), key);
++    }
+     pg = g_hash_table_lookup(s->progs, &key);
+     if (!pg) {
+         pg = g_new0(EgProg, 1);
+         pg->key = key;
+         pg->psb.flat = flat;    /* the mask the MSL declares flat; EgxBind.flat, ati-evergreen-shader.h */
++        pg->vsb.wind = pwind;   /* and the winding gate's MSL; EgxBind.wind */
+         pg->msl = egx_translate_lc(vs, sizeof(vs), fsa ? fs : NULL, fsa ? sizeof(fs) : 0, ps, sizeof(ps),
+                                    &pg->vsb, &pg->psb, md.rop, vlc, plc,
+                                    pg->why, sizeof(pg->why));
+@@ -4182,6 +4222,7 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         pa->rop = md.rop;
+         pa->lch = lch;
+         pa->flat = flat;
++        pa->wind = pwind;
+         pa->pg = pg;
+     }
+ have_programs:
+@@ -4500,11 +4541,24 @@ have_programs:
+      * SLICE_START [10:0] (logged capture, glmark2 buffer update-method=subdata: the bytes copied belong at BASE +
+      * SLICE_START, e.g. BASE vertex buffer + 0x500 with SLICE_START 0xac puts the source's first vertex at vertex
+      * 121).  Drawn shifted right by that many pixels; a row this pushes past its end continues on the next row, as
+-     * the bytes do when the pitch is the row (one more row of target for it). */
++     * the bytes do when the pitch is the row (one more row of target for it).
++     * The readback blits (ps 0x984e00, fbo-pbo-readpixels-small) use the same register on a system-memory staging
++     * target: 8_8_8_8 LINEAR_GENERAL, pitch 16384, CB_COLOR0_DIM the copied image's own size (2x2) and the scissor
++     * cut to it, while each row of the packed readback image lands at BASE + SLICE_START bytes of the staging's
++     * 16384-byte row (2x2 readback: SLICE_START 0 then 8; 1x1 reads at 4).  The staging's row is the pitch, not the
++     * image: the target is widened to it, and the VRAM-range wrap check below does not apply (off < 0). */
+     md.xshift = 0;
+-    if (!depth_only && off >= 0 && ((CTX(0x28c70 + cbr) >> 8) & 0xf) == 0 && (CTX(0x28c6c + cbr) & 0x7ff) % bpp == 0) {
++    if (!depth_only && ((CTX(0x28c70 + cbr) >> 8) & 0xf) == 0 && (CTX(0x28c6c + cbr) & 0x7ff) % bpp == 0) {
+         md.xshift = (CTX(0x28c6c + cbr) & 0x7ff) / bpp;
+-        if (md.xshift && md.scissor[0] + md.scissor[2] + md.xshift > md.rt.w) {
++        if (off < 0) {
++            if (md.xshift >= md.rt.pitch / bpp) {
++                eg_refuse(s, "linear staging target offset past its row");
++                return;
++            }
++            if (md.xshift) {
++                md.rt.w = md.rt.pitch / bpp;       /* the row, not the copied image the scissor cut it to */
++            }
++        } else if (md.xshift && md.scissor[0] + md.scissor[2] + md.xshift > md.rt.w) {
+             uint32_t rows = md.scissor[1] + md.scissor[3] + 1;
+             if (md.rt.pitch != md.rt.w * bpp || md.xshift >= md.rt.w ||
+                 (uint64_t)off + (uint64_t)md.rt.pitch * rows > (uint64_t)s->vram_mb * MiB) {
+@@ -4886,6 +4940,27 @@ have_programs:
+                 memcpy(p->prim, md.va.prim, sizeof p->prim);
+                 memcpy(p->map, md.va.map, sizeof p->map);
+                 memcpy(p->idx, md.va.idx, sizeof p->idx);
++                /* the winding gate's flags, when this sub-draw is a line or point list Metal cannot cull
++                 * (nf == 2, or the guest culling a face): 0x10 keeps the back face, 0x20 the front face is
++                 * CW (PA_SU_SC_MODE_CNTL [2], the bit the fill side's cull hands Metal as its front
++                 * winding), 0x40 the guest's cull takes the whole sub-draw */
++                uint32_t wfl = 0;
++                if (nf == 2 || (gc & 3) != 0) {
++                    wfl = 1u | (((sc >> 2) & 1u) ? 0x20u : 0u);
++                    if (nf == 2) {
++                        wfl |= f ? 0x10u : 0u;
++                        if ((f ? (gc & 2u) : (gc & 1u)) != 0) {
++                            wfl |= 0x40u;
++                        }
++                    } else {
++                        if (gc & 1u) {
++                            wfl |= 0x10u;
++                        }
++                        if ((gc & 3u) == 3u) {
++                            wfl |= 0x40u;
++                        }
++                    }
++                }
+                 if (modes[f] != 0 && modes[f] != 1) {
+                     np++;
+                     continue;
+@@ -4906,6 +4981,7 @@ have_programs:
+                             memcpy(p->map, qedge, sizeof qedge);
+                             p->prim[0] = 4; p->prim[2] = 8;
+                             p->nverts = count / 4 * 8;
++                            p->wind[0] = 8; p->wind[1] = 4; p->wind[2] = 1; p->wind[3] = wfl;
+                             np++;
+                             continue;
+                         }
+@@ -4914,6 +4990,7 @@ have_programs:
+                             memcpy(p->map, tedge, sizeof tedge);
+                             p->prim[0] = 3; p->prim[2] = 6;
+                             p->nverts = count / 3 * 6;
++                            p->wind[0] = 6; p->wind[1] = 3; p->wind[2] = 1; p->wind[3] = wfl;
+                             np++;
+                             continue;
+                         }
+@@ -4929,6 +5006,10 @@ have_programs:
+                     if (prim == 0x04 || prim == 0x13) {  /* lists: one point per vertex, no synthesis */
+                         p->prim[0] = 1; p->prim[2] = 1;
+                         p->nverts = count;
++                        /* the polygon of vertex vid starts at vid / nc; its corners follow in order */
++                        p->wind[0] = p->wind[1] = prim == 0x13 ? 4 : 3;
++                        p->wind[2] = 1;
++                        p->wind[3] = wfl;
+                         np++;
+                         continue;
+                     }
+@@ -4959,6 +5040,11 @@ have_programs:
+                 p->prim[0] = p->prim[2] = modes[f] == 1 ? 2 : 1;    /* a[vid]: pairs, or one per vertex */
+                 p->prim[1] = p->prim[3] = 0;
+                 memcpy(p->map, listmap, sizeof listmap);
++                /* the polygon of vertex vid starts at vid / (nc * step); its corners are a[...] at that
++                 * stride: the edges' endpoints, or one point per corner */
++                p->wind[2] = modes[f] == 1 ? 2 : 1;
++                p->wind[0] = p->wind[1] = nc * p->wind[2];
++                p->wind[3] = wfl;
+                 np++;
+             }
+             if (np == 2 && psub[0].lines && !psub[1].lines) {    /* fill first: lines and points land on top */
+@@ -5800,10 +5886,11 @@ have_programs:
+     int compiled = 0;
+     md.nomerge = qatomic_read(&s->no_merge);
+     if (eg_on(s, EGD_TRACE) && s->traced < s->trace) {
+-        /* geometry for the trace (formatted only while the trace prints) — Apple copy: VS c0..c7 .xy;
+-         * otherwise the first vertices */
++        /* geometry for the trace (formatted only while the trace prints) — Apple's copy family (the byte-copy
++         * RECTLISTs with ps 0x985e00 and the readback blits with ps 0x984e00) reads its four corners from the
++         * VS constants (buffer 128): c0..c3 positions, c4..c7 texture coordinates; otherwise the first vertices */
+         int o = 0;
+-        if (md.key == EG_KEY_APPLE_COPY) {
++        if (md.key == EG_KEY_APPLE_COPY || (uint32_t)(CTX(0x2885c) << 8) == 0x984400) {
+             const float *vc = (const float *)md.cf + 1024;
+             o += snprintf(s->tr_geo + o, sizeof(s->tr_geo) - o, "  geo copy");
+             for (int k = 0; k < 8 && o < (int)sizeof(s->tr_geo) - 24; k++) {
+@@ -5950,6 +6037,7 @@ have_programs:
+                 memcpy(md.va.map, psub[f].map, sizeof psub[f].map);
+                 md.nverts = psub[f].nverts;
+                 memcpy(md.va.idx, psub[f].idx, sizeof psub[f].idx);
++                memcpy(md.wind, psub[f].wind, sizeof psub[f].wind);
+                 md.lines = psub[f].lines;
+                 md.plines = psub[f].plines;
+                 md.ix = psub[f].sxi;
+@@ -5978,6 +6066,7 @@ have_programs:
+         memcpy(md.va.map, psv.map, sizeof psv.map);
+         md.nverts = psv.nverts;
+         memcpy(md.va.idx, psv.idx, sizeof psv.idx);
++        memset(md.wind, 0, sizeof md.wind);
+         md.lines = psv.lines;
+         md.plines = psv.plines;
+         md.ix = ix0;

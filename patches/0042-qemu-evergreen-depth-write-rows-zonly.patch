@@ -1,0 +1,199 @@
+From: startergo
+Subject: [PATCH] ati-evergreen: the depth image write covers the driver's rows; a Z-only surface takes no stencil entry
+
+- The depth writeback bounded its rows by the Metal plane's bytes / the DB pitch. Apple pads window DB surfaces past
+  the window (DB_DEPTH_SIZE 0000f83f / 0001f83f, DB_DEPTH_SLICE 00000fff = a 512x512-texel pool), so the write was
+  clipped to 128 of the 256 rows the driver's extract reads ("bounded: 128 of 512 rows" -> "256 of 512 ... written
+  256x256 pitch 512"). The zdirty and sdirty retire extent tests compare rows, not the texel product.
+- With no stencil the driver writes the Z base into DB_STENCIL_WRITE_BASE; the flushed "stencil plane" overwrote the
+  fresh depth image. A Z-only surface now takes no sdirty entry.
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870): piglit-2012 shaders/glsl-fs-fragcoord-zw-ortho and
+-perspective (pass on the real HD 5770) 0 -> 2; hiz, stencil, packed depth-stencil and D/S sweep rows unchanged;
+re-verified 2026-11-28 against a3727fd1f.
+
+---
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 053d87f5e..74cd396b2 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -1301,17 +1301,17 @@ int eg_metal_depth_to_vram(EgMetal *m, uint64_t zkey, int f32, uint64_t off, uin
+         }
+         w = MIN(w, (uint32_t)t.width);
+         h = MIN(h, (uint32_t)t.height);
+-        /* the plane's own allocation bounds the write: the caller's pitch (the layout the driver reads) and
+-         * row count can both describe a surface bigger than the plane holds — a stale zdirty entry left by a
+-         * dead surface at the same VRAM base (128 rows x 2048 B over a 128x128 plane = 262144 B over 65536 B,
+-         * mrt8's attachment read the depth-clear float), or a resource's view of a bigger surface (32 rows
+-         * x 512 B over a 32x32 plane, the mip-chain view).  The rows that fit are the intersection; the
+-         * entry's pitch stays the layout.  The allocation is counted at the image's own bytes per texel
+-         * (z16 2, else 4 — the plane is Depth32Float, but the guest's z16 surface is 2 B per texel). */
+-        uint64_t palloc = (uint64_t)t.width * (f32 == 0 ? 2 : 4) * t.height;
+-        if ((uint64_t)pitch * h > palloc) {
+-            h = palloc / pitch;
+-        }
++        /* The plane's EXTENT bounds the data (w x h texels); the caller's row count bounds the destination:
++         * the DB surface's own rows, whose allocation DB_DEPTH_SLICE declares (the zw window's 256x256 plane
++         * sits in a 512x512-texel pool — DB_DEPTH_SIZE 0000f83f (512 elements x 256 rows, the drawing draws)
++         * with DB_DEPTH_SLICE 00000fff (4096 tiles) and the extract resource reading 512-TEXEL rows of it;
++         * measured 2026-11-28, capture texl3c).  Apple pads a window DB's pitch past the window width, so the
++         * write's byte range (pitch x h) legitimately exceeds the plane's own bytes; the old bound here —
++         * the plane's allocation divided by the caller's pitch — cut those writes to half the rows the driver
++         * reads (128 of 256: shaders/glsl-fs-fragcoord-zw's two bottom probes read stale VRAM).  A stale
++         * zdirty entry is caught before this by the retire checks in eg_zdirty_flush (the colour view at the
++         * base), which is what actually stopped the mrt8 overrun (dsbound 2026-11-25: the plane-allocation
++         * bound alone did not). */
+         *pw = (uint32_t)t.width;
+         *ph = (uint32_t)t.height;
+         uint32_t p[4] = { w, h, (uint32_t)off, pitch };
+@@ -1420,12 +1420,10 @@ int eg_metal_stencil_to_vram(EgMetal *m, uint64_t key, uint8_t *buf, uint32_t pi
+         }
+         w = MIN(w, (uint32_t)st.width);
+         h = MIN(h, (uint32_t)st.height);
+-        /* the plane's own allocation (Stencil8: 1 B per texel) bounds the write — same rule as the depth
+-         * image: the entry's pitch stays the layout, the rows that fit are the intersection */
+-        uint64_t palloc = (uint64_t)st.width * st.height;
+-        if ((uint64_t)pitch * h > palloc) {
+-            h = palloc / pitch;
+-        }
++        /* The plane's EXTENT bounds the data, the caller's row count the destination — same rule as the depth
++         * image (its comment): the window DB surface's pitch is padded past the window, so pitch x h bytes
++         * legitimately exceed the stencil plane's own bytes.  A stale entry is caught by the retire checks in
++         * eg_zdirty_flush (the stencil twin walks them before this). */
+         *tw = w;
+         *th = h;
+         *pw = (uint32_t)st.width;
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 1e0493424..174c5c785 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -246,7 +246,6 @@ struct AtiEgStub {
+                                  * extract samples the stencil surface as FMT_8 at this base) */
+     GHashTable *sdirty;         /* DB_STENCIL base -> 1: the stencil plane written and not yet copied to VRAM
+                                  * (eg_stencil_to_vram when the surface is sampled as a texture) */
+-    GHashTable *dumped;         /* shader addresses already written to the capture */
+     uint32_t *csb;              /* clear state: the context set between PREAMBLE_CNTL begin/end */
+     /* draw executor */
+     bool exec;
+@@ -354,6 +353,7 @@ struct AtiEgStub {
+      * reads); cap_seen holds (address, length, content) keys already written to this capture file */
+     bool cap_open;
+     GHashTable *cap_seen;
++    GHashTable *dumped;            /* shader addresses already written to a capture */
+     uint64_t draw_pkts, cap_pkt;    /* draw packets seen; the packet the last capture record is for */
+     uint32_t cap_num;               /* that record's number */
+     /* diag grade: the colour target as it was just before the draw (eg_grade_*) */
+@@ -1394,10 +1394,25 @@ static void eg_perf(AtiEgStub *s)
+  *     mip levels 1.., at WORD3), 'IBUF' the index buffer, 'KCON' a constant-cache bank (4 KiB)
+  *     (tools/eg-session-replay.py)
+  * Shader programs are SQ_PGM_START_{PS,VS,FS} (context 0x28840/0x2885c/0x288a4) << 8, 16 KiB each, written once per
+- * address; vertex buffers are the valid-buffer resources (SQ_VTX_CONSTANT: word0 base, word1 size - 1, word2[7:0]
++ * (address, length, content) — a program rewritten at a reused address is captured again; vertex buffers are the valid-buffer resources (SQ_VTX_CONSTANT: word0 base, word1 size - 1, word2[7:0]
+  * base hi, word7[31:30] == 3), up to 64 KiB each. */
+ #define EG_ST_N         0x4000      /* dwords per state block */
+ 
++static uint64_t eg_fnv(const uint8_t *p, size_t n, uint64_t h)
++{
++    for (size_t i = 0; i < n; i++) {
++        h = (h ^ p[i]) * 0x100000001b3ull;
++    }
++    return h;
++}
++
++/* the capture key of len bytes at mc with this content */
++static gpointer eg_cap_key(uint64_t mc, uint32_t len, const uint8_t *b)
++{
++    uint64_t k = eg_fnv((const uint8_t *)&mc, 8, eg_fnv((const uint8_t *)&len, 4, eg_fnv(b, len, 0xcbf29ce484222325ull)));
++    return GSIZE_TO_POINTER((gsize)(k | 1));
++}
++
+ static void eg_cap_blob(AtiEgStub *s, const char *tag, uint64_t mc, uint32_t len)
+ {
+     g_autofree uint8_t *buf = g_malloc0(len);
+@@ -1509,21 +1524,6 @@ typedef struct EgProgAt {
+ 
+ #define CTX(reg)        (s->st[0][((reg) - 0x28000) / 4])
+ 
+-static uint64_t eg_fnv(const uint8_t *p, size_t n, uint64_t h)
+-{
+-    for (size_t i = 0; i < n; i++) {
+-        h = (h ^ p[i]) * 0x100000001b3ull;
+-    }
+-    return h;
+-}
+-
+-/* the capture key of len bytes at mc with this content */
+-static gpointer eg_cap_key(uint64_t mc, uint32_t len, const uint8_t *b)
+-{
+-    uint64_t k = eg_fnv((const uint8_t *)&mc, 8, eg_fnv((const uint8_t *)&len, 4, eg_fnv(b, len, 0xcbf29ce484222325ull)));
+-    return GSIZE_TO_POINTER((gsize)(k | 1));
+-}
+-
+ /* into the open capture record: len bytes at mc as tag, unless this capture file has them already.  post: only
+  * note the content (what a draw left behind), write nothing */
+ static void eg_cap_mem(AtiEgStub *s, const char *tag, uint64_t mc, uint64_t len, bool post)
+@@ -2416,9 +2416,15 @@ static void eg_zdirty_flush(AtiEgStub *s, uint64_t zbase, gpointer zd, uint32_t
+     }
+     uint32_t pw = 0, ph = 0;
+     uint32_t epitch = (((uint32_t)(gsize)zd & 0x7ff) + 1) * 8, erows = (((uint32_t)(gsize)zd >> 11) & 0x7ff) + 1;
++    /* A colour view at the base retires the entry outright (the surface was re-created — the mrt8 overrun's
++     * actual guard, dsbound 2026-11-25).  The extent test compares ROWS, not the texel product: a live window
++     * DB's pitch is padded past the window (512 elements over a 256-wide plane, DB_DEPTH_SLICE 0xfff; 512 over
++     * a 448-wide one), so epitch*erows routinely exceeds the plane's texels while the entry is perfectly live —
++     * the zw rows' flush was retired by that misfire (entry 512x256 over plane 256x256).  A DB whose rows run
++     * more than 32 past the plane's height describes a taller surface than the plane, i.e. another one. */
+     if ((bcf0 != 0x11 && bcf0 != 0x0e && bcf0 != 0x05 && bcf0 != 0x01) ||
+         (s->mtl && eg_metal_ds_plane_get(s->mtl, zbase, 0, &pw, &ph) == 0 &&
+-         (uint64_t)epitch * erows * 8 > (uint64_t)pw * ph)) {
++         erows * 8 > ph + 32)) {
+         char note[160];
+         snprintf(note, sizeof(note), "zdirty entry at %010" PRIx64 " retired: the surface there was"
+                  " re-created (view fmt %#x, entry %ux%u, plane %ux%u)", zbase, bcf0,
+@@ -4258,10 +4264,16 @@ have_programs:
+      * format 0x1 num 1") and every stencil readback of a stencil-only pass read 0x00 (24 piglit fbo-stencil
+      * rows, hiz-stencil-read-fbo-d0-s8, depthstencil-render-miplevels s=z24_s8; the plane itself IS written). */
+     bool st_write = (dctl & 1) && ((CTX(0x28430) | CTX(0x28434)) & 0xff0000) != 0;
+-    if (md.zkey && (md.zwrite || st_write) && sbase) {
++    if (md.zkey && (md.zwrite || st_write) && sbase && sbase != md.zkey) {
+         /* the stencil surface of the same DB binding — measured at its own base, separate from the Z base (Z
+          * 0001cb8000 / S 001d98400, Z 0001a40000 / S 0001a50000, Z 0000b500 / S 0000b600): the plane stays
+-         * keyed by the zkey, and the D/S readback extract samples the surface as FMT_8 at this base */
++         * keyed by the zkey, and the D/S readback extract samples the surface as FMT_8 at this base.
++         * A Z-only surface has NO stencil: the driver writes the Z base into DB_STENCIL_(WRITE|READ)_BASE as
++         * well (the zw window: DB_Z_WRITE_BASE = DB_STENCIL_WRITE_BASE = 0001b0000, DB_DEPTH_SIZE 0000f83f) —
++         * an entry there made the DEPTH resource bind flush the stencil plane over the fresh depth image
++         * (boot 4: 'stencil 0001ac0000 (plane 0001ac0000) written to VRAM' after the depth write, and
++         * glsl-fs-fragcoord-zw-ortho's (0,255) probe read 0.0).  The 24/8 stencil is interleaved in the Z
++         * image and handled by the zdirty write's z24 mode, so it needs no sdirty entry either. */
+         g_hash_table_insert(s->sbases, GSIZE_TO_POINTER((gsize)sbase), GSIZE_TO_POINTER((gsize)md.zkey));
+         g_hash_table_insert(s->sdirty, GSIZE_TO_POINTER((gsize)sbase),
+                             GSIZE_TO_POINTER((gsize)(md.zkey << 32 | zsize)));
+@@ -5106,14 +5118,15 @@ have_programs:
+             /* a stencil surface a draw wrote, sampled as FMT_8 (the D/S readback extract's res 1 at
+              * DB_STENCIL_BASE): the plane's bytes go to VRAM, linear, at the ENTRY's pitch for this resource's
+              * rows — the resource's pitch is the driver's view of the surface, which for a level's base in a
+-             * mip chain is the parent's (dsfamily boot 11); the write is bounded by the plane's allocation
+-             * (eg_metal_stencil_to_vram), and a colour view or a stale entry retires it (below). */
++             * mip chain is the parent's (dsfamily boot 11); the write is bounded by the plane's extent and
++             * the entry's rows (eg_metal_stencil_to_vram), and a colour view or a stale entry retires it
++             * (below — the extent test is on ROWS like the depth one: a window DB's padded pitch is live). */
+             g_hash_table_remove(s->sdirty, GSIZE_TO_POINTER((gsize)w[2] << 8));
+             uint32_t spw = 0, sph = 0;
+             uint32_t spitch = (((uint32_t)(gsize)sd & 0x7ff) + 1) * 8, srows = (((uint32_t)(gsize)sd >> 11) & 0x7ff) + 1;
+             if ((bcf0 != 0x11 && bcf0 != 0x0e && bcf0 != 0x05 && bcf0 != 0x01) ||
+                 (s->mtl && eg_metal_ds_plane_get(s->mtl, (uint32_t)((gsize)sd >> 32), 1, &spw, &sph) == 0 &&
+-                 (uint64_t)spitch * srows * 8 > (uint64_t)spw * sph)) {
++                 srows * 8 > sph + 32)) {
+                 snprintf(why, sizeof(why), "sdirty entry at %010" PRIx64 " retired: the surface there was"
+                          " re-created (view fmt %#x, entry %ux%u, plane %ux%u)", (uint64_t)w[2] << 8, bcf0,
+                          spitch, srows * 8, spw, sph);
+@@ -7022,8 +7035,8 @@ static void eg_realize(PCIDevice *dev, Error **errp)
+         s->diag = EGD_LOG_DEFAULT;      /* log= alone: the full log, as before the categories */
+     }
+     s->t0 = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+-    s->dumped = g_hash_table_new(NULL, NULL);
+     s->cap_seen = g_hash_table_new(NULL, NULL);
++    s->dumped = g_hash_table_new(NULL, NULL);
+     for (int k = 0; k < 7; k++) {
+         s->st[k] = g_new0(uint32_t, EG_ST_N);
+     }

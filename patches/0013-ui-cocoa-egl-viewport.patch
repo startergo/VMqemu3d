@@ -1,0 +1,136 @@
+From: startergo
+Subject: [PATCH] ui/cocoa: GL window scales, sizes to the guest and switches to 2D consoles
+
+- With ANGLE on a Retina display the picture filled only the lower-left quarter: the viewport came from
+  the view backing size, half the EGL surface width and height. Use the surface size.
+- The GL layer was kept at the scanout size, so a resized or full-screen window did not scale the picture;
+  it now follows the view.
+- With zoom-to-fit the window kept the boot console size; a new guest resolution now opens at its own size.
+- Selecting a console with only a 2D surface (View menu) kept drawing the previous console GL scanout:
+  forget it before registering the listener for the new console.
+- A switch from the View menu runs on the main thread, where the new surface got no texture (id 0) after
+  the virgl console had been shown: the texture is now made at the next render on the main-loop thread.
+
+---
+diff --git a/ui/cocoa.m b/ui/cocoa.m
+index 30e1f7d15..904fc2b2c 100644
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -454,6 +454,16 @@ - (void) selectConsoleLocked:(unsigned int)index
+     unregister_displaychangelistener(&dcl);
+     qkbd_state_switch_console(kbd, con);
+     dcl.con = con;
++#ifdef CONFIG_OPENGL
++    if (display_opengl) {
++        /* forget the previous console's GL scanout: registering replays the new console's own scanout, if it has
++         * one; a console with only a 2D surface (ati-evergreen-stub) was otherwise never shown, the old texture
++         * was drawn instead */
++        gl_scanout_id = 0;
++        qatomic_set(&gl_dirty, true);
++        self.scanout = QemuCocoaViewScanoutNone;
++    }
++#endif
+     register_displaychangelistener(&dcl);
+     [self notifyMouseModeChange];
+     [self updateUIInfo];
+@@ -680,9 +690,9 @@ - (void) updateScale
+ {
+     if (display_opengl) {
+ #ifdef CONFIG_OPENGL
+-        if (self.scanout != QemuCocoaViewScanoutGL) {
+-            [self.glLayer setFrame:[self.layer bounds]];
+-        }
++        /* the GL layer follows the view in GL scanout too: the scanout texture is drawn over the whole EGL
++         * surface (cocoa_gl_render), so a resized or full-screen window scales the picture */
++        [self.glLayer setFrame:[self.layer bounds]];
+         [self.glLayer setContentsScale:[[self window] backingScaleFactor]];
+ #ifdef USE_METAL
+         [self.metalLayer setContentsScale:[[self window] backingScaleFactor]];
+@@ -773,7 +783,16 @@ - (void) updateScreenWidth:(int)w height:(int)h
+         COCOA_DEBUG("updateScreenWidth:height: new size %d x %d\n", w, h);
+         screen.width = w;
+         screen.height = h;
+-        [self resizeWindow];
++        NSUInteger style = [[self window] styleMask];
++        if ((style & NSWindowStyleMaskResizable) && !(style & NSWindowStyleMaskFullScreen)) {
++            /* zoom-to-fit: a new guest resolution opens at its own size (1:1 pixels), as without zoom-to-fit;
++             * the window then stays as the user sizes it.  Otherwise it kept the size of the boot console. */
++            CGFloat scale = [[self window] backingScaleFactor];
++            [[self window] setContentAspectRatio:NSMakeSize(screen.width, screen.height)];
++            [[self window] setContentSize:NSMakeSize(screen.width / scale, screen.height / scale)];
++        } else {
++            [self resizeWindow];
++        }
+         [self updateScale];
+     }
+ }
+@@ -2344,7 +2363,9 @@ static void cocoa_gl_update(DisplayChangeListener *dcl,
+                             int x, int y, int w, int h)
+ {
+     with_gl_view_ctx(^{
+-        surface_gl_update_texture(dgc.gls, surface, x, y, w, h);
++        if (surface->texture) {
++            surface_gl_update_texture(dgc.gls, surface, x, y, w, h);
++        }
+         qatomic_set(&gl_dirty, true);
+     });
+ }
+@@ -2352,10 +2373,17 @@ static void cocoa_gl_update(DisplayChangeListener *dcl,
+ static void cocoa_gl_switch(DisplayChangeListener *dcl,
+                             DisplaySurface *new_surface)
+ {
+-    with_gl_view_ctx(^{
+-        surface_gl_destroy_texture(dgc.gls, surface);
+-        surface_gl_create_texture(dgc.gls, new_surface);
+-    });
++    if ([NSThread isMainThread]) {
++        /* a console switch from the View menu (main thread): the EGL surface may be current on the main-loop
++         * thread with a virglrenderer context, so making gl_view_ctx current here failed and the new surface got
++         * no texture (black window).  The texture is made at the next render, on the main-loop thread; the old
++         * surface still belongs to its console and keeps its texture. */
++    } else {
++        with_gl_view_ctx(^{
++            surface_gl_destroy_texture(dgc.gls, surface);
++            surface_gl_create_texture(dgc.gls, new_surface);
++        });
++    }
+ 
+     cocoa_switch(dcl, new_surface);
+     qatomic_set(&gl_dirty, true);
+@@ -2366,6 +2394,17 @@ static void cocoa_gl_render(void)
+     NSSize size = [cocoaView convertSizeToBacking:[cocoaView frame].size];
+     GLint filter = qatomic_read(&zoom_interpolation) ? GL_LINEAR : GL_NEAREST;
+ 
++#ifdef CONFIG_EGL
++    if (egl_surface) {
++        /* the viewport is the EGL surface's own size in pixels: with the view's backing size the picture filled
++         * only the lower-left quarter of the window on a Retina display (ANGLE) */
++        EGLint w = 0, h = 0;
++        if (eglQuerySurface(qemu_egl_display, egl_surface, EGL_WIDTH, &w) &&
++            eglQuerySurface(qemu_egl_display, egl_surface, EGL_HEIGHT, &h) && w > 0 && h > 0) {
++            size = NSMakeSize(w, h);
++        }
++    }
++#endif
+     glViewport(0, 0, size.width, size.height);
+ 
+     if (gl_scanout_id) {
+@@ -2374,6 +2413,9 @@ static void cocoa_gl_render(void)
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+         qemu_gl_run_texture_blit(dgc.gls, gl_scanout_y0_top);
+     } else {
++        if (!surface->texture) {
++            surface_gl_create_texture(dgc.gls, surface);     /* (see cocoa_gl_switch) */
++        }
+         glBindTexture(GL_TEXTURE_2D, surface->texture);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+         surface_gl_render_texture(dgc.gls, surface);
+@@ -2446,7 +2488,7 @@ static void cocoa_gl_scanout_texture(DisplayChangeListener *dcl,
+         dispatch_async(dispatch_get_main_queue(), ^{
+             CGFloat scale = cocoaView.window.backingScaleFactor;
+             cocoaView.glLayer.contentsScale = scale;
+-            cocoaView.glLayer.frame = CGRectMake(0, 0, w / scale, h / scale);
++            cocoaView.glLayer.frame = cocoaView.layer.bounds;
+             cocoaView.scanout = QemuCocoaViewScanoutGL;
+         });
+     }

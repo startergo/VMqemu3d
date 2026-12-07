@@ -1,0 +1,44 @@
+From: startergo
+Subject: [PATCH] ati-evergreen: mark the stencil plane dirty for stencil-only passes
+
+A draw that writes stencil without a depth write (DB_DEPTH_CONTROL STENCIL_ENABLE with a stencil write mask in
+DB_STENCILREFMASK[31:16], either face; Z write inert) never created the stencil-plane dirty entry, so the driver's
+depth/stencil readback extract (an FMT_8 integer resource at the stencil base) was refused, its staging was never
+written, and every stencil readback returned 0. The dirty-entry insert now fires for a depth write OR a stencil write,
+the same test the depth-only branch already used. Apple's 10.6.8 driver binds every stencil-only FBO attachment as
+Z_24 + STENCIL_8 (or Z_32_FLOAT + STENCIL_8), so one mechanism covers STENCIL_INDEX* and packed D/S readbacks.
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870): piglit-2012 rows that pass on the real HD 5770 —
+fbo-stencil-GL_STENCIL_INDEX{1,4,8,16} / GL_DEPTH24_STENCIL8 / GL_DEPTH32F_STENCIL8 x {blit, copypixels, drawpixels,
+readpixels}, hiz-stencil-read-fbo-{d0-s8,d24s8}, depthstencil-render-miplevels {146,292,585,1024} s=z24_s8 — 30 of 30
+pass (were failing with "Expected 0x33 Observed 0x00"). glfeat 168 cases = 164 pass / 4 fail (point_smooth_stipple,
+tex_rgb10_a2, and tf_query / tf_query_discard after an occlusion query in the same process).
+
+---
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index ac0f06d3e..24fe50bf7 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -4133,10 +4133,19 @@ have_programs:
+                             GSIZE_TO_POINTER((gsize)zinfo << 32 | zsize));
+     }
+     uint64_t sbase = (uint64_t)(CTX(0x28054) ? CTX(0x28054) : CTX(0x2804c)) << 8;
+-    if (md.zkey && md.zwrite && sbase) {
++    /* a stencil-only pass writes the stencil plane with no depth write at all: STENCIL_ENABLE [0] of
++     * DB_DEPTH_CONTROL with a stencil write mask (DB_STENCILREFMASK[31:16] nonzero) and Z_ENABLE clear —
++     * the driver leaves Z_WRITE_ENABLE set but Z_ENABLE disables the write (2026-11-26 boots 2/3: piglit
++     * fbo-stencil's REPLACE quads #6213 DB_DEPTH_CONTROL 00049701 mask 00ffff66, glfeat's S8 picture #1716
++     * 08708795 mask 00ffff33), so md.zwrite is forced 0 there.  Without this the sdirty entry never existed,
++     * the D/S readback extract's res 1 (FMT_8 integer at this base) refused ("texture res 1: type 2 dim 1
++     * format 0x1 num 1") and every stencil readback of a stencil-only pass read 0x00 (24 piglit fbo-stencil
++     * rows, hiz-stencil-read-fbo-d0-s8, depthstencil-render-miplevels s=z24_s8; the plane itself IS written). */
++    bool st_write = (dctl & 1) && ((CTX(0x28430) | CTX(0x28434)) & 0xff0000) != 0;
++    if (md.zkey && (md.zwrite || st_write) && sbase) {
+         /* the stencil surface of the same DB binding — measured at its own base, separate from the Z base (Z
+-         * 0001cb8000 / S 001d98400, Z 0001a40000 / S 0001a50000): the plane stays keyed by the zkey, and the
+-         * D/S readback extract samples the surface as FMT_8 at this base */
++         * 0001cb8000 / S 001d98400, Z 0001a40000 / S 0001a50000, Z 0000b500 / S 0000b600): the plane stays
++         * keyed by the zkey, and the D/S readback extract samples the surface as FMT_8 at this base */
+         g_hash_table_insert(s->sbases, GSIZE_TO_POINTER((gsize)sbase), GSIZE_TO_POINTER((gsize)md.zkey));
+         g_hash_table_insert(s->sdirty, GSIZE_TO_POINTER((gsize)sbase),
+                             GSIZE_TO_POINTER((gsize)(md.zkey << 32 | zsize)));

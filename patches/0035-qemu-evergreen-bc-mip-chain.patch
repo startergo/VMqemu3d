@@ -1,0 +1,114 @@
+From: startergo
+Subject: [PATCH] ati-evergreen: decode the BC1-3 compressed mip chain
+
+The compressed branch of the texture resource decode read level 0 only, so a mipmapped BC1/BC2/BC3 (S3TC DXT1/3/5)
+texture sampled level 0 at every LOD. Levels 1..LAST_LEVEL are now read from SQ_TEX_RESOURCE WORD3 MIP_ADDRESS at the
+layout measured from the driver's uploads (level 0 at the base with the PITCH field's pitch; level 1 at MIP_ADDRESS,
+levels contiguous; each level ceil(w/4) x ceil(h/4) blocks with block rows padded to >= 8 blocks and >= 8 block rows),
+decoded into the same host buffer, and the Metal mip chain is built per level.
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870): piglit-2012 rows that pass on the real HD 5770 —
+EXT_texture_compression_s3tc compressedteximage (RGB/RGBA DXT1, DXT3, DXT5 and their sRGB variants, 8 rows),
+texturing/s3tc-teximage, s3tc-texsubimage — 0 -> 10. glfeat gains tex_dxt1_mip (passes) and open-mechanism cases
+cubemip4, depth_mip_clamp, shadow_eq_ff, depth_cube (fail the same on the previous build).
+
+---
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 8e7b14dbb..4b805a253 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -718,6 +718,30 @@ static uint32_t mip_levels(EgMetal *m, const EgMetalSurface *s, uint64_t *lo, ui
+     if (s->tarr > 1) {
+         return slice_mip_view(m, s, s->tarr, why, n);
+     }
++    if (s->host && s->lw && s->lh && bpp) {
++        /* a CPU-decoded mip chain (a compressed BC1-3 texture, ati-evergreen-stub.c's compressed branch): the
++         * levels are tight-packed in the host bytes, level l at sum_{j<l} (lw>>j)*(lh>>j)*bpp, its row pitch
++         * (lw>>l)*bpp.  No mip_fresh cache: the decode itself is per draw, the bytes are fresh here. */
++        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:s->lw
++                                                                                  height:s->lh mipmapped:YES];
++        td.mipmapLevelCount = nlev;
++        td.usage = MTLTextureUsageShaderRead;
++        td.storageMode = MTLStorageModeShared;
++        id<MTLTexture> t = [m->dev newTextureWithDescriptor:td];
++        if (!t) {
++            snprintf(why, n, "decoded mip texture %ux%u x %u levels: newTexture failed", s->lw, s->lh, nlev);
++            return nil;
++        }
++        uint64_t off = 0;
++        for (uint32_t l = 0; l < nlev; l++) {
++            uint32_t w = MAX(1u, s->lw >> l), h = MAX(1u, s->lh >> l), p = w * (uint32_t)bpp;
++            [t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:l
++                    withBytes:(const uint8_t *)s->host + off bytesPerRow:p];
++            off += (uint64_t)p * h;
++        }
++        m->st_mip_blits++;
++        return t;      /* +1 like the VRAM path's [t retain] */
++    }
+     if (!bpp || s->host || s->gram || s->hostbuf || !s->lw || !s->lh || s->pitch < s->w * bpp ||
+         s->off + (uint64_t)s->pitch * (s->h - 1) + (uint64_t)s->w * bpp > m->vram_size) {
+         snprintf(why, n, "mip texture %#" PRIx64 " fmt %d not copyable", s->off, s->fmt);
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 01091cb80..5e28ac01a 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -5012,6 +5012,59 @@ have_programs:
+             md.samp1[i] = s->st[5][pg->psb.tex_samp[i] * 3 + 1];
+             eg_tex_extras(s, &md, i, pg->psb.tex_samp[i], 1, pg->psb.tex_unnorm[i], w[4]);
+             md.unnorm[i] = pg->psb.tex_unnorm[i];
++            /* the compressed mip chain (WORD3 MIP_ADDRESS): level l >= 1's blocks are ceil((w>>l)/4) x
++             * ceil((h>>l)/4), its block row padded to at least 8 blocks and its block rows to at least 8
++             * (measured 2026-11-27 on piglit texturing/s3tc-teximage's 128x128 DXT1 chain: levels 1..7 at
++             * +0x800, +0xa00, +0xc00, +0xe00, +0x1000, +0x1200 of the chain — every level from 32x32 texels
++             * on is exactly one 512-byte 8x8-block slot), contiguous.  Level 0 uses the resource's PITCH
++             * (bpitch) and its own height, no minimum.  Each level is decoded into the same host buffer as
++             * level 0, tight-packed (mip_view builds the Metal levels from it); the levels below BASE_LEVEL
++             * are decoded too and mbase skips them, as the uncompressed path does. */
++            if (qatomic_read(&s->mips) && (w[4] >> 28) <= (w[5] & 0xf) && (w[5] & 0xf) && w[3] &&
++                ((md.samp[i] >> 15) & 3) && md.tdim[i][2] == md.tdim[i][0] && md.tdim[i][3] == md.tdim[i][1] &&
++                (w[5] & 0xf) <= 14) {
++                uint32_t nlev = (w[5] & 0xf) + 1, bs = (bcf == 0x31 || bcf == 0x34) ? 8 : 16,
++                         px = sgn ? 8 : 4;
++                uint64_t need = (uint64_t)md.tex[i].pitch * md.tex[i].h, off = need,
++                         lo = 0, ok = 1, mx = 0;      /* level 1 is at MIP_ADDRESS + 0 (measured) */
++                for (uint32_t l = 1; l < nlev; l++) {
++                    uint32_t wl = md.tex[i].w >> l ? md.tex[i].w >> l : 1,
++                             hl = md.tex[i].h >> l ? md.tex[i].h >> l : 1;
++                    uint64_t slot = (uint64_t)MAX((wl + 3) / 4, 8) * MAX((hl + 3) / 4, 8) * bs;
++                    need += (uint64_t)wl * hl * px;
++                    mx = MAX(mx, slot);
++                }
++                uint8_t *nb = g_malloc0(need);
++                memcpy(nb, texbuf[i], (size_t)md.tex[i].pitch * md.tex[i].h);
++                g_free(texbuf[i]);
++                texbuf[i] = nb;
++                md.tex[i].host = texbuf[i];
++                g_autofree uint8_t *lvb = g_malloc(mx);
++                for (uint32_t l = 1; ok && l < nlev; l++) {
++                    uint32_t wl = md.tex[i].w >> l ? md.tex[i].w >> l : 1,
++                             hl = md.tex[i].h >> l ? md.tex[i].h >> l : 1,
++                             bw = MAX((wl + 3) / 4, 8), bh = MAX((hl + 3) / 4, 8);
++                    if (!eg_mem_rw(s, ((uint64_t)w[3] << 8) + lo, lvb, (uint64_t)bw * bh * bs, false)) {
++                        ok = 0;
++                        break;
++                    }
++                    eg_bc_decode(bcf, lvb, bw * bs, wl, hl, texbuf[i] + off, wl * px, sgn);
++                    off += (uint64_t)wl * hl * px;
++                    lo += (uint64_t)bw * bh * bs;
++                }
++                if (ok) {
++                    md.tex[i].nlev = nlev;
++                    md.tex[i].lw = md.tex[i].w;
++                    md.tex[i].lh = md.tex[i].h;
++                    md.tex[i].mbase = w[4] >> 28;     /* GL: level max(base, lambda): the sampler's LOD floor */
++                    if (md.tex[i].mbase) {
++                        uint32_t fl;
++                        memcpy(&fl, &md.tx[2 * i + 1][1], 4);
++                        fl |= (md.tex[i].mbase & 0xf) << 12;
++                        memcpy(&md.tx[2 * i + 1][1], &fl, 4);
++                    }
++                }
++            }
+             for (int k = 0; k < 4; k++) {
+                 md.tsw[i][k] = (w[4] >> (16 + 3 * k)) & 7;
+             }

@@ -1,0 +1,44 @@
+diff --git a/ui/egl-context.c b/ui/egl-context.c
+index aed3e3ba1..ef80fff30 100644
+--- a/ui/egl-context.c
++++ b/ui/egl-context.c
+@@ -18,10 +18,37 @@ QEMUGLContext qemu_egl_create_context(DisplayGLCtx *dgc,
+        EGL_NONE
+    };
+    bool gles = (qemu_egl_mode == DISPLAY_GL_MODE_ES);
++   EGLint *att = gles ? ctx_att_gles : ctx_att_core;
++   EGLint att_nf[16];
++
++   /* experiment: QEMU_EGL_RELEASE_NONE=1 asks for no implicit flush when a
++    * context stops being current (EGL_KHR_context_flush_control).  Mesa
++    * flushes on every eglMakeCurrent switch otherwise, and virglrenderer
++    * switches contexts on every fence poll. */
++   static int release_none = -1;
++   if (release_none < 0) {
++       release_none = getenv("QEMU_EGL_RELEASE_NONE") &&
++           epoxy_has_egl_extension(qemu_egl_display,
++                                   "EGL_KHR_context_flush_control");
++       if (getenv("QEMU_EGL_RELEASE_NONE")) {
++           info_report("egl: context release behavior NONE %s",
++                       release_none ? "enabled" : "unsupported by this EGL");
++       }
++   }
++   if (release_none) {
++       int n = 0;
++       while (att[n] != EGL_NONE) {
++           att_nf[n] = att[n];
++           n++;
++       }
++       att_nf[n++] = EGL_CONTEXT_RELEASE_BEHAVIOR_KHR;
++       att_nf[n++] = EGL_CONTEXT_RELEASE_BEHAVIOR_NONE_KHR;
++       att_nf[n] = EGL_NONE;
++       att = att_nf;
++   }
+ 
+    ctx = eglCreateContext(qemu_egl_display, qemu_egl_config,
+-                          eglGetCurrentContext(),
+-                          gles ? ctx_att_gles : ctx_att_core);
++                          eglGetCurrentContext(), att);
+    return ctx;
+ }
+ 

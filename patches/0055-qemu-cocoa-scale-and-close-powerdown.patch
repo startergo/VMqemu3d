@@ -1,0 +1,162 @@
+From: startergo <7897244+startergo@users.noreply.github.com>
+Subject: [PATCH] ui/cocoa: screen scale for the ANGLE layer; close button as the power button
+
+ui/cocoa.m
+
+- The GL layer and ANGLE's own CAMetalLayer sublayer take the window's backing scale before the EGL surface
+  is created and on every screen or backing-properties change: a Retina window showed the picture's
+  lower-left quarter magnified 2x.
+- QEMU_COCOA_CLOSE=powerdown: the close button presses the ACPI power button (Mac OS X at its desktop answers
+  with its shut-down dialog); a guest that only sleeps on it (nobody logged in) ends QEMU as it enters S3;
+  closing a suspended machine quits at once; a second click within a minute asks the usual quit question.
+---
+diff --git a/ui/cocoa.m b/ui/cocoa.m
+index ce6bc0486..f21e282fd 100644
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -105,6 +105,23 @@
+ static QemuClipboardInfo *cbinfo;
+ static QemuEvent cbevent;
+ static QemuCocoaPasteboardTypeOwner *cbowner;
++static int64_t close_powerdown_ms;      /* QEMU_COCOA_CLOSE=powerdown: see windowShouldClose */
++static bool close_quit_now;
++static Notifier close_suspend_notifier;
++
++/*
++ * The close button's power button put the guest to sleep instead of opening a shut-down dialog (Mac OS X with
++ * nobody logged in: Setup Assistant, the login window): end QEMU once the guest is asleep, without a second click.
++ * Runs in the main loop with the BQL held, as the guest enters ACPI S3.
++ */
++static void cocoa_close_on_suspend(Notifier *n, void *data)
++{
++    int64_t now = g_get_monotonic_time() / 1000;
++    if (close_powerdown_ms && now - close_powerdown_ms <= 60000) {
++        shutdown_action = SHUTDOWN_ACTION_POWEROFF;
++        qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
++    }
++}
+ 
+ #ifdef CONFIG_OPENGL
+ 
+@@ -114,6 +131,21 @@ @interface QemuCGLLayer : CAOpenGLLayer
+ /* Consumed on the QEMU IO thread, re-armed from the Cocoa main thread by
+  * drawFrame: every access must be atomic. */
+ static bool gl_dirty;
++
++/*
++ * ANGLE draws an EGL window surface into its own CAMetalLayer, a sublayer of the layer given to
++ * eglCreateWindowSurface, and sizes the drawable from the parent's bounds and contentsScale.  The sublayer's own
++ * contentsScale is taken once, when the surface is created: a parent still at scale 1 then (or a later move to a
++ * screen of another scale) left a 2x drawable shown at 1x, the window showing the picture's lower-left quarter
++ * magnified 2x.  Every scale change goes to the parent and to its sublayers.
++ */
++static void cocoa_gl_layer_set_scale(CALayer *layer, CGFloat scale)
++{
++    layer.contentsScale = scale;
++    for (CALayer *sub in layer.sublayers) {
++        sub.contentsScale = scale;
++    }
++}
+ static uint32_t gl_scanout_id;
+ static bool gl_scanout_y0_top;
+ static QEMUGLContext gl_view_ctx;
+@@ -717,7 +749,7 @@ - (void) updateScale
+         /* the GL layer follows the view in GL scanout too: the scanout texture is drawn over the whole EGL
+          * surface (cocoa_gl_render), so a resized or full-screen window scales the picture */
+         [self.glLayer setFrame:[self.layer bounds]];
+-        [self.glLayer setContentsScale:[[self window] backingScaleFactor]];
++        cocoa_gl_layer_set_scale(self.glLayer, [[self window] backingScaleFactor]);
+ #ifdef USE_METAL
+         [self.metalLayer setContentsScale:[[self window] backingScaleFactor]];
+ #endif
+@@ -1597,14 +1629,30 @@ - (NSApplicationTerminateReply)applicationShouldTerminate:
+                                                          (NSApplication *)sender
+ {
+     COCOA_DEBUG("QemuCocoaAppController: applicationShouldTerminate\n");
++    if (close_quit_now) {
++        return NSTerminateNow;
++    }
+     return [self verifyQuit];
+ }
+ 
+ - (void)windowDidChangeScreen:(NSNotification *)notification
+ {
++    /* another screen may have another backing scale (a Retina panel at 2 beside an external display at 1): the GL
++     * layer must take the new scale, or ANGLE keeps a surface of the old size and the window shows one quarter of
++     * the picture magnified 2x (or a quarter-size picture) until the window is resized */
++    [cocoaView updateScale];
+     [cocoaView updateUIInfo];
+ }
+ 
++- (void)windowDidChangeBackingProperties:(NSNotification *)notification
++{
++    [cocoaView updateScale];
++    [cocoaView updateUIInfo];
++#ifdef CONFIG_OPENGL
++    qatomic_set(&gl_dirty, true);
++#endif
++}
++
+ - (void)windowDidEnterFullScreen:(NSNotification *)notification
+ {
+     [cocoaView grabMouse];
+@@ -1622,10 +1670,28 @@ - (void)windowDidResize:(NSNotification *)notification
+     [cocoaView updateUIInfo];
+ }
+ 
++/*
++ * QEMU_COCOA_CLOSE=powerdown: the window's close button is the machine's power button, as on a real computer.
++ * A guest at its desktop answers with its own shutdown dialog (Mac OS X: the same one as Apple menu > Shut Down)
++ * and powers off cleanly, which ends QEMU.  A guest that only sleeps on the button (Mac OS X with nobody logged
++ * in) ends QEMU as it goes to sleep (cocoa_close_on_suspend); closing a machine already asleep quits at once.  A second click within a
++ * minute of the first, while the guest has not answered, asks the usual quit question.
++ */
+ /* Called when the user clicks on a window's close button */
+ - (BOOL)windowShouldClose:(id)sender
+ {
+     COCOA_DEBUG("QemuCocoaAppController: windowShouldClose\n");
++    const char *mode = getenv("QEMU_COCOA_CLOSE");
++    if (mode && !strcmp(mode, "powerdown")) {
++        int64_t now = g_get_monotonic_time() / 1000;
++        if (bool_with_bql(^{ return runstate_check(RUN_STATE_SUSPENDED); })) {
++            close_quit_now = true;
++        } else if (!close_powerdown_ms || now - close_powerdown_ms > 60000) {
++            close_powerdown_ms = now;
++            with_bql(^{ qemu_system_powerdown_request(); });
++            return NO;
++        }
++    }
+     [NSApp terminate: sender];
+     /* If the user allows the application to quit then the call to
+      * NSApp terminate will never return. If we get here then the user
+@@ -2700,7 +2766,7 @@ static void cocoa_gl_scanout_texture(DisplayChangeListener *dcl,
+     {
+         dispatch_async(dispatch_get_main_queue(), ^{
+             CGFloat scale = cocoaView.window.backingScaleFactor;
+-            cocoaView.glLayer.contentsScale = scale;
++            cocoa_gl_layer_set_scale(cocoaView.glLayer, scale);
+             cocoaView.glLayer.frame = cocoaView.layer.bounds;
+             cocoaView.scanout = QemuCocoaViewScanoutGL;
+         });
+@@ -2783,6 +2849,11 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
+ #endif
+     [NSApp setDelegate:controller];
+ 
++    if (getenv("QEMU_COCOA_CLOSE") && !strcmp(getenv("QEMU_COCOA_CLOSE"), "powerdown")) {
++        close_suspend_notifier.notify = cocoa_close_on_suspend;
++        qemu_register_suspend_notifier(&close_suspend_notifier);
++    }
++
+     if (display_opengl) {
+ #ifdef CONFIG_OPENGL
+         if (opts->gl == DISPLAY_GL_MODE_ES) {
+@@ -2791,6 +2862,9 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
+             if (!gl_view_ctx) {
+                 exit(1);
+             }
++            /* the screen's scale before ANGLE creates its layer: it takes the scale only now */
++            cocoa_gl_layer_set_scale(cocoaView.glLayer, cocoaView.window ? cocoaView.window.backingScaleFactor
++                                                                         : NSScreen.mainScreen.backingScaleFactor);
+             egl_surface = qemu_egl_init_surface(gl_view_ctx, cocoaView.glLayer);
+             if (!egl_surface) {
+                 exit(1);

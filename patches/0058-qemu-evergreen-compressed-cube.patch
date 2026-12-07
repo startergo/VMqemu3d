@@ -1,0 +1,88 @@
+From 2cf414ff6b31e1d807d616906017ae6bcbf25b4e Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 19:12:41 -0500
+Subject: [PATCH] ati-evergreen-stub: decode compressed cube maps (BC1-5) face
+ by face
+
+The compressed branch of the texture-resource decode excluded cube maps (`&& !cube`), so a
+DIM 3 resource with FORMAT 0x31..0x35 fell through to the uncompressed path, which views the
+block bytes as RGBA8. piglit texturing/copyteximage's cube pass binds such a resource (words
+003c00c3 2000000f 0000a830 0000a830 0b200000 00020000 80000004 80010034) and probed raw block
+bytes: GL_COMPRESSED_RG read 0.498 0.498 for 0.5 0.2.
+
+The faces are one after another, each face's block rows padded to the 8-row micro tile when
+ARRAY_MODE >= 2, measured from the driver's six face uploads: base + 0x200 * f for a 16x16 BC4
+(8 block rows x 64 bytes), base + 0x400 * f for BC5 (8 x 128). Each face is decoded into one
+stack of 6 x height rows, the layout egt_cuv samples. Cube maps keep a single level here.
+
+piglit texturing/copyteximage (-auto and -auto -fbo): fail -> pass; the reference HD 5770
+passes both.
+---
+ hw/display/ati-evergreen-stub.c | 30 +++++++++++++++++++++++-------
+ 1 file changed, 23 insertions(+), 7 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 70cb079b7..093078f98 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -5476,13 +5476,22 @@ have_programs:
+         const char *cut = NULL;
+         md.cube[i] = cube;
+         uint32_t bcf = w[7] & 0x3f;
+-        if (bcf >= 0x31 && bcf <= 0x35 && !cube) {
++        if (bcf >= 0x31 && bcf <= 0x35) {
+             /* compressed: PITCH counts texels (8 per unit); a row of 4x4 blocks is pitch / 4 blocks */
+             uint32_t tpitch = ((w[0] >> 6) & 0xfff) + 1,
+                      bpitch = tpitch * 8 / 4 * ((bcf == 0x31 || bcf == 0x34) ? 8 : 16);
+             uint32_t brows = (md.tex[i].h + 3) / 4;
+-            g_autofree uint8_t *blk = g_malloc((size_t)bpitch * brows);
+-            if (!eg_mem_rw(s, (uint64_t)w[2] << 8, blk, bpitch * brows, false)) {
++            /* a compressed cube map: the 6 faces one after another, each face's block rows padded to the 8-row
++             * micro tile when ARRAY_MODE >= 2 (eg_cube_rows' rule, counted in blocks).  Measured 2026-12-06, piglit
++             * texturing/copyteximage's cube pass: the driver's six face uploads target base + 0x200 * f for a 16x16
++             * BC4 (CB 16_16_16_16, 8 wide: 8 block rows x 64 bytes) and base + 0x400 * f for BC5 (CB 32_32_32_32:
++             * 8 x 128); the sample binds DIM 3 FORMAT 0x34 (words 003c00c3 2000000f ... 80010034).  The faces are
++             * decoded into one stack of 6 x height rows, the layout egt_cuv reads (face rows = bound rows / 6). */
++            uint32_t nface = cube ? 6 : 1, h0 = md.tex[i].h;
++            uint64_t fstride = (uint64_t)bpitch * (cube && (w[1] >> 28) >= 2 ? ROUND_UP(brows, 8) : brows);
++            uint64_t blen = fstride * (nface - 1) + (uint64_t)bpitch * brows;
++            g_autofree uint8_t *blk = blen <= UINT32_MAX ? g_try_malloc(blen) : NULL;
++            if (!blk || !eg_mem_rw(s, (uint64_t)w[2] << 8, blk, (uint32_t)blen, false)) {
+                 snprintf(why, sizeof(why), "compressed texture res %d at %010" PRIx64 " not readable",
+                          pg->psb.tex_res[i], (uint64_t)w[2] << 8);
+                 eg_refuse(s, why);
+@@ -5494,12 +5503,19 @@ have_programs:
+             bool sgn = (bcf == 0x34 || bcf == 0x35) && (w[4] & 5) != 0;
+             md.tex[i].fmt = sgn ? EGM_RGBA16F : EGM_RGBA8;
+             md.tex[i].pitch = md.tex[i].w * (sgn ? 8 : 4);
+-            texbuf[i] = g_malloc0((size_t)md.tex[i].pitch * md.tex[i].h);
+-            eg_bc_decode(bcf, blk, bpitch, md.tex[i].w, md.tex[i].h, texbuf[i], md.tex[i].pitch, sgn);
++            texbuf[i] = g_malloc0((size_t)md.tex[i].pitch * h0 * nface);
++            for (uint32_t f = 0; f < nface; f++) {
++                eg_bc_decode(bcf, blk + fstride * f, bpitch, md.tex[i].w, h0,
++                             texbuf[i] + (size_t)md.tex[i].pitch * h0 * f, md.tex[i].pitch, sgn);
++            }
+             md.tex[i].host = texbuf[i];
++            if (cube) {
++                md.tex[i].h = h0 * 6;
++                md.tex[i].cube = 1;
++            }
+             md.tdim[i][2] = md.tex[i].w;
+             md.tdim[i][3] = md.tex[i].h;
+-            eg_grade_in(s, 't', (uint64_t)w[2] << 8, (uint64_t)bpitch * brows);
++            eg_grade_in(s, 't', (uint64_t)w[2] << 8, blen);
+             md.samp[i] = s->st[5][pg->psb.tex_samp[i] * 3];
+             md.samp1[i] = s->st[5][pg->psb.tex_samp[i] * 3 + 1];
+             eg_tex_extras(s, &md, i, pg->psb.tex_samp[i], 1, pg->psb.tex_unnorm[i], w[4]);
+@@ -5512,7 +5528,7 @@ have_programs:
+              * (bpitch) and its own height, no minimum.  Each level is decoded into the same host buffer as
+              * level 0, tight-packed (mip_view builds the Metal levels from it); the levels below BASE_LEVEL
+              * are decoded too and mbase skips them, as the uncompressed path does. */
+-            if (qatomic_read(&s->mips) && (w[4] >> 28) <= (w[5] & 0xf) && (w[5] & 0xf) && w[3] &&
++            if (!cube && qatomic_read(&s->mips) && (w[4] >> 28) <= (w[5] & 0xf) && (w[5] & 0xf) && w[3] &&
+                 ((md.samp[i] >> 15) & 3) && md.tdim[i][2] == md.tdim[i][0] && md.tdim[i][3] == md.tdim[i][1] &&
+                 (w[5] & 0xf) <= 14) {
+                 uint32_t nlev = (w[5] & 0xf) + 1, bs = (bcf == 0x31 || bcf == 0x34) ? 8 : 16,
+-- 
+2.54.0
+

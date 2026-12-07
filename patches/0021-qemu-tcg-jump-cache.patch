@@ -1,0 +1,575 @@
+From: startergo
+Subject: [PATCH] tcg, i386: inline jump-cache hit and a two-way jump cache (on by default); lazy jump-cache flush (opt-in)
+
+target/i386/tcg/translate.c, target/i386/tcg/misc_helper.c, target/i386/helper.h, tcg/tcg-op.c,
+include/tcg/tcg-op-common.h: an indirect jump in translated ring-3 64-bit code first checks the
+per-vCPU jump cache inline (pc and flags against the cached TB) and jumps straight to it on a hit;
+a miss takes the stock helper_lookup_tb_ptr. PVG_TCG_INLINE_JMP_CACHE, on by default; =0 turns it
+off. The tail-dispatch, shared-dispatch and acquire-barrier variants are ported with it and stay
+off (PVG_TCG_TAIL_DISPATCH / SHARED_DISPATCH / DISPATCH_ACQUIRE =1; tail dispatch only on Darwin
+arm64 hosts).
+
+accel/tcg/cpu-exec.c, accel/tcg/tb-jmp-cache.h, accel/tcg/tb-maint.c, accel/tcg/cputlb.c: the jump
+cache gets a second way; a primary miss is retried there before the hash-table walk, and a new
+entry displaces the primary into it; every invalidator clears both ways. PVG_TCG_ALTERNATE_LOOKUP,
+on by default; =0 turns it off.
+
+accel/tcg/translate-all.c (with cpu-exec.c): PVG_TCG_LAZY_JMP_CACHE=1 replaces the whole-cache flush
+loop with an epoch bump checked per entry before the TB is used. Opt-in: no measured gain alone.
+
+Measured on a Snow Leopard 10.6.8 guest (TCG, SMP=1, Apple M4 Pro host, emulated HD 5870): the pair
+on vs both off, 6 boots alternating, glmark2 medians: phong 2669 vs 2416 FPS (+10.5 %), texture
+2300 vs 2156.5 (+6.7 %), jellyfish +1.3 %, terrain -0.5 %, refract -5.3 %; a 50 MiB sha1 CPU time
+unchanged. glfeat 142 pass / 1 known fail before and after, no rendering change. Not measured on an
+x86_64 host (the paths are target-side TCG ops, host-independent except the Darwin-arm64 tail stub).
+Ported from nfzerox/VirtualIntelMacOnAppleSilicon (Source/vendor/qemu, GPL-2.0), adapted to this
+tree's tb_lookup signature; its PCID context key and diagnostics counters are not included.
+
+---
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 3fc76e69e..7ceb09c38 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -42,6 +42,17 @@
+ #include "tb-jmp-cache.h"
+ #include "tb-hash.h"
+ #include "tb-context.h"
++
++/* Two-way jump cache, on by default (PVG_TCG_ALTERNATE_LOOKUP=0 turns it
++ * off): a primary miss is retried in the second way before the hash-table
++ * walk, and publishing displaces the primary entry into that way. */
++static bool pvg_lookup_alternate;
++
++static void __attribute__((constructor)) pvg_init_alternate_lookup(void)
++{
++    const char *value = getenv("PVG_TCG_ALTERNATE_LOOKUP");
++    pvg_lookup_alternate = !value || strcmp(value, "0") != 0;
++}
+ #include "tb-internal.h"
+ #include "internal-common.h"
+ #include "internal-target.h"
+@@ -238,15 +249,20 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, vaddr pc,
+     TranslationBlock *tb;
+     CPUJumpCache *jc;
+     uint32_t hash;
++    uint64_t generation;
+ 
+     /* we should never be trying to look up an INVALID tb */
+     tcg_debug_assert(!(cflags & CF_INVALID));
+ 
+     hash = tb_jmp_cache_hash_func(pc);
+     jc = cpu->tb_jmp_cache;
++    generation = qatomic_load_acquire(&jc->generation);
+ 
+     tb = qatomic_read(&jc->array[hash].tb);
+-    if (likely(tb &&
++    /* Reject expired pointers before dereferencing TB storage: a lazy
++     * whole-cache invalidation (PVG_TCG_LAZY_JMP_CACHE) can have left a
++     * pointer whose TB a concurrent code-cache flush reclaimed. */
++    if (likely(jc->array[hash].generation == generation && tb &&
+                jc->array[hash].pc == pc &&
+                tb->cs_base == cs_base &&
+                tb->flags == flags &&
+@@ -254,12 +270,32 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, vaddr pc,
+         goto hit;
+     }
+ 
++    if (unlikely(pvg_lookup_alternate)) {
++        tb = qatomic_read(&jc->alternate[hash].tb);
++        if (jc->alternate[hash].generation == generation && tb &&
++            jc->alternate[hash].pc == pc && tb->cs_base == cs_base &&
++            tb->flags == flags && tb_cflags(tb) == cflags) {
++            goto publish;
++        }
++    }
++
+     tb = tb_htable_lookup(cpu, pc, cs_base, flags, cflags);
+     if (tb == NULL) {
+         return NULL;
+     }
+ 
++publish:
++    if (unlikely(pvg_lookup_alternate)) {
++        /* Preserve the displaced primary. Remote TB invalidation still
++         * rejects CF_INVALID; page/context invalidations clear both ways. */
++        TranslationBlock *old = qatomic_read(&jc->array[hash].tb);
++        jc->alternate[hash].pc = jc->array[hash].pc;
++        jc->alternate[hash].generation = jc->array[hash].generation;
++        qatomic_set(&jc->alternate[hash].tb, old);
++    }
+     jc->array[hash].pc = pc;
++    /* Use the epoch from BEFORE lookup, not a newer concurrent invalidation. */
++    jc->array[hash].generation = generation;
+     qatomic_set(&jc->array[hash].tb, tb);
+ 
+ hit:
+@@ -983,6 +1019,10 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+             if (tb == NULL) {
+                 CPUJumpCache *jc;
+                 uint32_t h;
++                uint64_t generation;
++
++                jc = cpu->tb_jmp_cache;
++                generation = qatomic_load_acquire(&jc->generation);
+ 
+                 mmap_lock();
+                 tb = tb_gen_code(cpu, pc, cs_base, flags, cflags);
+@@ -995,6 +1035,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+                 h = tb_jmp_cache_hash_func(pc);
+                 jc = cpu->tb_jmp_cache;
+                 jc->array[h].pc = pc;
++                jc->array[h].generation = generation;
+                 qatomic_set(&jc->array[h].tb, tb);
+             }
+ 
+@@ -1080,6 +1121,9 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
+     }
+ 
+     cpu->tb_jmp_cache = g_new0(CPUJumpCache, 1);
++    cpu->tb_jmp_cache->generation = 1;
++    cpu->tb_jmp_cache->lazy_flush =
++        g_strcmp0(getenv("PVG_TCG_LAZY_JMP_CACHE"), "1") == 0;
+     tlb_init(cpu);
+ #ifndef CONFIG_USER_ONLY
+     tcg_iommu_init_notifier_list(cpu);
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 6d1e028e9..ea141d9aa 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -155,6 +155,7 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
+     i0 = tb_jmp_cache_hash_page(page_addr);
+     for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
+         qatomic_set(&jc->array[i0 + i].tb, NULL);
++        qatomic_set(&jc->alternate[i0 + i].tb, NULL);
+     }
+ }
+ 
+diff --git a/accel/tcg/tb-jmp-cache.h b/accel/tcg/tb-jmp-cache.h
+index c3a505e39..9b458f65c 100644
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -24,10 +24,15 @@
+  */
+ typedef struct CPUJumpCache {
+     struct rcu_head rcu;
++    /* Atomic: whole-cache invalidation can come from another vCPU. */
++    uint64_t generation;
++    bool lazy_flush;
+     struct {
+         TranslationBlock *tb;
+         vaddr pc;
+-    } array[TB_JMP_CACHE_SIZE];
++        /* Like pc, only the owning CPU reads/writes this field. */
++        uint64_t generation;
++    } array[TB_JMP_CACHE_SIZE], alternate[TB_JMP_CACHE_SIZE];
+ } CPUJumpCache;
+ 
+ #endif /* ACCEL_TCG_TB_JMP_CACHE_H */
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index 6b9a290ab..ccbd71392 100644
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -906,6 +906,9 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
+             if (qatomic_read(&jc->array[h].tb) == tb) {
+                 qatomic_set(&jc->array[h].tb, NULL);
+             }
++            if (qatomic_read(&jc->alternate[h].tb) == tb) {
++                qatomic_set(&jc->alternate[h].tb, NULL);
++            }
+         }
+     }
+ }
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index 160ba94ea..e5512e9c9 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -692,7 +692,23 @@ void tcg_flush_jmp_cache(CPUState *cpu)
+         return;
+     }
+ 
++    if (jc->lazy_flush) {
++        uint64_t old;
++
++        /* Do not let concurrent remote invalidations lose an epoch bump.
++         * Never recycle an epoch: fail closed at the unreachable-in-practice
++         * 64-bit limit instead of accepting an ancient cached pointer. */
++        do {
++            old = qatomic_read(&jc->generation);
++            if (unlikely(old == UINT64_MAX)) {
++                abort();
++            }
++        } while (qatomic_cmpxchg(&jc->generation, old, old + 1) != old);
++        return;
++    }
++
+     for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+         qatomic_set(&jc->array[i].tb, NULL);
++        qatomic_set(&jc->alternate[i].tb, NULL);
+     }
+ }
+diff --git a/include/tcg/tcg-op-common.h b/include/tcg/tcg-op-common.h
+index 009e2778c..4a0eaf793 100644
+--- a/include/tcg/tcg-op-common.h
++++ b/include/tcg/tcg-op-common.h
+@@ -73,6 +73,8 @@ void tcg_gen_goto_tb(unsigned idx);
+  * this op is equivalent to calling tcg_gen_exit_tb() with 0 as the argument.
+  */
+ void tcg_gen_lookup_and_goto_ptr(void);
++/* Jump to a checked TB code pointer, with the usual global-state sync. */
++void tcg_gen_goto_ptr(TCGv_ptr ptr);
+ 
+ void tcg_gen_plugin_cb(unsigned from);
+ void tcg_gen_plugin_mem_cb(TCGv_i64 addr, unsigned meminfo);
+diff --git a/target/i386/helper.h b/target/i386/helper.h
+index 3f67098f1..2d2b1e6ec 100644
+--- a/target/i386/helper.h
++++ b/target/i386/helper.h
+@@ -1,4 +1,5 @@
+ DEF_HELPER_FLAGS_4(cc_compute_all, TCG_CALL_NO_RWG_SE, tl, tl, tl, tl, int)
++DEF_HELPER_FLAGS_1(pvg_cached_tb_ptr, TCG_CALL_NO_WG_SE, cptr, env)
+ DEF_HELPER_FLAGS_4(cc_compute_c, TCG_CALL_NO_RWG_SE, tl, tl, tl, tl, int)
+ DEF_HELPER_FLAGS_3(cc_compute_nz, TCG_CALL_NO_RWG_SE, tl, tl, tl, int)
+ 
+diff --git a/target/i386/tcg/misc_helper.c b/target/i386/tcg/misc_helper.c
+index 124c673dc..b311369d9 100644
+--- a/target/i386/tcg/misc_helper.c
++++ b/target/i386/tcg/misc_helper.c
+@@ -27,6 +27,139 @@
+ #include "hw/i386/pt-agent.h"
+ #endif
+ 
++#if !defined(CONFIG_USER_ONLY)
++#include "accel/tcg/tb-hash.h"
++#endif
++
++#if defined(__APPLE__) && defined(__aarch64__) && !defined(CONFIG_USER_ONLY)
++/* Declared here and in target/i386/tcg/translate.c (its address is embedded
++ * in generated code); defined below as a naked stub, never called from C. */
++void pvg_tcg_dispatch_tail(void);
++
++/* Local experiment, NOT a C-callable function. Enter only via goto_ptr after
++ * tcg_reg_alloc_bb_end has saved globals. AArch64 TCG reserves x19 for env
++ * (TCG_AREG0, tcg/aarch64/tcg-target.h); x9..x17 and LR are dead at a block
++ * boundary. The prologue saved the caller's LR/FP and callee-saved registers
++ * in its own frame. Do not modify SP, x18, x19 or FP here. A miss calls the
++ * stock helper using the existing aligned TCG call area, then branches to its
++ * block/epilogue result, never returns. All structure offsets are compiled
++ * from this build, not donor constants.
++ */
++__attribute__((naked, noinline)) void pvg_tcg_dispatch_tail(void)
++{
++    __asm__ volatile(
++        "bti j\n"
++        "adrp x9, _x86_tcg_inline_jmp_cache@PAGE\n"
++        "ldrb w9, [x9, _x86_tcg_inline_jmp_cache@PAGEOFF]\n"
++        "cbz w9, 9f\n"
++        "mov x9, #%c[env_offset]\n"
++        "sub x9, x19, x9\n"
++        "ldr x10, [x9, #%c[breakpoints]]\n"
++        "cbnz x10, 9f\n"
++        "adrp x10, _qemu_loglevel@PAGE\n"
++        "ldr w10, [x10, _qemu_loglevel@PAGEOFF]\n"
++        "mov w17, #%c[log_mask]\n"
++        "tst w10, w17\n"
++        "b.ne 9f\n"
++        "ldr x10, [x9, #%c[cache]]\n"
++        "add x11, x10, #%c[generation]\n"
++        "ldar x11, [x11]\n"
++        "ldr x12, [x19, #%c[eip]]\n"
++        "eor x13, x12, x12, lsr #%c[hash_shift]\n"
++        "lsr x14, x13, #%c[hash_shift]\n"
++        "and x14, x14, #%c[hash_high]\n"
++        "and x13, x13, #%c[hash_low]\n"
++        "orr x13, x13, x14\n"
++        "mov x14, #%c[entry_size]\n"
++        "madd x13, x13, x14, x10\n"
++        "add x13, x13, #%c[array]\n"
++        "ldr x14, [x13, #%c[entry_tb]]\n"
++        "cbz x14, 9f\n"
++        "ldr x15, [x13, #%c[entry_generation]]\n"
++        "cmp x15, x11\n"
++        "b.ne 9f\n"
++        "ldr x15, [x13, #%c[entry_pc]]\n"
++        "cmp x15, x12\n"
++        "b.ne 9f\n"
++        "ldr x15, [x14, #%c[cs_base]]\n"
++        "cbnz x15, 9f\n"
++        "ldr w15, [x19, #%c[eflags]]\n"
++        "movz w17, #%c[eflags_mask_lo]\n"
++        "movk w17, #%c[eflags_mask_hi], lsl #16\n"
++        "and w15, w15, w17\n"
++        "ldr w16, [x19, #%c[hflags]]\n"
++        "orr w15, w15, w16\n"
++        "ldr w16, [x14, #%c[tb_flags]]\n"
++        "cmp w15, w16\n"
++        "b.ne 9f\n"
++        "ldr w15, [x9, #%c[cpu_cflags]]\n"
++        "ldr w16, [x14, #%c[tb_cflags]]\n"
++        "cmp w15, w16\n"
++        "b.ne 9f\n"
++        "mov w15, #1\n"
++        "mov x16, #%c[can_do_io]\n"
++        "strb w15, [x9, x16]\n"
++        "ldr x16, [x14, #%c[code]]\n"
++        "br x16\n"
++        "9:\n"
++        "mov x0, x19\n"
++        "bl _helper_lookup_tb_ptr\n"
++        "br x0\n"
++        :
++        : [env_offset] "i" (offsetof(X86CPU, env)),
++          [breakpoints] "i" (offsetof(CPUState, breakpoints.tqh_first)),
++          [log_mask] "i" (CPU_LOG_TB_CPU | CPU_LOG_EXEC),
++          [cache] "i" (offsetof(CPUState, tb_jmp_cache)),
++          [generation] "i" (offsetof(CPUJumpCache, generation)),
++          [array] "i" (offsetof(CPUJumpCache, array)),
++          [entry_size] "i" (sizeof(((CPUJumpCache *)0)->array[0])),
++          [entry_tb] "i" (offsetof(CPUJumpCache, array[0].tb) - offsetof(CPUJumpCache, array)),
++          [entry_generation] "i" (offsetof(CPUJumpCache, array[0].generation) - offsetof(CPUJumpCache, array)),
++          [entry_pc] "i" (offsetof(CPUJumpCache, array[0].pc) - offsetof(CPUJumpCache, array)),
++          [hash_shift] "i" (TARGET_PAGE_BITS - TB_JMP_CACHE_BITS / 2),
++          [hash_high] "i" (TB_JMP_CACHE_SIZE - (1 << (TB_JMP_CACHE_BITS / 2))),
++          [hash_low] "i" ((1 << (TB_JMP_CACHE_BITS / 2)) - 1),
++          [eip] "i" (offsetof(CPUX86State, eip)),
++          [eflags] "i" (offsetof(CPUX86State, eflags)),
++          [hflags] "i" (offsetof(CPUX86State, hflags)),
++          [eflags_mask_lo] "i" ((IOPL_MASK | TF_MASK | RF_MASK | VM_MASK | AC_MASK) & 0xffff),
++          [eflags_mask_hi] "i" ((IOPL_MASK | TF_MASK | RF_MASK | VM_MASK | AC_MASK) >> 16),
++          [cs_base] "i" (offsetof(TranslationBlock, cs_base)),
++          [tb_flags] "i" (offsetof(TranslationBlock, flags)),
++          [tb_cflags] "i" (offsetof(TranslationBlock, cflags)),
++          [cpu_cflags] "i" (offsetof(CPUState, tcg_cflags)),
++          [can_do_io] "i" (offsetof(CPUState, neg.can_do_io)),
++          [code] "i" (offsetof(TranslationBlock, tc.ptr)));
++}
++#endif
++
++/* Local shared-fast-path experiment. A miss returns NULL to the unchanged
++ * generic lookup helper. NO_WG_SE matches that helper's synchronization ABI. */
++const void *helper_pvg_cached_tb_ptr(CPUX86State *env)
++{
++#ifndef CONFIG_USER_ONLY
++    CPUState *cpu = env_cpu(env);
++    uint32_t flags = env->hflags |
++        (env->eflags & (IOPL_MASK | TF_MASK | RF_MASK | VM_MASK | AC_MASK));
++    if (!(flags & HF_CS64_MASK) || (flags & HF_CPL_MASK) != 3 ||
++        !QTAILQ_EMPTY(&cpu->breakpoints) ||
++        qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC)) {
++        return NULL;
++    }
++    CPUJumpCache *jc = cpu->tb_jmp_cache;
++    unsigned hash = tb_jmp_cache_hash_func(env->eip);
++    uint64_t generation = qatomic_load_acquire(&jc->generation);
++    TranslationBlock *tb = qatomic_read(&jc->array[hash].tb);
++    if (tb && jc->array[hash].generation == generation &&
++        jc->array[hash].pc == env->eip && !tb->cs_base &&
++        tb->flags == flags && tb_cflags(tb) == cpu->tcg_cflags) {
++        cpu->neg.can_do_io = true;
++        return tb->tc.ptr;
++    }
++#endif
++    return NULL;
++}
++
+ /*
+  * NOTE: the translator must set DisasContext.cc_op to CC_OP_EFLAGS
+  * after generating a call to a helper that uses this.
+diff --git a/target/i386/tcg/translate.c b/target/i386/tcg/translate.c
+index 7e590ef79..6c78b2132 100644
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -33,6 +33,32 @@
+ #include "decode-new.h"
+ 
+ #include "exec/log.h"
++#include "accel/tcg/tb-jmp-cache.h"
++
++bool x86_tcg_inline_jmp_cache;
++static bool emit_inline_jmp_cache;
++static bool dispatch_acquire_barrier;
++static bool shared_dispatch;
++#if defined(__APPLE__) && defined(__aarch64__) && !defined(CONFIG_USER_ONLY)
++void pvg_tcg_dispatch_tail(void);
++static bool tail_dispatch;
++#endif
++
++static void __attribute__((constructor)) init_inline_jmp_cache(void)
++{
++    /* On by default; PVG_TCG_INLINE_JMP_CACHE=0 turns it off. */
++    const char *value = getenv("PVG_TCG_INLINE_JMP_CACHE");
++    emit_inline_jmp_cache = !value || strcmp(value, "0") != 0;
++    x86_tcg_inline_jmp_cache = emit_inline_jmp_cache;
++    value = getenv("PVG_TCG_DISPATCH_ACQUIRE");
++    dispatch_acquire_barrier = value && !strcmp(value, "1");
++    value = getenv("PVG_TCG_SHARED_DISPATCH");
++    shared_dispatch = value && !strcmp(value, "1");
++#if defined(__APPLE__) && defined(__aarch64__) && !defined(CONFIG_USER_ONLY)
++    value = getenv("PVG_TCG_TAIL_DISPATCH");
++    tail_dispatch = value && !strcmp(value, "1");
++#endif
++}
+ 
+ #define HELPER_H "helper.h"
+ #include "exec/helper-info.c.inc"
+@@ -2245,6 +2271,127 @@ static void gen_bnd_jmp(DisasContext *s)
+     }
+ }
+ 
++/*
++ * Mirror tb_lookup's checked fast hit without a C helper round trip.
++ */
++static void gen_cached_indirect_jump(DisasContext *s)
++{
++#if defined(TARGET_X86_64) && TCG_TARGET_REG_BITS == 64 && !defined(CONFIG_USER_ONLY)
++#if defined(__APPLE__) && defined(__aarch64__)
++    if (tail_dispatch && (s->flags & HF_CS64_MASK) &&
++        (s->flags & HF_CPL_MASK) == 3 &&
++        !(s->base.tb->cflags & CF_NO_GOTO_PTR)) {
++        /* goto_ptr ends the BB and saves all globals. The tail stub uses
++         * the same x19/env + TCG stack ABI as translated block entries. */
++        tcg_gen_goto_ptr(tcg_constant_ptr(pvg_tcg_dispatch_tail));
++        return;
++    }
++#endif
++    if (shared_dispatch && (s->flags & HF_CS64_MASK) &&
++        (s->flags & HF_CPL_MASK) == 3 &&
++        !(s->base.tb->cflags & CF_NO_GOTO_PTR)) {
++        TCGLabel *miss = gen_new_label();
++        TCGv_ptr ptr = tcg_temp_new_ptr();
++        gen_helper_pvg_cached_tb_ptr(ptr, tcg_env);
++        tcg_gen_brcondi_ptr(TCG_COND_EQ, ptr, 0, miss);
++        tcg_gen_goto_ptr(ptr);
++        gen_set_label(miss);
++        tcg_gen_lookup_and_goto_ptr();
++        return;
++    }
++    /* Kernel CR3 transitions have cold jump caches: duplicating the lookup
++     * before a miss adds cost there. Target hot userspace indirect calls. */
++    if (emit_inline_jmp_cache && (s->flags & HF_CS64_MASK) &&
++        (s->flags & HF_CPL_MASK) == 3 &&
++        !(s->base.tb->cflags & CF_NO_GOTO_PTR)) {
++        const ptrdiff_t cpu_off = -offsetof(X86CPU, env);
++        TCGLabel *slow = gen_new_label();
++        TCGv_i64 pc = tcg_temp_new_i64();
++        TCGv_i64 hash = tcg_temp_new_i64();
++        TCGv_i64 tmp = tcg_temp_new_i64();
++        TCGv_i64 generation = tcg_temp_new_i64();
++        TCGv_i32 flags = tcg_temp_new_i32();
++        TCGv_i32 other = tcg_temp_new_i32();
++        TCGv_ptr cache = tcg_temp_new_ptr();
++        TCGv_ptr entry = tcg_temp_new_ptr();
++        TCGv_ptr tb = tcg_temp_new_ptr();
++        TCGv_ptr code = tcg_temp_new_ptr();
++
++        /* The opt-in runtime guard allows stopped-world same-boot A/B tests.
++         * Cache misses, breakpoints and logging retain the original helper. */
++        tcg_gen_ld8u_i32(flags, tcg_constant_ptr(&x86_tcg_inline_jmp_cache), 0);
++        tcg_gen_brcondi_i32(TCG_COND_EQ, flags, 0, slow);
++        tcg_gen_ld_ptr(tb, tcg_env,
++                       cpu_off + offsetof(CPUState, breakpoints.tqh_first));
++        tcg_gen_brcondi_ptr(TCG_COND_NE, tb, 0, slow);
++        tcg_gen_ld_i32(flags, tcg_constant_ptr(&qemu_loglevel), 0);
++        tcg_gen_andi_i32(flags, flags, CPU_LOG_TB_CPU | CPU_LOG_EXEC);
++        tcg_gen_brcondi_i32(TCG_COND_NE, flags, 0, slow);
++
++        tcg_gen_mov_i64(pc, cpu_eip);
++        tcg_gen_ld_ptr(cache, tcg_env,
++                       cpu_off + offsetof(CPUState, tb_jmp_cache));
++        tcg_gen_ld_i64(generation, cache, offsetof(CPUJumpCache, generation));
++        /* Match the acquire load in tb_lookup, including on non-TSO hosts. */
++        /* This is an acquire of generation, not a guest full fence.
++         * Order its load before subsequent loads/stores; prior stores need
++         * not be drained before later loads. Keep the full-barrier baseline
++         * available while qualifying this local experiment. */
++        tcg_gen_mb((dispatch_acquire_barrier ?
++                    TCG_MO_LD_LD | TCG_MO_LD_ST : TCG_MO_ALL) |
++                   TCG_BAR_LDAQ);
++
++        /* System-mode tb_jmp_cache_hash_func, derived from its constants
++         * (TB_JMP_PAGE_BITS = TB_JMP_CACHE_BITS / 2 = 6):
++         *   tmp = pc ^ (pc >> (TARGET_PAGE_BITS - 6));
++         *   ((tmp >> (TARGET_PAGE_BITS - 6)) & TB_JMP_PAGE_MASK) | (tmp & TB_JMP_ADDR_MASK). */
++        const unsigned page_bits = TB_JMP_CACHE_BITS / 2;
++        tcg_gen_shri_i64(tmp, pc, TARGET_PAGE_BITS - page_bits);
++        tcg_gen_xor_i64(tmp, tmp, pc);
++        tcg_gen_shri_i64(hash, tmp, TARGET_PAGE_BITS - page_bits);
++        tcg_gen_andi_i64(hash, hash,
++                         TB_JMP_CACHE_SIZE - (1 << page_bits));
++        tcg_gen_andi_i64(tmp, tmp, (1 << page_bits) - 1);
++        tcg_gen_or_i64(hash, hash, tmp);
++        tcg_gen_muli_i64(hash, hash, sizeof(((CPUJumpCache *)0)->array[0]));
++        /* On a 64-bit host a TCGv_ptr is a TCGv_i64 (the (NAT) casts of
++         * tcg_gen_add_ptr); hash is already a pointer-wide value. */
++        tcg_gen_add_ptr(entry, cache, (TCGv_ptr)hash);
++        tcg_gen_addi_ptr(entry, entry, offsetof(CPUJumpCache, array));
++        tcg_gen_ld_ptr(tb, entry, offsetof(CPUJumpCache, array[0].tb) -
++                                 offsetof(CPUJumpCache, array));
++        tcg_gen_brcondi_ptr(TCG_COND_EQ, tb, 0, slow);
++        tcg_gen_ld_i64(tmp, entry, offsetof(CPUJumpCache, array[0].generation) -
++                                  offsetof(CPUJumpCache, array));
++        /* Reject expired pointers BEFORE dereferencing reclaimed TB storage. */
++        tcg_gen_brcond_i64(TCG_COND_NE, tmp, generation, slow);
++        tcg_gen_ld_i64(tmp, entry, offsetof(CPUJumpCache, array[0].pc) -
++                                  offsetof(CPUJumpCache, array));
++        tcg_gen_brcond_i64(TCG_COND_NE, tmp, pc, slow);
++        tcg_gen_ld_i64(tmp, tb, offsetof(TranslationBlock, cs_base));
++        tcg_gen_brcondi_i64(TCG_COND_NE, tmp, 0, slow);
++
++        tcg_gen_ld_i32(flags, tcg_env, offsetof(CPUX86State, eflags));
++        tcg_gen_andi_i32(flags, flags,
++                         IOPL_MASK | TF_MASK | RF_MASK | VM_MASK | AC_MASK);
++        tcg_gen_ld_i32(other, tcg_env, offsetof(CPUX86State, hflags));
++        tcg_gen_or_i32(flags, flags, other);
++        tcg_gen_ld_i32(other, tb, offsetof(TranslationBlock, flags));
++        tcg_gen_brcond_i32(TCG_COND_NE, flags, other, slow);
++        tcg_gen_ld_i32(flags, tcg_env,
++                       cpu_off + offsetof(CPUState, tcg_cflags));
++        tcg_gen_ld_i32(other, tb, offsetof(TranslationBlock, cflags));
++        tcg_gen_brcond_i32(TCG_COND_NE, flags, other, slow);
++        tcg_gen_st8_i32(tcg_constant_i32(1), tcg_env,
++                        cpu_off + offsetof(CPUState, neg.can_do_io));
++        tcg_gen_ld_ptr(code, tb, offsetof(TranslationBlock, tc.ptr));
++        tcg_gen_goto_ptr(code);
++        gen_set_label(slow);
++    }
++#endif
++    tcg_gen_lookup_and_goto_ptr();
++}
++
+ /*
+  * Generate an end of block, including common tasks such as generating
+  * single step traps, resetting the RF flag, and handling the interrupt
+@@ -2277,7 +2424,7 @@ gen_eob(DisasContext *s, int mode)
+     } else if (mode == DISAS_JUMP &&
+                /* give irqs a chance to happen */
+                !inhibit_reset) {
+-        tcg_gen_lookup_and_goto_ptr();
++        gen_cached_indirect_jump(s);
+     } else {
+         tcg_gen_exit_tb(NULL, 0);
+     }
+diff --git a/tcg/tcg-op.c b/tcg/tcg-op.c
+index e58b3fefd..c6fbaf6f8 100644
+--- a/tcg/tcg-op.c
++++ b/tcg/tcg-op.c
+@@ -3374,6 +3374,12 @@ void tcg_gen_goto_tb(unsigned idx)
+     tcg_gen_op1i(INDEX_op_goto_tb, 0, idx);
+ }
+ 
++void tcg_gen_goto_ptr(TCGv_ptr ptr)
++{
++    plugin_gen_disable_mem_helpers();
++    tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(ptr));
++}
++
+ void tcg_gen_lookup_and_goto_ptr(void)
+ {
+     TCGv_ptr ptr;
+@@ -3386,6 +3392,6 @@ void tcg_gen_lookup_and_goto_ptr(void)
+     plugin_gen_disable_mem_helpers();
+     ptr = tcg_temp_ebb_new_ptr();
+     gen_helper_lookup_tb_ptr(ptr, tcg_env);
+-    tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(ptr));
++    tcg_gen_goto_ptr(ptr);
+     tcg_temp_free_ptr(ptr);
+ }

@@ -1,0 +1,2424 @@
+r5xx_exec.h also carries the executor entry points of the evergreen Optics path (r5xx_exec_draw_eg,
+r5xx_exec_eg_clear_depth, issued / gpu_done) and r5xx_exec_vram_written_runs; the stub has diag
+categories regtrace, 2d and dirty (QOM diag; they replace OPTICS_REG_TRACE, R5XX_2D_LOG_ALL and
+R5XX_DIRTY_LOG); with the executor diag also switches its logs and an optics property
+carries its other options (both formerly OPTICS_* environment variables).
+
+diff --git a/hw/display/ati-r5xx-metal.h b/hw/display/ati-r5xx-metal.h
+new file mode 100644
+index 000000000..08a40fb0b
+--- /dev/null
++++ b/hw/display/ati-r5xx-metal.h
+@@ -0,0 +1,42 @@
++/*
++ * Metal executor for the ati-r5xx-stub device (C interface).
++ *
++ * VRAM (BAR0's RAM block) is wrapped once as a shared, no-copy MTLBuffer, so GPU writes land in
++ * guest-visible VRAM.  All calls are made with the BQL held from the device or its console.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef HW_DISPLAY_ATI_R5XX_METAL_H
++#define HW_DISPLAY_ATI_R5XX_METAL_H
++
++#include <stdint.h>
++
++typedef struct R5xxMetal R5xxMetal;
++
++/* NULL on failure, with a reason in *why (static string). vram must be host-page aligned. */
++R5xxMetal *r5xx_metal_create(void *vram, uint64_t vram_size, const char **why);
++void r5xx_metal_destroy(R5xxMetal *m);
++const char *r5xx_metal_device_name(const R5xxMetal *m);
++
++/*
++ * Fill a w x h rectangle of 32-bit pixels at VRAM byte offset `offset` (4-byte aligned) with
++ * `pixel`, rows `pitch` bytes apart.  Runs a compute kernel and waits for completion.
++ * 0 = done, -1 = refused or failed.
++ */
++int r5xx_metal_fill32(R5xxMetal *m, uint64_t offset, uint32_t pitch, uint32_t w, uint32_t h,
++                      uint32_t pixel);
++
++/*
++ * 2D copy of h rows of row_bytes each.  Source: VRAM at src_off when src_host is NULL, else
++ * src_host (staging copy of src_len bytes, src_off relative to it).  Destination: VRAM at dst_off.
++ * Overlapping VRAM ranges go through a temporary buffer.  Waits for completion.
++ */
++int r5xx_metal_copy(R5xxMetal *m, const void *src_host, uint64_t src_len, uint64_t src_off,
++                    uint32_t src_pitch, uint64_t dst_off, uint32_t dst_pitch,
++                    uint32_t row_bytes, uint32_t h);
++
++/* Fill w x h pixels of bpp bytes (1, 2 or 4) at VRAM dst_off with the low bpp bytes of pixel. */
++int r5xx_metal_fill(R5xxMetal *m, uint64_t dst_off, uint32_t dst_pitch, uint32_t w, uint32_t h,
++                    uint32_t bpp, uint32_t pixel);
++
++#endif
+diff --git a/hw/display/ati-r5xx-metal.m b/hw/display/ati-r5xx-metal.m
+new file mode 100644
+index 000000000..89f21cdc1
+--- /dev/null
++++ b/hw/display/ati-r5xx-metal.m
+@@ -0,0 +1,255 @@
++/*
++ * Metal executor for the ati-r5xx-stub device — P0: device, queue, VRAM as a no-copy MTLBuffer,
++ * and a compute fill used to check that GPU writes reach guest VRAM.
++ *
++ * Manual retain/release (QEMU builds Objective-C without ARC).
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#import <Metal/Metal.h>
++#include "ati-r5xx-metal.h"
++
++struct R5xxMetal {
++    id<MTLDevice> dev;
++    id<MTLCommandQueue> queue;
++    id<MTLBuffer> vram;
++    id<MTLComputePipelineState> fill32;
++    id<MTLComputePipelineState> copy8;
++    id<MTLComputePipelineState> fillpx;
++    uint64_t vram_size;
++    char name[128];
++};
++
++typedef struct {
++    uint32_t base;      /* dword index of the first pixel */
++    uint32_t pitch;     /* dwords per row */
++    uint32_t w, h;
++    uint32_t pixel;
++} Fill32Args;
++
++static NSString *const kSource =
++    @"#include <metal_stdlib>\n"
++     "using namespace metal;\n"
++     "struct Fill32Args { uint base; uint pitch; uint w; uint h; uint pixel; };\n"
++     "kernel void fill32(device uint *vram [[buffer(0)]],\n"
++     "                   constant Fill32Args &a [[buffer(1)]],\n"
++     "                   uint2 gid [[thread_position_in_grid]]) {\n"
++     "    if (gid.x >= a.w || gid.y >= a.h) return;\n"
++     "    vram[a.base + gid.y * a.pitch + gid.x] = a.pixel;\n"
++     "}\n"
++     "struct CopyArgs { ulong src; ulong dst; uint spitch; uint dpitch; uint row; uint h; };\n"
++     "kernel void copy8(device const uchar *src [[buffer(0)]],\n"
++     "                  device uchar *dst [[buffer(1)]],\n"
++     "                  constant CopyArgs &a [[buffer(2)]],\n"
++     "                  uint2 gid [[thread_position_in_grid]]) {\n"
++     "    if (gid.x >= a.row || gid.y >= a.h) return;\n"
++     "    dst[a.dst + (ulong)gid.y * a.dpitch + gid.x] = src[a.src + (ulong)gid.y * a.spitch + gid.x];\n"
++     "}\n"
++     "struct FillArgs { ulong dst; uint dpitch; uint w; uint h; uint bpp; uint pixel; };\n"
++     "kernel void fillpx(device uchar *dst [[buffer(0)]],\n"
++     "                   constant FillArgs &a [[buffer(1)]],\n"
++     "                   uint2 gid [[thread_position_in_grid]]) {\n"
++     "    if (gid.x >= a.w || gid.y >= a.h) return;\n"
++     "    ulong o = a.dst + (ulong)gid.y * a.dpitch + (ulong)gid.x * a.bpp;\n"
++     "    for (uint i = 0; i < a.bpp; i++) dst[o + i] = (uchar)(a.pixel >> (8 * i));\n"
++     "}\n";
++
++typedef struct {
++    uint64_t src, dst;
++    uint32_t spitch, dpitch, row, h;
++} CopyArgs;
++
++typedef struct {
++    uint64_t dst;
++    uint32_t dpitch, w, h, bpp, pixel;
++} FillArgs;
++
++R5xxMetal *r5xx_metal_create(void *vram, uint64_t vram_size, const char **why)
++{
++    R5xxMetal *m;
++    NSError *err = nil;
++    size_t page = getpagesize();
++
++    if (((uintptr_t)vram % page) || (vram_size % page)) {
++        *why = "VRAM is not host-page aligned";
++        return NULL;
++    }
++    m = g_new0(R5xxMetal, 1);
++    @autoreleasepool {
++        m->dev = MTLCreateSystemDefaultDevice();
++        if (!m->dev) {
++            *why = "no Metal device";
++            goto fail;
++        }
++        m->queue = [m->dev newCommandQueue];
++        m->vram = [m->dev newBufferWithBytesNoCopy:vram
++                                            length:vram_size
++                                           options:MTLResourceStorageModeShared
++                                       deallocator:nil];
++        if (!m->queue || !m->vram) {
++            *why = "newCommandQueue / newBufferWithBytesNoCopy failed";
++            goto fail;
++        }
++        id<MTLLibrary> lib = [m->dev newLibraryWithSource:kSource options:nil error:&err];
++        if (!lib) {
++            *why = "MSL compile failed";
++            goto fail;
++        }
++        id<MTLFunction> fn = [lib newFunctionWithName:@"fill32"];
++        m->fill32 = [m->dev newComputePipelineStateWithFunction:fn error:&err];
++        [fn release];
++        fn = [lib newFunctionWithName:@"copy8"];
++        m->copy8 = [m->dev newComputePipelineStateWithFunction:fn error:&err];
++        [fn release];
++        fn = [lib newFunctionWithName:@"fillpx"];
++        m->fillpx = [m->dev newComputePipelineStateWithFunction:fn error:&err];
++        [fn release];
++        [lib release];
++        if (!m->fill32 || !m->copy8 || !m->fillpx) {
++            *why = "compute pipeline failed";
++            goto fail;
++        }
++        m->vram_size = vram_size;
++        snprintf(m->name, sizeof(m->name), "%s", [[m->dev name] UTF8String]);
++    }
++    return m;
++
++fail:
++    r5xx_metal_destroy(m);
++    return NULL;
++}
++
++void r5xx_metal_destroy(R5xxMetal *m)
++{
++    if (!m) {
++        return;
++    }
++    [m->fill32 release];
++    [m->copy8 release];
++    [m->fillpx release];
++    [m->vram release];
++    [m->queue release];
++    [m->dev release];
++    g_free(m);
++}
++
++const char *r5xx_metal_device_name(const R5xxMetal *m)
++{
++    return m ? m->name : "";
++}
++
++int r5xx_metal_fill32(R5xxMetal *m, uint64_t offset, uint32_t pitch, uint32_t w, uint32_t h,
++                      uint32_t pixel)
++{
++    Fill32Args a;
++    int ret = 0;
++
++    if (!m || (offset & 3) || (pitch & 3) || !w || !h || pitch < w * 4 ||
++        offset + (uint64_t)pitch * (h - 1) + (uint64_t)w * 4 > m->vram_size) {
++        return -1;
++    }
++    a.base = offset / 4;
++    a.pitch = pitch / 4;
++    a.w = w;
++    a.h = h;
++    a.pixel = pixel;
++    @autoreleasepool {
++        id<MTLCommandBuffer> cb = [m->queue commandBuffer];
++        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
++        [enc setComputePipelineState:m->fill32];
++        [enc setBuffer:m->vram offset:0 atIndex:0];
++        [enc setBytes:&a length:sizeof(a) atIndex:1];
++        [enc dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
++        [enc endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        if ([cb status] != MTLCommandBufferStatusCompleted) {
++            ret = -1;
++        }
++    }
++    return ret;
++}
++
++static void encode_copy(R5xxMetal *m, id<MTLCommandBuffer> cb, id<MTLBuffer> src, uint64_t src_off,
++                        uint32_t spitch, id<MTLBuffer> dst, uint64_t dst_off, uint32_t dpitch,
++                        uint32_t row, uint32_t h)
++{
++    CopyArgs a = { src_off, dst_off, spitch, dpitch, row, h };
++    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
++    [enc setComputePipelineState:m->copy8];
++    [enc setBuffer:src offset:0 atIndex:0];
++    [enc setBuffer:dst offset:0 atIndex:1];
++    [enc setBytes:&a length:sizeof(a) atIndex:2];
++    [enc dispatchThreads:MTLSizeMake(row, h, 1) threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
++    [enc endEncoding];
++}
++
++int r5xx_metal_copy(R5xxMetal *m, const void *src_host, uint64_t src_len, uint64_t src_off,
++                    uint32_t src_pitch, uint64_t dst_off, uint32_t dst_pitch,
++                    uint32_t row_bytes, uint32_t h)
++{
++    uint64_t dst_end, src_end;
++    int ret = 0;
++
++    if (!m || !row_bytes || !h) {
++        return -1;
++    }
++    dst_end = dst_off + (uint64_t)dst_pitch * (h - 1) + row_bytes;
++    src_end = src_off + (uint64_t)src_pitch * (h - 1) + row_bytes;
++    if (dst_end > m->vram_size || src_end > (src_host ? src_len : m->vram_size)) {
++        return -1;
++    }
++    @autoreleasepool {
++        id<MTLCommandBuffer> cb = [m->queue commandBuffer];
++        id<MTLBuffer> src = m->vram, tmp = nil;
++        if (src_host) {
++            src = [m->dev newBufferWithBytes:src_host length:src_len
++                                     options:MTLResourceStorageModeShared];
++            [src autorelease];
++        }
++        if (!src_host && src_off < dst_end && dst_off < src_end) {
++            /* overlapping VRAM ranges: copy through a temporary, rows packed */
++            tmp = [m->dev newBufferWithLength:(uint64_t)row_bytes * h
++                                      options:MTLResourceStorageModePrivate];
++            [tmp autorelease];
++            encode_copy(m, cb, src, src_off, src_pitch, tmp, 0, row_bytes, row_bytes, h);
++            encode_copy(m, cb, tmp, 0, row_bytes, m->vram, dst_off, dst_pitch, row_bytes, h);
++        } else {
++            encode_copy(m, cb, src, src_off, src_pitch, m->vram, dst_off, dst_pitch, row_bytes, h);
++        }
++        [cb commit];
++        [cb waitUntilCompleted];
++        if ([cb status] != MTLCommandBufferStatusCompleted) {
++            ret = -1;
++        }
++    }
++    return ret;
++}
++
++int r5xx_metal_fill(R5xxMetal *m, uint64_t dst_off, uint32_t dst_pitch, uint32_t w, uint32_t h,
++                    uint32_t bpp, uint32_t pixel)
++{
++    FillArgs a = { dst_off, dst_pitch, w, h, bpp, pixel };
++    int ret = 0;
++
++    if (!m || !w || !h || (bpp != 1 && bpp != 2 && bpp != 4) ||
++        dst_off + (uint64_t)dst_pitch * (h - 1) + (uint64_t)w * bpp > m->vram_size) {
++        return -1;
++    }
++    @autoreleasepool {
++        id<MTLCommandBuffer> cb = [m->queue commandBuffer];
++        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
++        [enc setComputePipelineState:m->fillpx];
++        [enc setBuffer:m->vram offset:0 atIndex:0];
++        [enc setBytes:&a length:sizeof(a) atIndex:1];
++        [enc dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
++        [enc endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        if ([cb status] != MTLCommandBufferStatusCompleted) {
++            ret = -1;
++        }
++    }
++    return ret;
++}
+diff --git a/hw/display/ati-r5xx-stub.c b/hw/display/ati-r5xx-stub.c
+new file mode 100644
+index 000000000..f31f0280f
+--- /dev/null
++++ b/hw/display/ati-r5xx-stub.c
+@@ -0,0 +1,1965 @@
++/*
++ * ATI R5xx device: a PCI device with an R5xx vendor/device ID, VRAM, an MMIO register file and
++ * the MM_INDEX/MM_DATA I/O window, a 2D engine (ati-r5xx-metal.m) and, when built with
++ * -Dr5xx_optics=, a 3D executor on Metal (Optics, r5xx_exec.h).  Register accesses can be logged
++ * (log=), the means by which the guest driver's bring-up sequence was observed.
++ *
++ *   -device ati-r5xx-stub[,device-id=0x71c0][,vram-mb=256][,log=FILE][,idle=on][,drain=off]
++ *
++ * Register file: reads return the last value written, except the few registers below when
++ * idle=on.  Offsets are from the Linux radeon headers (radeon_reg.h, r500_reg.h, rv515d.h).
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/units.h"
++#include <math.h>
++#include "qemu/timer.h"
++#include "qemu/notify.h"
++#include "qapi/error.h"
++#include "hw/pci/pci_device.h"
++#include "hw/pci/pcie.h"
++#include "hw/qdev-properties.h"
++#include "system/system.h"
++#include "ui/console.h"
++#include "ui/input.h"
++#ifdef CONFIG_DARWIN
++#include "ati-r5xx-metal.h"
++#else
++typedef struct R5xxMetal R5xxMetal;     /* no Metal: 2D/3D work is refused and counted */
++static inline int r5xx_metal_copy(R5xxMetal *m, const void *h, uint64_t l, uint64_t so,
++                                  uint32_t sp, uint64_t d, uint32_t dp, uint32_t r, uint32_t n)
++{
++    return -1;
++}
++static inline int r5xx_metal_fill(R5xxMetal *m, uint64_t d, uint32_t dp, uint32_t w, uint32_t h,
++                                  uint32_t bpp, uint32_t px)
++{
++    return -1;
++}
++#endif
++#ifdef CONFIG_R5XX_OPTICS
++#include "r5xx_exec.h"          /* Optics' draw decoder + Metal executor (liboptics-r5xx.a, -Dr5xx_optics=) */
++#include "exec/target_page.h"
++#endif
++#include "qom/object.h"
++
++#define TYPE_ATI_R5XX_STUB "ati-r5xx-stub"
++OBJECT_DECLARE_SIMPLE_TYPE(AtiR5xxStub, ATI_R5XX_STUB)
++
++#define MMIO_SIZE        (64 * KiB)
++#define IO_SIZE          256
++#define NREG             (MMIO_SIZE / 4)
++#define LOG_FIRST        16
++
++/* registers (byte offsets in BAR2) */
++#define MM_INDEX         0x0000
++#define MM_DATA          0x0004
++#define CLOCK_CNTL_INDEX 0x0008
++#define CLOCK_CNTL_DATA  0x000c
++#define MC_IND_INDEX     0x0070
++#define MC_IND_DATA      0x0074
++#define CONFIG_MEMSIZE   0x00f8
++#define CONFIG_APER_SIZE 0x0108
++#define PCIE_INDEX       0x0030
++#define PCIE_DATA        0x0034
++#define CP_RB_BASE       0x0700
++#define CP_RB_CNTL       0x0704
++#define CP_IB_BASE       0x0738
++#define CP_IB_BUFSZ      0x073c
++#define CP_RB_RPTR       0x0710
++#define CP_RB_WPTR       0x0714
++#define CP_RB_RPTR_ADDR  0x070c
++#define SCRATCH_UMSK     0x0770
++#define SCRATCH_ADDR     0x0774
++#define RBBM_STATUS      0x0e40
++#define SCRATCH_REG0     0x15e0
++#define IDLE_STATUS_1720 0x1720  /* bits 16/17 polled as "idle" by setupR520Pipes */
++
++/* 2D engine (QEMU hw/display/ati_regs.h names; semantics as ati.c / ati_2d.c for Radeon) */
++#define DST_OFFSET          0x1404
++#define DST_PITCH           0x1408
++#define SRC_PITCH_OFFSET    0x1428
++#define DST_PITCH_OFFSET    0x142c
++#define SRC_Y_X             0x1434
++#define DST_Y_X             0x1438
++#define DST_HEIGHT_WIDTH    0x143c
++#define DP_GUI_MASTER_CNTL  0x146c
++#define DP_BRUSH_FRGD_CLR   0x147c
++#define SRC_OFFSET          0x15ac
++#define SRC_PITCH           0x15b0
++#define DP_CNTL             0x16c0
++#define DEFAULT_PITCH_OFFSET 0x16e0
++#define SC_TOP_LEFT         0x16ec
++#define SC_BOTTOM_RIGHT     0x16f0
++#define DST_TILE            0x1700
++
++/* AVIVO display controller 1 (Linux avivod.h offsets) */
++#define D1CRTC_CONTROL                  0x6080
++#define D1GRPH_ENABLE                   0x6100
++#define D1GRPH_CONTROL                  0x6104
++#define D1GRPH_PRIMARY_SURFACE_ADDRESS  0x6110
++#define D1GRPH_PITCH                    0x6120
++#define D1GRPH_X_END                    0x6134
++#define D1GRPH_Y_END                    0x6138
++
++/*
++ * Cursor (ATIStubFB 0.0.2 hardware cursor): AVIVO D1CUR_* offsets for control, size, hot spot and update; the
++ * position and the image port are stub conventions (ATIStubFB.cpp header).
++ */
++#define D1CUR_CONTROL                   0x6400  /* bit 0: visible on this display */
++#define D1CUR_SIZE                      0x6410  /* (w - 1) << 16 | (h - 1) */
++#define D1CUR_POSITION                  0x6414  /* signed 16-bit x << 16 | y: image top-left */
++#define D1CUR_HOT_SPOT                  0x6418  /* hx << 16 | hy */
++#define D1CUR_UPDATE                    0x6424  /* image and size complete */
++#define CUR_IMG_INDEX                   0x7f00
++#define CUR_IMG_DATA                    0x7f04
++/*
++ * Display mode block (stub-defined, ATIStubFB 0.0.3).  The kext writes the mode it set (width, height, row bytes);
++ * the stub publishes the size the console's UI asks for (QemuUIInfo through GraphicHwOps.ui_info) with a serial
++ * that changes on every request, and the maximum (fb-width x fb-height, the power-on D1 mode whose pitch * height
++ * ATIRadeonX1000::set_display_mode_and_vram reserves, so a larger mode never overlaps the driver's VRAM).
++ */
++#define STUB_MODE_W                     0x7f10
++#define STUB_MODE_H                     0x7f14
++#define STUB_MODE_PITCH                 0x7f18
++#define STUB_PREF_W                     0x7f20
++#define STUB_PREF_H                     0x7f24
++#define STUB_PREF_SERIAL                0x7f28
++#define STUB_MAX_W                      0x7f30
++#define STUB_MAX_H                      0x7f34
++
++/* PCIE indirect registers (Linux radeon rv370 PCIE GART names) */
++#define PCIE_TX_GART_CNTL     0x10
++#define PCIE_TX_GART_BASE     0x13
++#define PCIE_TX_GART_START_LO 0x14
++#define PCIE_TX_GART_END_LO   0x16
++
++struct AtiR5xxStub {
++    PCIDevice parent_obj;
++
++    MemoryRegion vram;
++    MemoryRegion mmio;
++    MemoryRegion io;
++
++    uint8_t regs[MMIO_SIZE] QEMU_ALIGNED(8);   /* also read as uint32_t[] by the 3D executor */
++    uint32_t mc_ind[256];
++    uint32_t pll[64];
++    uint32_t pcie[256];
++    uint32_t mm_index;
++
++    /* minimal command processor */
++    uint32_t cp_rptr;           /* dwords */
++    uint64_t pm4_packets;
++    uint64_t pm4_nops;
++    uint64_t ib_count;
++    uint64_t pm4_t3[256];
++    FILE *pm4log;
++    unsigned gart_entries_logged;
++
++    uint32_t rcount[NREG];
++    uint32_t wcount[NREG];
++    uint64_t t0;
++
++    FILE *log;
++    uint32_t diag;              /* QOM "diag": R5D_* categories, read with one atomic load at each site */
++    QEMUTimer *summary_timer;
++    Notifier exit_notifier;
++
++    /* properties */
++    uint16_t dev_id;
++    uint8_t rev_id;
++    uint16_t sub_vendor;
++    uint16_t sub_id;
++    uint32_t vram_mb;
++    char *log_path;
++    bool idle;
++    bool drain;
++    bool bar64;
++
++    /* display-2 viewer: a 2D console showing VRAM at scanout_offset (ATIStubFB's mode) */
++    QemuConsole *con;
++    uint32_t scanout_offset;
++    uint32_t fb_width, fb_height, fb_pitch;
++    bool fb_invalidate;
++    uint32_t fb_cur_base, fb_cur_pitch, fb_cur_w, fb_cur_h;
++    uint64_t x3d_clears, x3d_clear_fail;   /* 3D_CLEAR_ZMASK/CMASK handed to the executor, refused */
++    uint32_t scan_pitch;        /* bytes: RB3D_COLORPITCH0 of the last 3D draw into the D1 surface (0: none since the mode write) */
++
++    /* Metal executor (docs/r5xx-executor-plan.md) */
++    R5xxMetal *mtl;
++    bool metal;
++
++    /* 2D engine state (offsets/pitches in bytes) and counters */
++    struct {
++        uint32_t src_off, src_pitch, src_tile, dst_off, dst_pitch, dst_tile;
++    } d2;
++    uint64_t blits, blits_refused, blits_verified, blits_mismatch, fills;
++    bool metal_test;        /* P0 check: Metal draws colour bars into the scanout */
++    uint32_t metal_test_tick;
++
++    /* hardware cursor and absolute pointer for the display-2 console */
++    uint32_t cur_img[64 * 64];
++    uint32_t cur_idx;
++    int cur_x, cur_y, cur_hx, cur_hy;
++    bool cur_on, cur_seen;
++    QemuInputHandlerState *cur_hs;
++    QEMUBH *cur_bh;
++    QEMUTimer *cur_timer;
++    int cur_tx, cur_ty;         /* absolute target from the console's UI, pixels */
++    int cur_ltx, cur_lty;       /* the last target steered to */
++    bool cur_target;
++    float cur_gx, cur_gy;       /* measured pointer motion per steered unit (guest acceleration) */
++    int cur_sdx, cur_sdy, cur_px0, cur_py0;   /* the step in flight and where the pointer was */
++    bool cur_step;
++    unsigned cur_steps;
++    uint64_t cur_moves;
++
++    /* 3D executor (P4): draw packets run on Metal through Optics (r5xx_exec.h) */
++    bool exec3d;
++    bool vga_class;
++    bool pm4_log;
++    bool d2_metal;
++    /*
++     * CP time slicing (BH path): a run stops at the first packet boundary after cp_deadline and continues in the next
++     * bottom half, with the indirect buffer in progress kept in ib_*.  Measured before: runs of 52-172 ms with the BQL
++     * held during glmark2, and the guest panicked twice on a stalled vCPU.
++     */
++    int64_t cp_deadline;
++    bool cp_yield, ib_active;
++    uint32_t ib_base, ib_pos, ib_len, ib_ring_pos, cp_pkt_start;   /* ring dword of the packet that started the IB */
++    uint64_t cp_slices, pkt_max_ns, x3d_deferred;
++    bool cp_deferred;
++    QEMUTimer *cp_retry;
++    uint32_t pkt_max_op;
++    uint64_t mat_max_ns, mat_max_start, mat_max_end;
++    uint64_t cp_runs, cp_max_ns, cp_slow;   /* CP runs, the longest (host ns, with the BQL held), runs over 50 ms */
++#ifdef CONFIG_R5XX_OPTICS
++    R5xxExec *x3d;
++    QEMUBH *x3d_bh;
++    uint32_t *x3d_payload;
++    bool x3d_synced;        /* CPU writes to VRAM handed to the executor in this CP run */
++    /*
++     * With the executor the CP runs in a main-loop bottom half, not in the vCPU's MMIO write: the dirty-log snapshot
++     * (memory_region_snapshot_and_clear_dirty -> memory_global_after_dirty_log_sync -> run_on_cpu on every vCPU)
++     * deadlocks against a vCPU in start_exclusive when called from vCPU context (observed: two vCPUs stopped, QEMU idle).
++     */
++    QEMUBH *cp_bh;
++    bool cp_pending;
++    uint64_t x3d_draws[3], x3d_too_long, x3d_busy_writes, x3d_mat_fail, x3d_dirty_runs;
++    unsigned x3d_logged;
++#endif
++};
++
++static bool want_log(uint32_t n)
++{
++    /* the first LOG_FIRST accesses of each register, then every power of two */
++    return n <= LOG_FIRST || !(n & (n - 1));
++}
++
++/*
++ * diag categories (QOM "diag": "regtrace,2d", "all", "all,-dirty", "none"; command line or qom-set), written to the
++ * device log.  They replace the environment variables OPTICS_REG_TRACE, R5XX_2D_LOG_ALL and R5XX_DIRTY_LOG
++ * (2026-11-13); off, each site reads one atomic.  With the Optics executor the categories after "dirty" are its
++ * log switches (r5xx/optics/options.c, the OPTICS_*_LOG / *_TRACE / *_DUMP variables until 2026-11-13); they print
++ * to stderr (the boot log) as before.
++ */
++enum {
++    R5D_REGTRACE = 1u << 0,     /* writes of the AOS / CB state (0x20c0-0x20dc, 0x4e28, 0x4e38), MMIO and CP */
++    R5D_2D = 1u << 1,           /* every 2D copy, fill and refusal (d2_log stops after 32) */
++    R5D_DIRTY = 1u << 2,        /* every dirty VRAM run found before a 3D draw (x3d_cpu_writes) */
++};
++static const char *const r5d_names[] = {
++    "regtrace", "2d", "dirty",
++#ifdef CONFIG_R5XX_OPTICS
++    "trace", "refuse", "state", "blend", "border", "surface", "tex", "dxt", "rate", "hitch", "passes", "eval",
++#endif
++};
++#define R5D_NLOCAL 3    /* the device's own categories; the rest are Optics' (options.c, scope R5XX_OPT_DIAG) */
++
++static inline bool r5d_on(AtiR5xxStub *s, uint32_t cat)
++{
++    return (qatomic_read(&s->diag) & cat) && s->log;
++}
++
++static char *r5d_get(Object *obj, Error **errp)
++{
++    uint32_t d = qatomic_read(&ATI_R5XX_STUB(obj)->diag);
++    GString *g = g_string_new(NULL);
++    for (size_t i = 0; i < ARRAY_SIZE(r5d_names); i++) {
++        if (d & (1u << i)) {
++            g_string_append_printf(g, "%s%s", g->len ? "," : "", r5d_names[i]);
++        }
++    }
++    return g_string_free(g, false);
++}
++
++static void r5d_set(Object *obj, const char *value, Error **errp)
++{
++    AtiR5xxStub *s = ATI_R5XX_STUB(obj);
++    uint32_t on = 0, off = 0;
++    g_auto(GStrv) items = g_strsplit(value ? value : "", ",", -1);
++
++    for (char **it = items; *it; it++) {
++        char *w = g_strstrip(*it);
++        size_t len = strlen(w);
++        if (len >= 2 && (*w == '"' || *w == '\'') && w[len - 1] == *w) {
++            w[len - 1] = 0;     /* HMP passes quotes through */
++            w++;
++        }
++        bool neg = *w == '-';
++        uint32_t bit = 0;
++        w += neg;
++        if (!*w || !strcmp(w, "none") || !strcmp(w, "0")) {
++            continue;
++        }
++        if (!strcmp(w, "all")) {
++            bit = (1u << ARRAY_SIZE(r5d_names)) - 1;
++        }
++        for (size_t i = 0; i < ARRAY_SIZE(r5d_names) && !bit; i++) {
++            bit = !strcmp(w, r5d_names[i]) ? 1u << i : 0;
++        }
++        if (!bit) {
++            g_autoptr(GString) known = g_string_new(NULL);
++            for (size_t i = 0; i < ARRAY_SIZE(r5d_names); i++) {
++                g_string_append_printf(known, "%s, ", r5d_names[i]);
++            }
++            error_setg(errp, "diag: unknown category '%s' (%sall, none)", w, known->str);
++            return;
++        }
++        *(neg ? &off : &on) |= bit;
++    }
++    qatomic_set(&s->diag, on & ~off);
++#ifdef CONFIG_R5XX_OPTICS
++    {
++        g_autoptr(GString) spec = g_string_new(NULL);
++        char err[200];
++        for (size_t i = R5D_NLOCAL; i < ARRAY_SIZE(r5d_names); i++) {
++            g_string_append_printf(spec, "%s%s=%u", spec->len ? "," : "", r5d_names[i], (on & ~off) >> i & 1);
++        }
++        if (r5xx_optics_set(spec->str, R5XX_OPT_DIAG, err, sizeof err)) {
++            error_setg(errp, "diag: %s", err);
++        }
++    }
++#endif
++    if (s->log) {
++        g_autofree char *t = r5d_get(obj, NULL);
++        fprintf(s->log, "# diag %s\n", *t ? t : "(none)");
++        fflush(s->log);
++    }
++}
++
++#ifdef CONFIG_R5XX_OPTICS
++/*
++ * QOM "optics": the Optics executor's switches, dump directories and probe parameters ("name=value,…"; the OPTICS_*
++ * environment variables until 2026-11-13, r5xx/optics/options.c).  qom-get lists every one with the value in
++ * effect; unknown names are refused; options read at executor creation are refused once it exists.
++ */
++static char *r5o_get(Object *obj, Error **errp)
++{
++    size_t n = r5xx_optics_get(R5XX_OPT_R5XX, NULL, 0);
++    char *b = g_malloc(n + 1);
++    r5xx_optics_get(R5XX_OPT_R5XX, b, n + 1);
++    return b;
++}
++
++static void r5o_set(Object *obj, const char *value, Error **errp)
++{
++    AtiR5xxStub *s = ATI_R5XX_STUB(obj);
++    char err[200];
++
++    if (r5xx_optics_set(value, R5XX_OPT_R5XX, err, sizeof err)) {
++        error_setg(errp, "optics: %s", err);
++        return;
++    }
++    if (s->log) {
++        fprintf(s->log, "# optics %s\n", value);
++        fflush(s->log);
++    }
++}
++#endif
++
++static void stub_log(AtiR5xxStub *s, char dir, hwaddr off, uint64_t val, unsigned size,
++                     uint32_t n, const char *via)
++{
++    if (!s->log || !want_log(n)) {
++        return;
++    }
++    double t = (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->t0) / 1e9;
++    fprintf(s->log, "%12.6f %c %04" HWADDR_PRIx " %0*" PRIx64 " /%u #%u%s\n", t, dir, off,
++            size * 2, val, size, n, via);
++    fflush(s->log);
++}
++
++static uint64_t reg_read(AtiR5xxStub *s, hwaddr off, unsigned size, const char *via)
++{
++    uint64_t val;
++
++    if (off + size > MMIO_SIZE) {
++        return 0;
++    }
++    val = ldn_le_p(&s->regs[off], size);
++
++    /*
++     * Indirect PLL registers.  ATIRadeonX1000::start reads PLL 0x34 (index written as
++     * (old & 0x40) | 0x34) and takes the chip ID from bits 15:0 and the revision from
++     * bits 27:24; an unknown ID leaves the chip-family flags clear and startupPCIeGART
++     * returns without allocating the GART table.
++     */
++    if ((off & ~3) == CLOCK_CNTL_DATA && size == 4) {
++        unsigned idx = ldl_le_p(&s->regs[CLOCK_CNTL_INDEX]) & 0x3f;
++        val = s->pll[idx];
++    }
++    if ((off & ~3) == PCIE_DATA && size == 4) {
++        val = s->pcie[ldl_le_p(&s->regs[PCIE_INDEX]) & 0xff];
++    }
++    if ((off & ~3) == CP_RB_RPTR) {
++        val = s->cp_rptr;
++    }
++
++    if (s->idle) {
++        switch (off & ~3) {
++        case RBBM_STATUS:
++            val = 0x7f;             /* CMDFIFO_AVAIL = 127, GUI_ACTIVE = 0 */
++#ifdef CONFIG_R5XX_OPTICS
++            if (s->cp_pending) {
++                val |= 0x80000000u; /* GUI_ACTIVE while a CP run waits for its bottom half */
++            }
++#endif
++            break;
++        case IDLE_STATUS_1720:
++            /*
++             * ATIRadeonX1000::setupR520Pipes waits for RBBM_STATUS bit 31 clear,
++             * 0x1720 bit 16 set, RBBM_STATUS & 0x60000 clear, 0x1720 bit 17 set,
++             * RBBM_STATUS & 0x380000 clear, before writing the pipe config to 0x4018.
++             */
++            val |= 0x30000;
++            break;
++        case CONFIG_MEMSIZE:
++        case CONFIG_APER_SIZE:
++            val = (uint64_t)s->vram_mb * MiB;
++            break;
++        case MC_IND_DATA:
++            val = s->mc_ind[ldl_le_p(&s->regs[MC_IND_INDEX]) & 0xff];
++            break;
++        }
++    }
++    uint32_t n = ++s->rcount[off / 4];
++    stub_log(s, 'R', off, val, size, n, via);
++    return val;
++}
++
++static void cp_run(AtiR5xxStub *s, uint32_t wptr);
++static void ib_run(AtiR5xxStub *s);
++static void d2_write(AtiR5xxStub *s, uint32_t reg, uint32_t val);
++
++/*
++ * Absolute pointer on the display-2 console.  macOS maps an absolute (tablet) device to one screen only
++ * (IOHIDSystem::_scaleLocationToCurrentScreen, IOHIDFamily-315: "until we provide tablets with a way to switch
++ * screens"), so the console's UI (VNC bound with display=<id>) gets this ABS-only handler; it steers a relative
++ * mouse bound to the same console (-device usb-mouse,display=<id>) toward the absolute position, closed loop on the
++ * cursor position ATIStubFB reports.  Half the remaining error per step (at most 64 pixels) keeps the guest's
++ * pointer acceleration from oscillating; without a position report (pointer on another display) the step heads
++ * right and up, onto display 2 from display 1.
++ */
++#define CUR_MAX_STEPS 48
++
++static void cur_steer(AtiR5xxStub *s)
++{
++    int dx, dy;
++
++    if (!s->cur_target || s->cur_steps >= CUR_MAX_STEPS) {
++        return;
++    }
++    if (s->cur_seen) {
++        int ex = s->cur_tx - (s->cur_x + s->cur_hx), ey = s->cur_ty - (s->cur_y + s->cur_hy);
++        if (abs(ex) <= 1 && abs(ey) <= 1) {     /* dead band: a click in place sends no motion (no drag) */
++            s->cur_target = false;
++            return;
++        }
++        /* the step that lands on the target at the measured gain, at most 64 units */
++        dx = (int)lroundf(ex / s->cur_gx);
++        dy = (int)lroundf(ey / s->cur_gy);
++        if (!dx && abs(ex) > 1) {
++            dx = ex > 0 ? 1 : -1;
++        }
++        if (!dy && abs(ey) > 1) {
++            dy = ey > 0 ? 1 : -1;
++        }
++        if (abs(ex) <= 1) {
++            dx = 0;
++        }
++        if (abs(ey) <= 1) {
++            dy = 0;
++        }
++        dx = MAX(-64, MIN(64, dx));
++        dy = MAX(-64, MIN(64, dy));
++        s->cur_step = true;
++        s->cur_sdx = dx;
++        s->cur_sdy = dy;
++        s->cur_px0 = s->cur_x;
++        s->cur_py0 = s->cur_y;
++    } else {
++        dx = 64;
++        dy = -64;
++    }
++    s->cur_seen = false;            /* the next report says where this step landed */
++    s->cur_steps++;
++    s->cur_moves++;
++    qemu_input_queue_rel(s->con, INPUT_AXIS_X, dx);
++    qemu_input_queue_rel(s->con, INPUT_AXIS_Y, dy);
++    qemu_input_event_sync();
++    timer_mod(s->cur_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 40);
++}
++
++static void cur_bh_cb(void *opaque)
++{
++    cur_steer(opaque);
++}
++
++static void cur_timer_cb(void *opaque)      /* no position report after a step: the pointer is elsewhere */
++{
++    cur_steer(opaque);
++}
++
++static void cur_input_event(DeviceState *dev, QemuConsole *src, InputEvent *evt)
++{
++    AtiR5xxStub *s = ATI_R5XX_STUB(dev);
++    InputMoveEvent *m;
++    int w = s->fb_cur_w ? s->fb_cur_w : s->fb_width, h = s->fb_cur_h ? s->fb_cur_h : s->fb_height;
++
++    if (evt->type != INPUT_EVENT_KIND_ABS) {
++        return;
++    }
++    m = evt->u.abs.data;
++    if (m->axis == INPUT_AXIS_X) {
++        s->cur_tx = qemu_input_scale_axis(m->value, INPUT_EVENT_ABS_MIN, INPUT_EVENT_ABS_MAX, 0, w);
++    } else if (m->axis == INPUT_AXIS_Y) {
++        s->cur_ty = qemu_input_scale_axis(m->value, INPUT_EVENT_ABS_MIN, INPUT_EVENT_ABS_MAX, 0, h);
++    }
++}
++
++static void cur_input_sync(DeviceState *dev)
++{
++    AtiR5xxStub *s = ATI_R5XX_STUB(dev);
++
++    if (s->cur_tx == s->cur_ltx && s->cur_ty == s->cur_lty) {
++        return;                     /* same position (a button event): no new steering, no drag */
++    }
++    s->cur_ltx = s->cur_tx;
++    s->cur_lty = s->cur_ty;
++    s->cur_target = true;
++    s->cur_steps = 0;
++    s->cur_seen = s->cur_on;
++    qemu_bh_schedule(s->cur_bh);    /* not from inside the input layer's sync loop */
++}
++
++static const QemuInputHandler cur_input_handler = {
++    .name  = "ati-r5xx-stub absolute pointer (steers a relative mouse)",
++    .mask  = INPUT_EVENT_MASK_ABS,
++    .event = cur_input_event,
++    .sync  = cur_input_sync,
++};
++
++static void cur_write(AtiR5xxStub *s, uint32_t reg, uint32_t val)
++{
++    switch (reg) {
++    case CUR_IMG_INDEX:
++        s->cur_idx = val;
++        break;
++    case CUR_IMG_DATA:
++        s->cur_img[s->cur_idx++ % (64 * 64)] = val;
++        break;
++    case D1CUR_UPDATE: {
++        uint32_t sz = ldl_le_p(&s->regs[D1CUR_SIZE]), hs = ldl_le_p(&s->regs[D1CUR_HOT_SPOT]);
++        unsigned w = (sz >> 16 & 0x3f) + 1, h = (sz & 0x3f) + 1;
++        QEMUCursor *c;
++        if (!s->con) {
++            break;
++        }
++        c = cursor_alloc(w, h);
++        s->cur_hx = hs >> 16 & 0x3f;
++        s->cur_hy = hs & 0x3f;
++        c->hot_x = s->cur_hx;
++        c->hot_y = s->cur_hy;
++        memcpy(c->data, s->cur_img, (size_t)w * h * 4);
++        dpy_cursor_define(s->con, c);
++        cursor_unref(c);
++        break;
++    }
++    case D1CUR_POSITION:
++        s->cur_x = (int16_t)(val >> 16);
++        s->cur_y = (int16_t)val;
++        if (s->cur_step && s->cur_on) {   /* gain of the guest's pointer path for the step in flight */
++            s->cur_step = false;
++            if (abs(s->cur_sdx) >= 2) {
++                float g = (float)(s->cur_x - s->cur_px0) / s->cur_sdx;
++                if (g > 0.2f && g < 5.0f) {
++                    s->cur_gx = 0.5f * s->cur_gx + 0.5f * g;
++                }
++            }
++            if (abs(s->cur_sdy) >= 2) {
++                float g = (float)(s->cur_y - s->cur_py0) / s->cur_sdy;
++                if (g > 0.2f && g < 5.0f) {
++                    s->cur_gy = 0.5f * s->cur_gy + 0.5f * g;
++                }
++            }
++        }
++        s->cur_seen = s->cur_on;
++        if (s->con) {
++            dpy_mouse_set(s->con, s->cur_x + s->cur_hx, s->cur_y + s->cur_hy, s->cur_on);
++        }
++        if (s->cur_target && s->cur_on) {
++            qemu_bh_schedule(s->cur_bh);
++        }
++        break;
++    case D1CUR_CONTROL:
++        s->cur_on = val & 1;
++        s->cur_seen = s->cur_on;
++        break;
++    }
++}
++
++static void reg_write(AtiR5xxStub *s, hwaddr off, uint64_t val, unsigned size,
++                      const char *via)
++{
++    if (off + size > MMIO_SIZE) {
++        return;
++    }
++    uint32_t n = ++s->wcount[off / 4];
++    stub_log(s, 'W', off, val, size, n, via);
++    if (r5d_on(s, R5D_REGTRACE) && ((off >= 0x20c0 && off <= 0x20dc) || off == 0x4e28 || off == 0x4e38)) {
++        fprintf(s->log, "regtrace W %#06x = %#010x (%s)\n", (unsigned)off, (uint32_t)val, via);
++    }
++
++    if ((off & ~3) == MC_IND_DATA) {
++        s->mc_ind[ldl_le_p(&s->regs[MC_IND_INDEX]) & 0xff] = val;
++    }
++    if ((off & ~3) == CLOCK_CNTL_DATA && size == 4) {
++        unsigned idx = ldl_le_p(&s->regs[CLOCK_CNTL_INDEX]) & 0x3f;
++        if (idx != 0x34) {          /* the chip ID register is read-only */
++            s->pll[idx] = val;
++        }
++    }
++    if ((off & ~3) == PCIE_DATA && size == 4) {
++        s->pcie[ldl_le_p(&s->regs[PCIE_INDEX]) & 0xff] = val;
++    }
++    stn_le_p(&s->regs[off], size, val);
++    if (size == 4 && !(off & 3)) {
++        d2_write(s, off, val);
++        cur_write(s, off, val);
++#ifdef CONFIG_R5XX_OPTICS
++        if (s->x3d) {
++            r5xx_exec_reg(s->x3d, off, val);
++        }
++#endif
++    }
++    if ((off & ~3) == STUB_MODE_W) {
++        s->scan_pitch = 0;          /* a new mode: wait for the compositor's next scanout draw */
++    }
++    if ((off & ~3) == CP_RB_BASE) {
++        s->cp_rptr = 0;             /* ring (re)initialised */
++    }
++    if ((off & ~3) == CP_RB_WPTR && s->drain) {
++#ifdef CONFIG_R5XX_OPTICS
++        if (s->cp_bh) {
++            s->cp_pending = true;
++            qemu_bh_schedule(s->cp_bh);
++            return;
++        }
++#endif
++        cp_run(s, ldl_le_p(&s->regs[CP_RB_WPTR]));
++    }
++}
++
++/*
++ * PCIe GART: GPU address -> guest physical.  Table at PCIE GART_BASE, one 32-bit entry per
++ * 4 KiB page from GART_START_LO; entry format as Linux rv370_pcie_gart_set_page writes it:
++ * bits 23:4 = phys 31:12, bits 31:24 = phys 39:32, low bits flags (0xc = read|write).
++ * The first translation logs the raw entry so the format can be checked against the guest.
++ */
++static bool gart_xlate(AtiR5xxStub *s, uint32_t gpu, uint64_t *phys)
++{
++    uint32_t start = s->pcie[PCIE_TX_GART_START_LO], end = s->pcie[PCIE_TX_GART_END_LO];
++    uint64_t table = s->pcie[PCIE_TX_GART_BASE];
++    uint32_t e;
++
++    if (!(s->pcie[PCIE_TX_GART_CNTL] & 1) || gpu < start || gpu > end) {
++        return false;
++    }
++    /*
++     * ATIRadeonX1000::startupPCIeGART maps the table into VRAM (this+0x2d20, a mapping of the
++     * VRAM descriptor) and writes its VRAM offset to GART_BASE: 0x0ff80000 = 256 MiB - 512 KiB.
++     * Read it from BAR0's RAM when it falls inside VRAM, else from guest memory.
++     */
++    uint64_t eoff = table + ((gpu - start) >> 12) * 4;
++    if (eoff + 4 <= memory_region_size(&s->vram)) {
++        e = ldl_le_p((uint8_t *)memory_region_get_ram_ptr(&s->vram) + eoff);
++    } else if (pci_dma_read(PCI_DEVICE(s), eoff, &e, 4) == MEMTX_OK) {
++        e = le32_to_cpu(e);
++    } else {
++        return false;
++    }
++    *phys = ((uint64_t)(e & 0x00fffff0) << 8) | ((uint64_t)(e >> 24) << 32) | (gpu & 0xfff);
++    if (s->gart_entries_logged < 4 && s->pm4log) {
++        fprintf(s->pm4log, "# gart gpu 0x%08x -> entry 0x%08x -> phys 0x%" PRIx64 "\n",
++                gpu, e, *phys);
++        s->gart_entries_logged++;
++    }
++    return true;
++}
++
++static uint32_t ring_dword(AtiR5xxStub *s, uint32_t base, uint32_t idx, bool *ok)
++{
++    uint64_t phys;
++    uint32_t d = 0;
++
++    if (!gart_xlate(s, base + idx * 4, &phys) ||
++        pci_dma_read(PCI_DEVICE(s), phys, &d, 4) != MEMTX_OK) {
++        *ok = false;
++        return 0;
++    }
++    return le32_to_cpu(d);
++}
++
++static uint32_t cp_exec(AtiR5xxStub *s, uint32_t base, uint32_t r, uint32_t end,
++                        uint32_t mask, unsigned depth, bool *ok);
++
++/* GPU address -> bytes: VRAM (MC_FB_LOCATION puts it at 0) or GART pages in guest RAM */
++static bool gpu_read(AtiR5xxStub *s, uint64_t gpu, void *buf, size_t len)
++{
++    uint8_t *out = buf;
++    uint64_t vsize = memory_region_size(&s->vram);
++
++    while (len) {
++        size_t n;
++        if (gpu < vsize) {
++            n = MIN(len, vsize - gpu);
++            memcpy(out, (uint8_t *)memory_region_get_ram_ptr(&s->vram) + gpu, n);
++        } else {
++            uint64_t phys;
++            n = MIN(len, 4096 - (gpu & 0xfff));
++            if (gpu > UINT32_MAX || !gart_xlate(s, gpu, &phys) ||
++                pci_dma_read(PCI_DEVICE(s), phys, out, n) != MEMTX_OK) {
++                return false;
++            }
++        }
++        out += n;
++        gpu += n;
++        len -= n;
++    }
++    return true;
++}
++
++static void d2_log(AtiR5xxStub *s, const char *fmt, ...) G_GNUC_PRINTF(2, 3);
++static void d2_log(AtiR5xxStub *s, const char *fmt, ...)
++{
++    va_list ap;
++    if (!s->log || s->blits + s->fills + s->blits_refused > 32) {
++        return;
++    }
++    va_start(ap, fmt);
++    fputs("# 2d: ", s->log);
++    vfprintf(s->log, fmt, ap);
++    fputc('\n', s->log);
++    va_end(ap);
++    fflush(s->log);
++}
++
++/* one blit, started by a DST_HEIGHT_WIDTH write (ati_2d.c ati_2d_blt semantics) */
++/*
++ * 3D executor coherence (P4).  VRAM is shared: the 2D engine and the display use it directly, the executor keeps
++ * GPU-owned copies of render targets and decoded textures.  Before the 2D engine or the display touches a range the
++ * executor writes its results back (materialize); after the 2D engine or the CPU wrote a range, cached GPU copies of
++ * it are invalidated.  CPU writes are found with dirty logging on BAR0 (DIRTY_MEMORY_VGA), once per CP run; CPU reads
++ * of GPU-owned VRAM are not trapped.
++ */
++static void x3d_access(AtiR5xxStub *s, uint64_t start, uint64_t end, int write)
++{
++#ifdef CONFIG_R5XX_OPTICS
++    int64_t t = get_clock_realtime();
++    if (s->x3d && end > start && r5xx_exec_materialize(s->x3d, start, end, write)) {
++        s->x3d_mat_fail++;
++    }
++    t = get_clock_realtime() - t;
++    if ((uint64_t)t > s->mat_max_ns) {          /* the longest GPU write-back/invalidation the 2D engine or viewer waited for */
++        s->mat_max_ns = t;
++        s->mat_max_start = start;
++        s->mat_max_end = end;
++    }
++#endif
++}
++
++static void x3d_written(AtiR5xxStub *s, uint64_t start, uint64_t end)
++{
++#ifdef CONFIG_R5XX_OPTICS
++    if (end > start && start < 0x620000 && end > 0x610000) {   /* ramp-range watch: who writes it */
++        fprintf(stderr, "RAMPW x3d_written 0x%08llx..0x%08llx\n", (unsigned long long)start,
++                (unsigned long long)end);
++    }
++    if (s->x3d && end > start && r5xx_exec_vram_written(s->x3d, start, end - start)) {
++        s->x3d_busy_writes++;
++    }
++#endif
++}
++
++#ifdef CONFIG_R5XX_OPTICS
++static void x3d_cpu_writes(AtiR5xxStub *s)
++{
++    uint64_t size = memory_region_size(&s->vram), page = qemu_target_page_size(), run = 0, len = 0;
++    DirtyBitmapSnapshot *snap = memory_region_snapshot_and_clear_dirty(&s->vram, 0, size, DIRTY_MEMORY_VGA);
++
++    for (uint64_t a = 0; a < size; a += page) {
++        if (memory_region_snapshot_get_dirty(&s->vram, snap, a, page)) {
++            if (!len) {
++                run = a;
++            }
++            len += page;
++        } else if (len) {
++            if (r5d_on(s, R5D_DIRTY)) {
++                fprintf(s->log, "r5xx-dirty: 0x%" PRIx64 "-0x%" PRIx64 "\n", run, run + len);
++            }
++            x3d_written(s, run, run + len);
++            s->x3d_dirty_runs++;
++            len = 0;
++        }
++    }
++    if (len) {
++        if (r5d_on(s, R5D_DIRTY)) {
++            fprintf(s->log, "r5xx-dirty: 0x%" PRIx64 "-0x%" PRIx64 "\n", run, run + len);
++        }
++        x3d_written(s, run, run + len);
++        s->x3d_dirty_runs++;
++    }
++    g_free(snap);
++}
++
++/* type-3 3D_DRAW_VBUF_2 / IMMD_2 / INDX_2: the packet's cnt payload dwords after the header at r */
++static void x3d_draw(AtiR5xxStub *s, uint32_t base, uint32_t r, uint32_t cnt, uint32_t mask,
++                     uint8_t op, bool *ok)
++{
++    const char *why = "";
++    int res;
++
++    if (cnt > 65536) {
++        s->x3d_too_long++;
++        return;
++    }
++    for (uint32_t n = 0; n < cnt && *ok; n++) {
++        s->x3d_payload[n] = ring_dword(s, base, (r + 1 + n) & mask, ok);
++    }
++    if (!*ok) {
++        return;
++    }
++    if (!s->x3d_synced) {
++        x3d_cpu_writes(s);
++        s->x3d_synced = true;
++    }
++    {
++        /* the compositor's real scanout pitch: ATIRadeonX1000 picks it, not ATIStubFB's bytesPerRow (run 7: 1024 px vs 7680 B) */
++        uint32_t cb = ldl_le_p(&s->regs[0x4e28]) & ~31u, cp = ldl_le_p(&s->regs[0x4e38]) & 0x3ffe;
++        if (cb == ldl_le_p(&s->regs[D1GRPH_PRIMARY_SURFACE_ADDRESS]) && cp && cp * 4 != s->scan_pitch) {
++            s->scan_pitch = cp * 4;
++            if (s->log) {
++                fprintf(s->log, "# viewer: 3D draw into the scanout, pitch %u\n", cp * 4);
++            }
++        }
++    }
++    res = r5xx_exec_draw(s->x3d, op, s->x3d_payload, cnt, &why);
++    if (res == R5XX_EXEC_BUSY) {
++        s->cp_yield = true;         /* this packet again after the compile (x3d_bh_cb) */
++        s->cp_deferred = true;
++        s->x3d_deferred++;
++        return;
++    }
++    s->x3d_draws[res < 3 ? res : 2]++;
++    if (res != R5XX_EXEC_DONE && s->x3d_logged < 32 && s->log) {
++        s->x3d_logged++;
++        fprintf(s->log, "# 3d: draw op %02x %s: %s\n", op,
++                res == R5XX_EXEC_FAILED ? "FAILED" : "refused", why ? why : "");
++        fflush(s->log);
++    }
++}
++
++static void cp_bh_cb(void *opaque)
++{
++    AtiR5xxStub *s = opaque;
++
++    s->cp_pending = false;
++    s->cp_deadline = get_clock_realtime() + 8 * 1000000LL;   /* 8 ms of the BQL per slice */
++    cp_run(s, ldl_le_p(&s->regs[CP_RB_WPTR]));
++    s->cp_deadline = 0;
++    if (s->cp_yield) {
++        s->cp_yield = false;
++        s->cp_slices++;
++        s->cp_pending = true;       /* RBBM_STATUS stays busy */
++        if (s->cp_deferred) {
++            timer_mod(s->cp_retry, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 5);
++        } else {
++            qemu_bh_schedule(s->cp_bh);
++        }
++    }
++}
++
++static void x3d_bh_cb(void *opaque)
++{
++    AtiR5xxStub *s = opaque;
++
++    if (s->x3d) {
++        r5xx_exec_poll(s->x3d);
++    }
++    if (s->cp_deferred && s->cp_bh) {   /* a compile finished (or a completion): retry the deferred draw */
++        s->cp_deferred = false;
++        s->cp_pending = true;
++        qemu_bh_schedule(s->cp_bh);
++    }
++}
++
++static void cp_retry_cb(void *opaque)   /* fallback: retry a deferred draw every 5 ms without a wake */
++{
++    AtiR5xxStub *s = opaque;
++
++    if (s->cp_deferred && s->cp_bh) {
++        s->cp_deferred = false;
++        s->cp_pending = true;
++        qemu_bh_schedule(s->cp_bh);
++    }
++}
++
++static void x3d_wake(void *opaque)      /* Metal completion threads */
++{
++    AtiR5xxStub *s = opaque;
++
++    qemu_bh_schedule(s->x3d_bh);
++}
++
++static int x3d_gart_rw(AtiR5xxStub *s, uint64_t gpu, void *buf, size_t n, bool write)
++{
++    uint64_t phys;
++
++    if (gpu > UINT32_MAX || (gpu & 0xfff) + n > 4096 || !gart_xlate(s, gpu, &phys)) {
++        return 0;
++    }
++    return (write ? pci_dma_write(PCI_DEVICE(s), phys, buf, n)
++                  : pci_dma_read(PCI_DEVICE(s), phys, buf, n)) == MEMTX_OK;
++}
++
++static int x3d_gart_read(void *opaque, uint64_t gpu, void *buf, size_t n)
++{
++    return x3d_gart_rw(opaque, gpu, buf, n, false);
++}
++
++static int x3d_gart_write(void *opaque, uint64_t gpu, const void *buf, size_t n)
++{
++    return x3d_gart_rw(opaque, gpu, (void *)buf, n, true);
++}
++#endif
++
++/* 2D on the CPU: rows of row_bytes from src (pitch spitch) to VRAM dst (pitch dpitch); overlapping VRAM copies in the
++ * order that reads every source row before it is overwritten */
++static void d2_cpu_copy(AtiR5xxStub *s, const uint8_t *src, uint32_t spitch, uint64_t dst, uint32_t dpitch,
++                        uint32_t row, uint32_t h)
++{
++    uint8_t *v = memory_region_get_ram_ptr(&s->vram);
++    bool up = src < v + dst;            /* destination after the source: last row first */
++    for (uint32_t i = 0; i < h; i++) {
++        uint32_t y = up ? h - 1 - i : i;
++        memmove(v + dst + (uint64_t)y * dpitch, src + (uint64_t)y * spitch, row);
++    }
++}
++
++static void d2_cpu_fill(AtiR5xxStub *s, uint64_t dst, uint32_t dpitch, uint32_t w, uint32_t h, uint32_t bpp,
++                        uint32_t px)
++{
++    uint8_t *v = memory_region_get_ram_ptr(&s->vram);
++    for (uint32_t y = 0; y < h; y++) {
++        uint8_t *p = v + dst + (uint64_t)y * dpitch;
++        for (uint32_t x = 0; x < w; x++) {
++            if (bpp == 4) {
++                stl_le_p(p + 4 * x, px);
++            } else if (bpp == 2) {
++                stw_le_p(p + 2 * x, px);
++            } else {
++                p[x] = px;
++            }
++        }
++    }
++}
++
++static void d2_blit(AtiR5xxStub *s)
++{
++    uint32_t master = ldl_le_p(&s->regs[DP_GUI_MASTER_CNTL]);
++    uint32_t rop = (master >> 16) & 0xff, dt = (master >> 8) & 0xf;
++    uint32_t cntl = ldl_le_p(&s->regs[DP_CNTL]);
++    uint32_t hw = ldl_le_p(&s->regs[DST_HEIGHT_WIDTH]);
++    uint32_t w = hw & 0x3fff, h = (hw >> 16) & 0x3fff;
++    uint32_t dyx = ldl_le_p(&s->regs[DST_Y_X]), syx = ldl_le_p(&s->regs[SRC_Y_X]);
++    int64_t dx = dyx & 0x3fff, dy = (dyx >> 16) & 0x3fff;
++    int64_t sx = syx & 0x3fff, sy = (syx >> 16) & 0x3fff;
++    uint32_t bpp = dt == 2 ? 1 : (dt == 3 || dt == 4) ? 2 : dt == 6 ? 4 : 0;
++    uint32_t dpo = ldl_le_p(&s->regs[DEFAULT_PITCH_OFFSET]);
++    uint64_t doff = (master & 2) ? s->d2.dst_off : (uint64_t)(dpo & 0x3fffff) << 10;
++    uint32_t dpitch = (master & 2) ? s->d2.dst_pitch : (dpo & 0x3fc00000) >> 16;
++    uint64_t soff = (master & 1) ? s->d2.src_off : (uint64_t)(dpo & 0x3fffff) << 10;
++    uint32_t spitch = (master & 1) ? s->d2.src_pitch : (dpo & 0x3fc00000) >> 16;
++    const char *why = NULL;
++
++    if (!(cntl & 1)) {          /* right to left: x is the right edge */
++        dx = dx + 1 - w;
++        sx = sx + 1 - w;
++    }
++    if (!(cntl & 2)) {          /* bottom to top: y is the bottom edge */
++        dy = dy + 1 - h;
++        sy = sy + 1 - h;
++    }
++    if (master & 8) {           /* GMC_DST_CLIPPING: SC_TOP_LEFT .. SC_BOTTOM_RIGHT (exclusive) */
++        uint32_t tl = ldl_le_p(&s->regs[SC_TOP_LEFT]), br = ldl_le_p(&s->regs[SC_BOTTOM_RIGHT]);
++        int64_t cx0 = tl & 0x3fff, cy0 = (tl >> 16) & 0x3fff;
++        int64_t cx1 = br & 0x3fff, cy1 = (br >> 16) & 0x3fff;
++        int64_t x0 = MAX(dx, cx0), y0 = MAX(dy, cy0);
++        int64_t x1 = MIN(dx + (int64_t)w, cx1), y1 = MIN(dy + (int64_t)h, cy1);
++        if (x1 <= x0 || y1 <= y0) {
++            return;             /* fully clipped */
++        }
++        sx += x0 - dx;
++        sy += y0 - dy;
++        dx = x0;
++        dy = y0;
++        w = x1 - x0;
++        h = y1 - y0;
++    }
++    if (!bpp) {
++        why = "datatype";
++    } else if (!w || !h || dx < 0 || dy < 0 || !dpitch) {
++        why = "geometry";
++    } else if (s->d2_metal && !s->mtl) {
++        why = "no Metal";
++    }
++    uint64_t dst = doff + (uint64_t)dy * dpitch + (uint64_t)dx * bpp;
++    uint32_t row = w * bpp;
++    if (!why && dst + (uint64_t)dpitch * (h - 1) + row > memory_region_size(&s->vram)) {
++        why = "destination outside VRAM";
++    }
++
++    uint64_t dst_end = dst + (uint64_t)dpitch * (h - 1) + row;
++    if (!why && (rop == 0xcc || rop == 0xf0 || rop == 0x00 || rop == 0xff)) {
++        x3d_access(s, dst, dst_end, 1);              /* GPU results in the destination go back first */
++    }
++    if (!why && rop == 0xcc) {                         /* SRCCOPY */
++        uint64_t src = soff + (uint64_t)sy * spitch + (uint64_t)sx * bpp;
++        uint64_t src_end = src + (uint64_t)spitch * (h - 1) + row;
++        g_autofree uint8_t *staged = NULL;
++        int r;
++        if (sx < 0 || sy < 0 || !spitch) {
++            why = "source geometry";
++        } else if (src_end <= memory_region_size(&s->vram)) {
++            x3d_access(s, src, src_end, 0);
++            if (s->d2_metal) {
++                r = r5xx_metal_copy(s->mtl, NULL, 0, src, spitch, dst, dpitch, row, h);
++                why = r ? "Metal copy failed" : NULL;
++            } else {
++                d2_cpu_copy(s, (uint8_t *)memory_region_get_ram_ptr(&s->vram) + src, spitch, dst, dpitch, row, h);
++            }
++        } else {
++            staged = g_malloc((size_t)row * h);        /* GART source: gather rows packed */
++            for (uint32_t y = 0; y < h && !why; y++) {
++                if (!gpu_read(s, src + (uint64_t)y * spitch, staged + (size_t)y * row, row)) {
++                    why = "source not readable (GART)";
++                }
++            }
++            if (!why && s->d2_metal) {
++                r = r5xx_metal_copy(s->mtl, staged, (uint64_t)row * h, 0, row, dst, dpitch, row, h);
++                why = r ? "Metal copy failed" : NULL;
++            } else if (!why) {
++                d2_cpu_copy(s, staged, row, dst, dpitch, row, h);
++            }
++        }
++        if (!why) {
++            s->blits++;
++            x3d_written(s, dst, dst_end);
++            if (r5d_on(s, R5D_2D)) {   /* every copy (the d2_log cap stops at 32 ops) */
++                fprintf(s->log, "r5xx-2d: copy 0x%08" PRIx64 "(p%u)%s -> 0x%08" PRIx64 "..0x%08" PRIx64 "(p%u tile%u) %ux%u bpp%u"
++                        " master %08x cntl %x sx %d sy %d SRC_OFFSET %08x SRC_PITCH %08x SRC_PITCH_OFFSET %08x DPO %08x\n",
++                        src, spitch, staged ? " GART" : "", dst, dst_end, dpitch, s->d2.dst_tile, w, h, bpp,
++                        master, cntl, (int)sx, (int)sy, ldl_le_p(&s->regs[SRC_OFFSET]), ldl_le_p(&s->regs[SRC_PITCH]),
++                        ldl_le_p(&s->regs[SRC_PITCH_OFFSET]), ldl_le_p(&s->regs[DEFAULT_PITCH_OFFSET]));
++                if (staged && (uint64_t)row * h <= 4096 && bpp == 4) {   /* the source's alpha bytes, row by row */
++                    fprintf(s->log, "r5xx-2d:   src alpha:");
++                    for (uint32_t y = 0; y < h; y++) {
++                        fprintf(s->log, " |");
++                        for (uint32_t x = 0; x < w; x++) {
++                            fprintf(s->log, "%x", staged[(size_t)y * row + x * 4 + 3] >> 4);
++                        }
++                    }
++                    fprintf(s->log, "\n");
++                }
++            }
++            if (dst >= 0x610000 && dst < 0x620000) {   /* ramp-watch: every 2D write into the conditionals ramp range */
++                d2_log(s, "RAMP dst 0x%08" PRIx64 " p%u %ux%u bpp%u", dst, dpitch, w, h, bpp);
++            }
++            if (s->blits <= 16) {          /* check: destination rows equal the source rows */
++                uint8_t *v = memory_region_get_ram_ptr(&s->vram);
++                g_autofree uint8_t *srow = g_malloc(row);
++                bool same = true;
++                for (uint32_t y = 0; y < h && same; y++) {
++                    if (staged) {
++                        memcpy(srow, staged + (size_t)y * row, row);
++                    } else {
++                        gpu_read(s, src + (uint64_t)y * spitch, srow, row);
++                    }
++                    same = !memcmp(srow, v + dst + (uint64_t)y * dpitch, row);
++                }
++                same ? s->blits_verified++ : s->blits_mismatch++;
++                d2_log(s, "copy 0x%08" PRIx64 "(p%u)%s -> 0x%08" PRIx64 "(p%u tile%u) %ux%u bpp%u: %s",
++                       src, spitch, staged ? " GART" : "", dst, dpitch, s->d2.dst_tile, w, h,
++                       bpp, same ? "verified" : "MISMATCH");
++            }
++            return;
++        }
++    } else if (!why && (rop == 0xf0 || rop == 0x00 || rop == 0xff)) {   /* PATCOPY / BLACK / WHITE */
++        uint32_t px = rop == 0x00 ? 0 : rop == 0xff ? 0xffffffff
++                    : ldl_le_p(&s->regs[DP_BRUSH_FRGD_CLR]);
++        if (rop == 0xf0 && ((master >> 4) & 0xf) != 0xd) {
++            why = "non-solid brush";
++        } else if (!s->d2_metal) {
++            d2_cpu_fill(s, dst, dpitch, w, h, bpp, px);
++            s->fills++;
++            x3d_written(s, dst, dst_end);
++            if (r5d_on(s, R5D_2D)) {
++                fprintf(s->log, "r5xx-2d: fill 0x%08" PRIx64 "..0x%08" PRIx64 "(p%u) %ux%u bpp%u = %08x\n", dst, dst_end, dpitch, w, h, bpp, px);
++            }
++            d2_log(s, "fill 0x%08" PRIx64 "(p%u) %ux%u bpp%u = %08x (CPU)", dst, dpitch, w, h, bpp, px);
++            return;
++        } else if (r5xx_metal_fill(s->mtl, dst, dpitch, w, h, bpp, px)) {
++            why = "Metal fill failed";
++        } else {
++            s->fills++;
++            x3d_written(s, dst, dst_end);
++            if (r5d_on(s, R5D_2D)) {
++                fprintf(s->log, "r5xx-2d: fill 0x%08" PRIx64 "..0x%08" PRIx64 "(p%u) %ux%u bpp%u = %08x\n", dst, dst_end, dpitch, w, h, bpp, px);
++            }
++            d2_log(s, "fill 0x%08" PRIx64 "(p%u) %ux%u bpp%u = %08x", dst, dpitch, w, h, bpp, px);
++            return;
++        }
++    } else if (!why) {
++        why = "ROP";
++    }
++    s->blits_refused++;
++    if (r5d_on(s, R5D_2D)) {
++        fprintf(s->log, "r5xx-2d: refused (%s): rop %02x %ux%u dst 0x%08" PRIx64 "\n", why ? why : "?", rop, w, h, dst);
++    }
++    d2_log(s, "refused (%s): master %08x rop %02x %ux%u dst 0x%08" PRIx64, why, master, rop, w, h, dst);
++}
++
++/* 2D registers with side effects (both MMIO and CP writes come through here) */
++static void d2_write(AtiR5xxStub *s, uint32_t reg, uint32_t val)
++{
++    switch (reg) {
++    case DST_OFFSET:
++        /* a byte address on R5xx, as SRC_OFFSET (below): the tail rectangle of a linear upload starts where the
++         * previous one ended (measured 0x01756e20); R100's 1 KiB mask moved it 0x220 bytes early and garbled the
++         * last vertices of every large vertex array */
++        s->d2.dst_off = val;
++        break;
++    case DST_PITCH:
++        /* 15 bits on R5xx, not R100's 14 (QEMU ati.c 0x3ff0): ATIRadeonX1000 uploads a linear buffer as rectangles of
++         * 8184 px x 4 B = 32736 B rows at pitch 0x7fe0; masking bit 14 gave pitch 16352, the rows overlapped and the
++         * upload covered only its first 261664 B - the second half of every large vertex/texture upload stayed stale
++         * VRAM (glmark2 shading's normals and positions from vertex 21805 on: the black-triangle cat). */
++        s->d2.dst_pitch = val & 0x7ff0;
++        break;
++    case SRC_OFFSET:
++        /*
++         * Byte address on R5xx: ATIRadeonX1000 copies a gamma table from staging 0x0030aec0 to texture rows 4-5 at
++         * 0x00610000; the table is at 0x30aec0, while 0x30ac00 (QEMU ati.c's R100 mask 0xfffffc00) holds vertex data,
++         * which turned the compositor's colour-correction lookups (and window contents) black.
++         */
++        s->d2.src_off = val;
++        break;
++    case SRC_PITCH:
++        s->d2.src_pitch = val & 0x7ff0;   /* 15 bits: see DST_PITCH */
++        break;
++    case DST_PITCH_OFFSET:
++        s->d2.dst_off = (val & 0x3fffff) << 10;
++        s->d2.dst_pitch = (val & 0x3fc00000) >> 16;
++        s->d2.dst_tile = val >> 30;
++        break;
++    case SRC_PITCH_OFFSET:
++        s->d2.src_off = (val & 0x3fffff) << 10;
++        s->d2.src_pitch = (val & 0x3fc00000) >> 16;
++        s->d2.src_tile = (val >> 30) & 1;
++        break;
++    case DST_TILE:
++        s->d2.dst_tile = val & 3;
++        break;
++    case DST_HEIGHT_WIDTH:
++        d2_blit(s);
++        break;
++    }
++}
++
++/* register write performed by the CP; scratch registers are mirrored to SCRATCH_ADDR */
++static void cp_reg_write(AtiR5xxStub *s, uint32_t reg, uint32_t val, unsigned depth)
++{
++    if (reg >= MMIO_SIZE) {
++        return;
++    }
++    stl_le_p(&s->regs[reg], val);
++    if (r5d_on(s, R5D_REGTRACE) && ((reg >= 0x20c0 && reg <= 0x20dc) || reg == 0x4e28 || reg == 0x4e38)) {
++        fprintf(s->log, "regtrace C %#06x = %#010x\n", reg, val);
++    }
++    d2_write(s, reg, val);
++#ifdef CONFIG_R5XX_OPTICS
++    if (s->x3d) {
++        r5xx_exec_reg(s->x3d, reg, val);
++    }
++#endif
++    /* CP_IB_BASE then CP_IB_BUFSZ (dwords): run the indirect buffer, one level deep */
++    if (reg == CP_IB_BUFSZ && depth == 0 && val) {   /* run by cp_exec after this packet (ib_run) */
++        s->ib_count++;
++        s->ib_active = true;
++        s->ib_base = ldl_le_p(&s->regs[CP_IB_BASE]);
++        s->ib_pos = 0;
++        s->ib_len = val & 0xfffff;
++        s->ib_ring_pos = s->cp_pkt_start;
++        if (s->pm4log) {
++            fprintf(s->pm4log, "\n  IB#%" PRIu64 " gpu 0x%08x %u dwords {\n", s->ib_count, s->ib_base, val);
++        }
++    }
++    if (reg >= SCRATCH_REG0 && reg < SCRATCH_REG0 + 32) {
++        unsigned n = (reg - SCRATCH_REG0) / 4;
++        uint64_t phys;
++#ifdef CONFIG_R5XX_OPTICS
++        if (s->x3d) {
++            r5xx_exec_fence(s->x3d);    /* commits the GPU work so far; completion is early (ordered on one queue) */
++        }
++#endif
++        if ((ldl_le_p(&s->regs[SCRATCH_UMSK]) >> n) & 1 &&
++            gart_xlate(s, ldl_le_p(&s->regs[SCRATCH_ADDR]) + n * 4, &phys)) {
++            uint32_t le = cpu_to_le32(val);
++            pci_dma_write(PCI_DEVICE(s), phys, &le, 4);
++        }
++    }
++}
++
++/*
++ * Decode and execute PM4 from GPU address base, dword r up to end (exclusive; indices wrap
++ * with mask for the ring, mask = ~0 for an indirect buffer).  Type-0/1 register writes are
++ * executed (IB launches included); type-2 is padding; type-3 is logged only.
++ * The ring is not padded at the IB level: IB lines are indented in LOG.pm4.
++ */
++static uint32_t cp_exec(AtiR5xxStub *s, uint32_t base, uint32_t r, uint32_t end,
++                        uint32_t mask, unsigned depth, bool *ok)
++{
++    const char *ind = depth ? "    " : "";
++
++    while (r != end && *ok) {
++        if (depth == 0 && s->ib_active) {
++            ib_run(s);
++            if (s->cp_yield) {
++                break;              /* the ring resumes at r, after the IB has finished */
++            }
++        }
++        if (s->cp_deadline && get_clock_realtime() > s->cp_deadline) {
++            s->cp_yield = true;
++            break;
++        }
++        uint32_t hdr = ring_dword(s, base, r, ok);
++        uint32_t type = hdr >> 30, cnt = ((hdr >> 16) & 0x3fff) + 1, n;
++        int64_t t_pkt = get_clock_realtime();
++        if (depth == 0) {
++            s->cp_pkt_start = r;
++        }
++
++        if (!*ok) {
++            break;
++        }
++        /*
++         * A packet must end at or before `end`, as the CP only reads up to the write pointer.  Without this check a
++         * packet length that steps over `end` (ring contents rewritten at guest shutdown) kept `r != end` true and
++         * the main loop ran the ring around forever.
++         */
++        if (((hdr >> 30) != 2) && (((end - r) & mask) < (((hdr >> 30) == 1 ? 2u : (((hdr >> 16) & 0x3fff) + 1)) + 1u))) {
++            if (s->pm4log) {
++                fprintf(s->pm4log, "# packet at %05x (hdr %08x) runs past the write pointer %05x: stopped\n", r, hdr, end);
++            }
++            break;
++        }
++        s->pm4_packets++;
++        if (type == 2) {                /* padding: count, do not log every one */
++            s->pm4_nops++;
++            r = (r + 1) & mask;
++            continue;
++        }
++        if (s->pm4log) {
++            fprintf(s->pm4log, "%s%05x T%u hdr %08x", ind, r, type, hdr);
++        }
++        switch (type) {
++        case 0: {
++            uint32_t reg = (hdr & 0x1fff) << 2;
++            bool one = hdr & 0x8000;
++            for (n = 0; n < cnt && *ok; n++) {
++                uint32_t v = ring_dword(s, base, (r + 1 + n) & mask, ok);
++                uint32_t dst = one ? reg : reg + n * 4;
++                if (s->pm4log) {
++                    fprintf(s->pm4log, " [%04x]=%08x", dst, v);
++                }
++                cp_reg_write(s, dst, v, depth);
++            }
++            r = (r + 1 + cnt) & mask;
++            break;
++        }
++        case 1: {
++            uint32_t v0 = ring_dword(s, base, (r + 1) & mask, ok);
++            uint32_t v1 = ring_dword(s, base, (r + 2) & mask, ok);
++            if (s->pm4log) {
++                fprintf(s->pm4log, " [%04x]=%08x [%04x]=%08x", (hdr & 0x7ff) << 2, v0,
++                        ((hdr >> 11) & 0x7ff) << 2, v1);
++            }
++            cp_reg_write(s, (hdr & 0x7ff) << 2, v0, depth);
++            cp_reg_write(s, ((hdr >> 11) & 0x7ff) << 2, v1, depth);
++            r = (r + 3) & mask;
++            break;
++        }
++        default: /* type 3 */
++            s->pm4_t3[(hdr >> 8) & 0xff]++;
++#ifdef CONFIG_R5XX_OPTICS
++            if (s->x3d && ((hdr >> 8) & 0xff) >= 0x34 && ((hdr >> 8) & 0xff) <= 0x36) {
++                x3d_draw(s, base, r, cnt, mask, (hdr >> 8) & 0xff, ok);
++                if (s->cp_deferred) {
++                    if (s->pm4log) {
++                        fprintf(s->pm4log, " (draw deferred: shader compiling)\n");
++                    }
++                    return r;       /* this packet is not consumed */
++                }
++            }
++            /*
++             * HyperZ / colour-compression fast clears, as Ptolemy's Optics frontend (frontend.c) executes them:
++             * 3D_CLEAR_ZMASK 0x32 / 3D_CLEAR_CMASK 0x38 with payload (first dword 0, count, value 0) mark every tile of
++             * the depth buffer at ZB_DEPTHOFFSET (colour buffer at RB3D_COLOROFFSET0) cleared; the executor applies the
++             * clear values in force at the next use.  3D_CLEAR_HIZ 0x37 has no visible effect.  ATIRadeonX1000 clears
++             * depth this way once per frame (glmark2 build: 0x32 n 3: 00000000 00000850 00000000, ZB_DEPTHCLEARVALUE
++             * ffffffff); without it the depth buffer kept the last frame's values and most of each model failed the
++             * depth test.
++             */
++            if (s->x3d && cnt == 3 && (((hdr >> 8) & 0xff) == 0x32 || ((hdr >> 8) & 0xff) == 0x38) &&
++                !ring_dword(s, base, (r + 1) & mask, ok) && !ring_dword(s, base, (r + 3) & mask, ok)) {
++                bool z = ((hdr >> 8) & 0xff) == 0x32;
++                uint64_t at = ldl_le_p(&s->regs[z ? 0x4f20 : 0x4e28]) & ~31u;
++                if (r5xx_exec_clear(s->x3d, at, z ? 2 : 1)) {
++                    s->x3d_clear_fail++;
++                }
++                s->x3d_clears++;
++            }
++#endif
++            if (s->pm4log) {
++                fprintf(s->pm4log, " op %02x n %u:", (hdr >> 8) & 0xff, cnt);
++                for (n = 0; n < cnt && n < 24; n++) {
++                    fprintf(s->pm4log, " %08x", ring_dword(s, base, (r + 1 + n) & mask, ok));
++                }
++                if (cnt > 24) {
++                    fprintf(s->pm4log, " ...");
++                }
++            }
++            r = (r + 1 + cnt) & mask;
++            break;
++        }
++        if (s->pm4log) {
++            fputc('\n', s->pm4log);
++        }
++        {
++            int64_t ns = get_clock_realtime() - t_pkt;
++            if (depth && (uint64_t)ns > s->pkt_max_ns) {     /* an IB packet (a register write starting an IB is not one) */
++                s->pkt_max_ns = ns;
++                /* type 3: 0x300 | opcode; type 0: 0x10000 | its first register; type 1: 0x100 */
++                s->pkt_max_op = type == 3 ? 0x300 | ((hdr >> 8) & 0xff) : type == 0 ? 0x10000 | ((hdr & 0x1fff) << 2)
++                                : type << 8;
++            }
++        }
++    }
++    if (depth == 0 && s->ib_active && !s->cp_yield && *ok) {
++        ib_run(s);                  /* an IB started by the last packet before `end` */
++    }
++    return r;
++}
++
++/* the indirect buffer in progress, from ib_pos, until it ends or the slice's deadline passes */
++static void ib_run(AtiR5xxStub *s)
++{
++    bool ok = true;
++    s->ib_pos = cp_exec(s, s->ib_base, s->ib_pos, s->ib_len, 0xffffffff, 1, &ok);
++    if (!ok || s->ib_pos == s->ib_len || !s->cp_yield) {
++        s->ib_active = false;
++        if (s->pm4log) {
++            fprintf(s->pm4log, "  }%s", ok ? "" : " (read failed)");
++        }
++    }
++}
++
++/* ring: from the read pointer to wptr, then advance the read pointer (drain=on) */
++static void cp_run(AtiR5xxStub *s, uint32_t wptr)
++{
++    uint32_t base = ldl_le_p(&s->regs[CP_RB_BASE]);
++    uint32_t mask = ((8u << (ldl_le_p(&s->regs[CP_RB_CNTL]) & 0x3f)) / 4) - 1;
++    uint32_t r = s->cp_rptr & mask;
++    bool ok = true;
++    int64_t t_start = get_clock_realtime();
++
++    wptr &= mask;
++#ifdef CONFIG_R5XX_OPTICS
++    s->x3d_synced = false;
++#endif
++    if (s->ib_active) {
++        ib_run(s);                  /* the indirect buffer an earlier slice stopped in */
++    }
++    if (!s->cp_yield) {
++        r = cp_exec(s, base, r, wptr, mask, 0, &ok);
++    }
++#ifdef CONFIG_R5XX_OPTICS
++    if (s->x3d) {
++        r5xx_exec_fence(s->x3d);
++    }
++#endif
++    if (!ok) {
++        if (s->pm4log) {
++            fprintf(s->pm4log, "# ring read failed at %05x (base 0x%08x, gart cntl %08x start %08x)\n",
++                    r, base, s->pcie[PCIE_TX_GART_CNTL], s->pcie[PCIE_TX_GART_START_LO]);
++        }
++        r = wptr;   /* do not spin on an unreadable ring */
++    }
++    if (s->pm4log) {
++        fflush(s->pm4log);
++    }
++    {
++        /*
++         * The CP runs with the BQL held: a vCPU touching the device waits that long, and can miss a guest TLB-shootdown
++         * IPI (10.6 panicked "TLB invalidation IPI timeout", CPUs 5 and 6, during glmark2 on this device).
++         */
++        int64_t ns = get_clock_realtime() - t_start;
++        s->cp_runs++;
++        if ((uint64_t)ns > s->cp_max_ns) {
++            s->cp_max_ns = ns;
++        }
++        if (ns > 50 * 1000000LL) {
++            if (s->cp_slow++ < 32 && s->log) {
++                fprintf(s->log, "# cp: run %u -> %u took %" PRId64 " ms\n", s->cp_rptr & mask, r, ns / 1000000);
++                fflush(s->log);
++            }
++        }
++    }
++    s->cp_rptr = r;
++    if (s->ib_active) {
++        r = s->ib_ring_pos;     /* the guest sees the IB packet as not yet consumed until the IB has run */
++    }
++    /*
++     * Read-pointer write-back, as the CP does (Linux radeon r100_cp_init: CP_RB_RPTR_ADDR points at the write-back
++     * page; RB_NO_UPDATE, CP_RB_CNTL bit 27, turns it off).  The driver computes free ring space from this word: without
++     * it, it saw rptr 0 forever and WindowServer blocked in gldFlush once wptr reached 0x7f8 of the 2048-dword ring.
++     */
++    stl_le_p(&s->regs[CP_RB_RPTR], r);
++    if (!(ldl_le_p(&s->regs[CP_RB_CNTL]) & (1u << 27))) {
++        uint64_t phys;
++        uint32_t le = cpu_to_le32(r);
++        if (gart_xlate(s, ldl_le_p(&s->regs[CP_RB_RPTR_ADDR]) & ~3u, &phys)) {
++            pci_dma_write(PCI_DEVICE(s), phys, &le, 4);
++        }
++    }
++}
++
++static uint64_t mmio_read(void *opaque, hwaddr off, unsigned size)
++{
++    return reg_read(opaque, off, size, "");
++}
++
++static void mmio_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
++{
++    reg_write(opaque, off, val, size, "");
++}
++
++static const MemoryRegionOps mmio_ops = {
++    .read = mmio_read,
++    .write = mmio_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++    .impl = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++/* I/O BAR: MM_INDEX at 0, MM_DATA at 4 reach the MMIO register file */
++static uint64_t io_read(void *opaque, hwaddr off, unsigned size)
++{
++    AtiR5xxStub *s = opaque;
++
++    if (off == MM_INDEX) {
++        return s->mm_index;
++    }
++    if (off >= MM_DATA && off < MM_DATA + 4) {
++        return reg_read(s, (s->mm_index & (MMIO_SIZE - 1) & ~3) + (off - MM_DATA), size,
++                        " io");
++    }
++    return 0;
++}
++
++static void io_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
++{
++    AtiR5xxStub *s = opaque;
++
++    if (off == MM_INDEX) {
++        s->mm_index = val;
++    } else if (off >= MM_DATA && off < MM_DATA + 4) {
++        reg_write(s, (s->mm_index & (MMIO_SIZE - 1) & ~3) + (off - MM_DATA), val, size, " io");
++    }
++}
++
++static const MemoryRegionOps io_ops = {
++    .read = io_read,
++    .write = io_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++    .impl = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++static void write_summary(AtiR5xxStub *s)
++{
++    g_autofree char *path = g_strdup_printf("%s.summary", s->log_path);
++    FILE *f = fopen(path, "w");
++
++    if (!f) {
++        return;
++    }
++    fprintf(f, "# offset reads writes last\n");
++    for (unsigned i = 0; i < NREG; i++) {
++        if (s->rcount[i] || s->wcount[i]) {
++            fprintf(f, "%04x %10u %10u %08x\n", i * 4, s->rcount[i], s->wcount[i],
++                    ldl_le_p(&s->regs[i * 4]));
++        }
++    }
++    fprintf(f, "# 2d: copies %" PRIu64 " (verified %" PRIu64 ", mismatch %" PRIu64 "), fills %" PRIu64
++            ", refused %" PRIu64 "\n", s->blits, s->blits_verified, s->blits_mismatch, s->fills,
++            s->blits_refused);
++    fprintf(f, "# cursor: on %d at %d,%d hot %d,%d; steering moves %" PRIu64 ", gain %.2f %.2f\n", s->cur_on,
++            s->cur_x, s->cur_y, s->cur_hx, s->cur_hy, s->cur_moves, s->cur_gx, s->cur_gy);
++    fprintf(f, "# cp: packets %" PRIu64 " (type-2 %" PRIu64 "), indirect buffers %" PRIu64
++            ", rptr %05x\n", s->pm4_packets, s->pm4_nops, s->ib_count, s->cp_rptr);
++#ifdef CONFIG_R5XX_OPTICS
++    if (s->x3d) {
++        R5xxExecStats st;
++        r5xx_exec_stats(s->x3d, &st);
++        fprintf(f, "# 3d: draws done %" PRIu64 ", refused %" PRIu64 ", failed %" PRIu64 ", too long %" PRIu64
++                "; materialize calls %" PRIu64 " (failures %" PRIu64 ", device %" PRIu64 "); CPU/2D write runs %"
++                PRIu64 " (busy %" PRIu64 "); fences %" PRIu64 " (pending %" PRIu64 ")%s%s\n",
++                s->x3d_draws[0], s->x3d_draws[1], s->x3d_draws[2], s->x3d_too_long, st.materialize_calls,
++                st.materialize_failures, s->x3d_mat_fail, s->x3d_dirty_runs, s->x3d_busy_writes, st.fences,
++                st.fences_pending, st.last_refusal[0] ? "; last refusal: " : "", st.last_refusal);
++        fprintf(f, "# 3d: fast clears %" PRIu64 " (refused %" PRIu64 ")\n", s->x3d_clears, s->x3d_clear_fail);
++        fprintf(f, "# cp: runs %" PRIu64 ", longest %.1f ms, over 50 ms %" PRIu64 "; slices continued %" PRIu64
++                "; longest IB packet %.1f ms (type/op %05x)\n", s->cp_runs, s->cp_max_ns / 1e6, s->cp_slow,
++                s->cp_slices, s->pkt_max_ns / 1e6, s->pkt_max_op);
++        fprintf(f, "# 3d: draws deferred while their shader compiled %" PRIu64 "\n", s->x3d_deferred);
++        fprintf(f, "# 3d: longest materialize %.1f ms (0x%08" PRIx64 "-0x%08" PRIx64 ")\n", s->mat_max_ns / 1e6,
++                s->mat_max_start, s->mat_max_end);
++    }
++#endif
++    for (unsigned op = 0; op < 256; op++) {
++        if (s->pm4_t3[op]) {
++            fprintf(f, "# type-3 op %02x: %" PRIu64 "\n", op, s->pm4_t3[op]);
++        }
++    }
++    fclose(f);
++}
++
++static void summary_tick(void *opaque)
++{
++    AtiR5xxStub *s = opaque;
++
++    write_summary(s);
++    timer_mod(s->summary_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 5000);
++}
++
++static void stub_exit_notify(Notifier *n, void *data)
++{
++    AtiR5xxStub *s = container_of(n, AtiR5xxStub, exit_notifier);
++
++    write_summary(s);
++}
++
++/* display-2 viewer: VRAM[scanout_offset] as x8r8g8b8, fb_width x fb_height, fb_pitch bytes */
++static void stub_gfx_update(void *opaque)
++{
++    AtiR5xxStub *s = opaque;
++    /* scan out what display controller 1 is programmed with (32 bpp only for now) */
++    uint32_t base = ldl_le_p(&s->regs[D1GRPH_PRIMARY_SURFACE_ADDRESS]);
++    uint32_t pitch = (ldl_le_p(&s->regs[D1GRPH_PITCH]) & 0x3fff) * 4;
++    uint32_t w = ldl_le_p(&s->regs[D1GRPH_X_END]) & 0x3fff;
++    uint32_t h = ldl_le_p(&s->regs[D1GRPH_Y_END]) & 0x3fff;
++    if (ldl_le_p(&s->regs[STUB_MODE_W]) && ldl_le_p(&s->regs[STUB_MODE_H]) && ldl_le_p(&s->regs[STUB_MODE_PITCH])) {
++        w = ldl_le_p(&s->regs[STUB_MODE_W]);         /* the mode ATIStubFB set */
++        h = ldl_le_p(&s->regs[STUB_MODE_H]);
++        pitch = ldl_le_p(&s->regs[STUB_MODE_PITCH]);
++    }
++    if (s->scan_pitch >= w * 4) {
++        pitch = s->scan_pitch;                       /* what the composited scanout is laid out with */
++    }
++    uint64_t need = (uint64_t)base + (uint64_t)pitch * h;
++
++    if (!s->con || !w || !h || pitch < w * 4 || need > memory_region_size(&s->vram)) {
++        return;
++    }
++    x3d_access(s, base, need, 0);       /* GPU-composited scanout bytes back into VRAM */
++    /*
++     * The guest's use of the bound USB mouse re-activates it (hw/input/hid.c hid_pointer_activate), which puts it
++     * ahead of the absolute handler and turns this console's UI relative: observed as 0 steering moves.  Re-activate
++     * the absolute handler whenever the console stopped being absolute; buttons still reach the mouse.
++     */
++    if (s->cur_hs && !qemu_input_is_absolute(s->con)) {
++        qemu_input_handler_activate(s->cur_hs);
++    }
++    if (base != s->fb_cur_base || pitch != s->fb_cur_pitch || w != s->fb_cur_w ||
++        h != s->fb_cur_h) {
++        s->fb_invalidate = true;
++    }
++    if (s->fb_invalidate) {
++        uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
++        DisplaySurface *ds = qemu_create_displaysurface_from(w, h, PIXMAN_x8r8g8b8, pitch,
++                                                             vram + base);
++        dpy_gfx_replace_surface(s->con, ds);
++        s->fb_cur_base = base;
++        s->fb_cur_pitch = pitch;
++        s->fb_cur_w = w;
++        s->fb_cur_h = h;
++        s->fb_invalidate = false;
++        if (s->log) {
++            fprintf(s->log, "# viewer: D1 scanout 0x%08x %ux%u pitch %u\n", base, w, h, pitch);
++            fflush(s->log);
++        }
++    }
++#ifdef CONFIG_DARWIN
++    /* P0 check: 8 colour bars (32x48 each) drawn by a Metal compute kernel at the scanout's top left */
++    if (s->metal_test && s->mtl && (s->metal_test_tick++ % 30) == 0) {
++        static const uint32_t bars[8] = { 0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00,
++                                          0xffff00ff, 0xffff0000, 0xff0000ff, 0xff000000 };
++        int ok = 0;
++        for (int i = 0; i < 8; i++) {
++            ok |= r5xx_metal_fill32(s->mtl, base + i * 32 * 4, pitch, 32, 48, bars[i]);
++        }
++        if (s->metal_test_tick == 1 && s->log) {
++            fprintf(s->log, "# metal: test bars at 0x%08x %s\n", base, ok ? "FAILED" : "drawn");
++            fflush(s->log);
++        }
++    }
++#endif
++    dpy_gfx_update_full(s->con);
++}
++
++static void stub_gfx_invalidate(void *opaque)
++{
++    ((AtiR5xxStub *)opaque)->fb_invalidate = true;
++}
++
++/* the console's UI wants another size: published for ATIStubFB's poll (clamped to 640x480 .. the maximum) */
++static void stub_ui_info(void *opaque, uint32_t head, QemuUIInfo *info)
++{
++    AtiR5xxStub *s = opaque;
++    uint32_t w, h;
++
++    if (head || !info->width || !info->height) {
++        return;
++    }
++    w = MAX(640u, MIN(info->width, s->fb_width)) & ~7u;
++    h = MAX(480u, MIN(info->height, s->fb_height));
++    stl_le_p(&s->regs[STUB_PREF_W], w);
++    stl_le_p(&s->regs[STUB_PREF_H], h);
++    stl_le_p(&s->regs[STUB_PREF_SERIAL], ldl_le_p(&s->regs[STUB_PREF_SERIAL]) + 1);
++    if (s->log) {
++        fprintf(s->log, "# viewer: UI asks %ux%u -> %ux%u\n", info->width, info->height, w, h);
++        fflush(s->log);
++    }
++}
++
++static const GraphicHwOps stub_gfx_ops = {
++    .gfx_update = stub_gfx_update,
++    .invalidate = stub_gfx_invalidate,
++    .ui_info = stub_ui_info,
++};
++
++static void stub_realize(PCIDevice *dev, Error **errp)
++{
++    AtiR5xxStub *s = ATI_R5XX_STUB(dev);
++
++    pci_config_set_class(dev->config, s->vga_class ? PCI_CLASS_DISPLAY_VGA : PCI_CLASS_DISPLAY_OTHER);
++    if (!s->vram_mb || (s->vram_mb & (s->vram_mb - 1))) {
++        error_setg(errp, "vram-mb must be a power of two");
++        return;
++    }
++    if (!s->log_path) {
++        s->log_path = g_strdup("ati-r5xx-stub.log");
++    }
++    s->log = fopen(s->log_path, "w");
++    if (!s->log) {
++        error_setg_errno(errp, errno, "cannot open %s", s->log_path);
++        return;
++    }
++    if (s->drain && s->pm4_log) {
++        g_autofree char *p = g_strdup_printf("%s.pm4", s->log_path);
++        s->pm4log = fopen(p, "w");
++        if (s->pm4log) {
++            fprintf(s->pm4log, "# dword-index type header payload (T0: [reg]=value, T3: op n: dwords)\n");
++        }
++    }
++    s->t0 = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    s->pll[0x34] = s->dev_id | ((uint32_t)(s->rev_id & 0xf) << 24);
++    /*
++     * R520_MC_FB_LOCATION (MC_IND 0x04): VRAM at GPU address 0, end in 64 KiB units in bits 31:16.
++     * Firmware programs this on a real card.  ATIRadeonX1000::setup_R500_internal_space reads it;
++     * with 0 the driver takes VRAM as 64 KiB and puts the GART at 0x20000 (observed), so render
++     * targets land in GART (guest RAM) instead of VRAM.
++     */
++    s->mc_ind[0x04] = ((s->vram_mb * MiB - 1) >> 16) << 16;
++    /*
++     * Display controller 1 as firmware leaves it for an active mode (ATIStubFB's 32 bpp mode).
++     * ATIRadeonX1000::set_display_mode_and_vram reads D1CRTC_CONTROL bit 0 and, when set,
++     * reserves the scanout at D1GRPH_PRIMARY_SURFACE_ADDRESS (pitch D1GRPH_PITCH, depth from
++     * D1GRPH_CONTROL bits 1:0); with all zero it reserves nothing and allocates from VRAM 0.
++     */
++    stl_le_p(&s->regs[DP_CNTL], 3);                   /* left to right, top to bottom */
++    stl_le_p(&s->regs[D1CRTC_CONTROL], 1);
++    stl_le_p(&s->regs[D1GRPH_ENABLE], 1);
++    stl_le_p(&s->regs[D1GRPH_CONTROL], 2);              /* 32 bpp, ARGB8888 */
++    stl_le_p(&s->regs[D1GRPH_PRIMARY_SURFACE_ADDRESS], s->scanout_offset);
++    stl_le_p(&s->regs[D1GRPH_PITCH], s->fb_pitch / 4);  /* pixels */
++    stl_le_p(&s->regs[D1GRPH_X_END], s->fb_width);
++    stl_le_p(&s->regs[D1GRPH_Y_END], s->fb_height);
++    stl_le_p(&s->regs[STUB_MAX_W], s->fb_width);
++    stl_le_p(&s->regs[STUB_MAX_H], s->fb_height);
++    fprintf(s->log, "# ati-r5xx-stub 1002:%04x sub %04x:%04x vram %u MiB idle=%d drain=%d\n",
++            s->dev_id, s->sub_vendor, s->sub_id, s->vram_mb, s->idle, s->drain);
++    fprintf(s->log, "# time(s, virtual) dir offset value /size #count-for-this-register\n");
++    fflush(s->log);
++
++    pci_set_word(dev->config + PCI_DEVICE_ID, s->dev_id);
++    pci_set_word(dev->config + PCI_SUBSYSTEM_VENDOR_ID, s->sub_vendor);
++    pci_set_word(dev->config + PCI_SUBSYSTEM_ID, s->sub_id);
++    pci_config_set_interrupt_pin(dev->config, 1);
++
++    /*
++     * On a PCIe bus (behind a pcie-root-port) add the PCI Express capability:
++     * ATIRadeonX1000::startupPCIeGART looks for it, and without it addToPCIeGART
++     * dereferences NULL during start().
++     */
++    if (pci_is_express(dev)) {
++        int ret = pcie_endpoint_cap_init(dev, 0x80);
++        if (ret < 0) {
++            error_setg(errp, "pcie_endpoint_cap_init failed: %d", ret);
++            return;
++        }
++    }
++    fprintf(s->log, "# pcie=%d\n", pci_is_express(dev));
++    fflush(s->log);
++
++    memory_region_init_ram(&s->vram, OBJECT(s), "ati-r5xx.vram",
++                           (uint64_t)s->vram_mb * MiB, errp);
++    if (*errp) {
++        return;
++    }
++    memory_region_init_io(&s->mmio, OBJECT(s), &mmio_ops, s, "ati-r5xx.mmio", MMIO_SIZE);
++    memory_region_init_io(&s->io, OBJECT(s), &io_ops, s, "ati-r5xx.io", IO_SIZE);
++
++    /*
++     * R5xx layout: BAR0 VRAM (prefetchable), BAR2 registers, BAR4 I/O.
++     * bar64=off (default) keeps BAR0/BAR2 32-bit: behind a root port, 10.6.8's PCI
++     * configurator closed the bridge windows for OVMF's 64-bit placement above 4 GiB
++     * (BAR0 at 0x800000000) and published no IOPCIDevice for the stub.
++     */
++    uint8_t mem64 = s->bar64 ? PCI_BASE_ADDRESS_MEM_TYPE_64 : PCI_BASE_ADDRESS_MEM_TYPE_32;
++    pci_register_bar(dev, 0, mem64 | PCI_BASE_ADDRESS_MEM_PREFETCH, &s->vram);
++    pci_register_bar(dev, 2, mem64, &s->mmio);
++    pci_register_bar(dev, 4, PCI_BASE_ADDRESS_SPACE_IO, &s->io);
++
++    s->summary_timer = timer_new_ms(QEMU_CLOCK_REALTIME, summary_tick, s);
++    timer_mod(s->summary_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 5000);
++    s->exit_notifier.notify = stub_exit_notify;
++    qemu_add_exit_notifier(&s->exit_notifier);
++
++    s->fb_invalidate = true;
++    s->con = graphic_console_init(DEVICE(dev), 0, &stub_gfx_ops, s);
++    s->cur_bh = qemu_bh_new(cur_bh_cb, s);
++    s->cur_gx = s->cur_gy = 1.0f;
++    s->cur_ltx = s->cur_lty = -1;
++    s->cur_timer = timer_new_ms(QEMU_CLOCK_REALTIME, cur_timer_cb, s);
++    if (DEVICE(dev)->id) {
++        Error *err = NULL;
++        s->cur_hs = qemu_input_handler_register(DEVICE(dev), &cur_input_handler);
++        qemu_input_handler_bind(s->cur_hs, DEVICE(dev)->id, 0, &err);
++        if (err) {
++            fprintf(s->log, "# cursor: input bind failed: %s\n", error_get_pretty(err));
++            error_free(err);
++            qemu_input_handler_unregister(s->cur_hs);
++            s->cur_hs = NULL;
++        } else {
++            qemu_input_handler_activate(s->cur_hs);   /* ahead of a mouse bound to the same console */
++        }
++    }
++
++#ifdef CONFIG_DARWIN
++    if (s->metal) {
++        const char *why = "";
++        s->mtl = r5xx_metal_create(memory_region_get_ram_ptr(&s->vram),
++                                   memory_region_size(&s->vram), &why);
++        fprintf(s->log, "# metal: %s%s\n", s->mtl ? "device " : "unavailable: ",
++                s->mtl ? r5xx_metal_device_name(s->mtl) : why);
++        fflush(s->log);
++    }
++#endif
++#ifdef CONFIG_R5XX_OPTICS
++    if (s->exec3d && s->drain) {
++        const char *why = "";
++        R5xxExecHost host = {
++            .opaque = s, .vram = memory_region_get_ram_ptr(&s->vram),
++            .vram_bytes = memory_region_size(&s->vram), .regs = (const uint32_t *)s->regs,
++            .gart_read = x3d_gart_read, .gart_write = x3d_gart_write, .wake = x3d_wake,
++        };
++        s->x3d_bh = qemu_bh_new(x3d_bh_cb, s);
++        s->x3d_payload = g_new(uint32_t, 65536);
++        s->x3d = r5xx_exec_create(&host, &why);
++        if (s->x3d) {
++            memory_region_set_log(&s->vram, true, DIRTY_MEMORY_VGA);
++            s->cp_bh = qemu_bh_new(cp_bh_cb, s);
++            s->cp_retry = timer_new_ms(QEMU_CLOCK_REALTIME, cp_retry_cb, s);
++        }
++        fprintf(s->log, "# 3d: %s%s\n", s->x3d ? "Optics Metal executor" : "unavailable: ",
++                s->x3d ? "" : why);
++        fflush(s->log);
++    }
++#endif
++}
++
++static void stub_exit(PCIDevice *dev)
++{
++    AtiR5xxStub *s = ATI_R5XX_STUB(dev);
++
++    write_summary(s);
++#ifdef CONFIG_R5XX_OPTICS
++    if (s->x3d) {
++        memory_region_set_log(&s->vram, false, DIRTY_MEMORY_VGA);
++        r5xx_exec_destroy(s->x3d);
++        s->x3d = NULL;
++    }
++    if (s->x3d_bh) {
++        qemu_bh_delete(s->x3d_bh);
++        s->x3d_bh = NULL;
++    }
++    if (s->cp_retry) {
++        timer_free(s->cp_retry);
++        s->cp_retry = NULL;
++    }
++    if (s->cp_bh) {
++        qemu_bh_delete(s->cp_bh);
++        s->cp_bh = NULL;
++    }
++    g_free(s->x3d_payload);
++    s->x3d_payload = NULL;
++#endif
++#ifdef CONFIG_DARWIN
++    r5xx_metal_destroy(s->mtl);
++    s->mtl = NULL;
++#endif
++    if (s->cur_hs) {
++        qemu_input_handler_unregister(s->cur_hs);
++        s->cur_hs = NULL;
++    }
++    timer_free(s->cur_timer);
++    s->cur_timer = NULL;
++    qemu_bh_delete(s->cur_bh);
++    s->cur_bh = NULL;
++    if (s->con) {
++        graphic_console_close(s->con);
++        s->con = NULL;
++    }
++    if (pci_is_express(dev)) {
++        pcie_cap_exit(dev);
++    }
++    qemu_remove_exit_notifier(&s->exit_notifier);
++    timer_free(s->summary_timer);
++    if (s->log) {
++        fclose(s->log);
++        s->log = NULL;
++    }
++    if (s->pm4log) {
++        fclose(s->pm4log);
++        s->pm4log = NULL;
++    }
++}
++
++static const Property stub_properties[] = {
++    /* 0x71c0: in ATIRadeonX1000's IOPCIMatch, matched by no ATIxxxxController */
++    DEFINE_PROP_UINT16("device-id", AtiR5xxStub, dev_id, 0x71c0),
++    DEFINE_PROP_UINT8("chip-rev", AtiR5xxStub, rev_id, 0),
++    DEFINE_PROP_UINT16("subsystem-vendor-id", AtiR5xxStub, sub_vendor, 0x1002),
++    DEFINE_PROP_UINT16("subsystem-id", AtiR5xxStub, sub_id, 0x0000),
++    DEFINE_PROP_UINT32("vram-mb", AtiR5xxStub, vram_mb, 256),
++    DEFINE_PROP_STRING("log", AtiR5xxStub, log_path),
++    DEFINE_PROP_BOOL("idle", AtiR5xxStub, idle, true),
++    DEFINE_PROP_BOOL("drain", AtiR5xxStub, drain, false),
++    /* the text log of every CP packet (LOG.pm4): about 20 MB/s during glmark2; pm4-log=off keeps only the summary */
++    DEFINE_PROP_BOOL("pm4-log", AtiR5xxStub, pm4_log, true),
++    /*
++     * 2D copies and fills on the CPU (default) or as Metal compute (d2-metal=on).  Each Metal one waited for its command
++     * buffer with the BQL held, behind the 3D executor's backlog: a 10x10 glyph copy (DST_Y_X/DST_HEIGHT_WIDTH packet)
++     * took 57 ms, others up to 322 ms, and 10.6 panicked on the stalled vCPUs.  VRAM is host memory either way.
++     */
++    DEFINE_PROP_BOOL("d2-metal", AtiR5xxStub, d2_metal, false),
++    DEFINE_PROP_BOOL("bar64", AtiR5xxStub, bar64, false),
++    DEFINE_PROP_BOOL("metal", AtiR5xxStub, metal, true),
++    DEFINE_PROP_BOOL("metal-test", AtiR5xxStub, metal_test, false),
++    DEFINE_PROP_BOOL("exec3d", AtiR5xxStub, exec3d, true),   /* needs drain=on and -Dr5xx_optics= */
++    /*
++     * PCI class 0x030000 (VGA), as an X1600's first function; vga-class=off: 0x038000.  10.6 System Profiler
++     * (SPDisplaysReporter reads "class-code") listed only the 0x030000 virtio-vga, not this 0x038000 device.  The class
++     * code alone claims no legacy VGA ranges here (no pci_register_vga).
++     */
++    DEFINE_PROP_BOOL("vga-class", AtiR5xxStub, vga_class, true),
++    DEFINE_PROP_UINT32("scanout-offset", AtiR5xxStub, scanout_offset, 0),
++    /* power-on D1 mode = the largest mode ATIStubFB offers (its reservation); modes below it keep this pitch */
++    DEFINE_PROP_UINT32("fb-width", AtiR5xxStub, fb_width, 1920),
++    DEFINE_PROP_UINT32("fb-height", AtiR5xxStub, fb_height, 1200),
++    DEFINE_PROP_UINT32("fb-pitch", AtiR5xxStub, fb_pitch, 7680),
++};
++
++static void stub_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++
++    device_class_set_props(dc, stub_properties);
++    object_class_property_add_str(klass, "diag", r5d_get, r5d_set);
++#ifdef CONFIG_R5XX_OPTICS
++    object_class_property_add_str(klass, "optics", r5o_get, r5o_set);
++#endif
++    dc->desc = "ATI R5xx device (register logging, 2D engine, optional Metal 3D executor)";
++    dc->hotpluggable = false;
++    set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
++
++    k->vendor_id = 0x1002; /* ATI */
++    k->device_id = 0x71c0;
++    k->class_id = PCI_CLASS_DISPLAY_OTHER;
++    k->realize = stub_realize;
++    k->exit = stub_exit;
++}
++
++static const TypeInfo stub_info = {
++    .name = TYPE_ATI_R5XX_STUB,
++    .parent = TYPE_PCI_DEVICE,
++    .instance_size = sizeof(AtiR5xxStub),
++    .class_init = stub_class_init,
++    .interfaces = (InterfaceInfo[]) {
++        /* PCIe only: QEMU sets QEMU_PCI_CAP_EXPRESS for these before realize */
++        { INTERFACE_PCIE_DEVICE },
++        { },
++    },
++};
++
++static void stub_register_types(void)
++{
++    type_register_static(&stub_info);
++}
++
++type_init(stub_register_types)
+diff --git a/hw/display/meson.build b/hw/display/meson.build
+index b9fb33fdd..a3c59f781 100644
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -60,6 +60,24 @@ system_ss.add(when: 'CONFIG_XLNX_DISPLAYPORT', if_true: files('xlnx_dp.c'))
+ system_ss.add(when: 'CONFIG_ARTIST', if_true: files('artist.c'))
+ 
+ system_ss.add(when: 'CONFIG_ATI_VGA', if_true: [files('ati.c', 'ati_2d.c', 'ati_dbg.c'), pixman])
++system_ss.add(when: 'CONFIG_PCI', if_true: files('ati-r5xx-stub.c'))
++system_ss.add(when: 'CONFIG_PCI', if_true: files('ati-evergreen-stub.c', 'ati-evergreen-shader.c'))
++# -Deg_optics=true: the evergreen stub's draws run on Optics' executor (eg_exec.c in liboptics-r5xx.a, -Dr5xx_optics=)
++# instead of ati-evergreen-metal.m
++if get_option('eg_optics') and get_option('r5xx_optics') != '' and metal.found()
++  system_ss.add(when: 'CONFIG_PCI', if_true: declare_dependency(compile_args: ['-DCONFIG_EG_OPTICS']))
++else
++  system_ss.add(when: [metal, 'CONFIG_PCI'], if_true: files('ati-evergreen-metal.m'))
++endif
++system_ss.add(when: [metal, 'CONFIG_PCI'], if_true: files('ati-r5xx-metal.m'))
++# ati-r5xx-stub 3D executor: Optics' draw decoder and Metal renderer, built separately (r5xx/build-lib.sh: ARC,
++# Objective-C++) and linked as a static library.
++if get_option('r5xx_optics') != '' and metal.found()
++  system_ss.add(when: 'CONFIG_PCI', if_true: declare_dependency(
++    compile_args: ['-DCONFIG_R5XX_OPTICS'],
++    link_args: [get_option('r5xx_optics'), '-lc++', '-framework', 'Foundation', '-framework', 'QuartzCore',
++                '-framework', 'CoreGraphics']))
++endif
+ 
+ system_ss.add(when: [pvg, 'CONFIG_MAC_PVG_PCI'],     if_true: [files('apple-gfx.m', 'apple-gfx-pci.m')])
+ system_ss.add(when: [pvg, 'CONFIG_MAC_PVG_MMIO'],    if_true: [files('apple-gfx.m', 'apple-gfx-mmio.m')])
+diff --git a/hw/display/r5xx_exec.h b/hw/display/r5xx_exec.h
+new file mode 100644
+index 000000000..e78882770
+--- /dev/null
++++ b/hw/display/r5xx_exec.h
+@@ -0,0 +1,91 @@
++/*
++ * r5xx_exec: Optics' R300 draw decoder and Metal executor (frontend_metal.mm, renderer.mm) behind a C interface for
++ * the QEMU ati-r5xx-stub device.  This file and r5xx_exec.c supply the frontend services executor.h asks for
++ * (register file, VRAM offsets, GPU reads/writes, completion ledger, VRAM page ownership) that Ptolemy's frontend.c
++ * provides in Ptolemy; the stub keeps its own CP, 2D engine and display.
++ *
++ * Threading: every call except the host's wake callback is made by the device owner (QEMU: with the BQL held).
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef R5XX_EXEC_H
++#define R5XX_EXEC_H
++#include <stddef.h>
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct R5xxExec R5xxExec;
++typedef struct {
++    void *opaque;
++    uint8_t *vram;                  /* host pointer of VRAM (GPU addresses 0 .. vram_bytes-1), host-page aligned */
++    size_t vram_bytes;
++    const uint32_t *regs;           /* the device's live MMIO register file, 0x10000 bytes */
++    /* GPU addresses outside VRAM (PCIe GART into guest RAM): 1 = done, 0 = unmapped */
++    int (*gart_read)(void *opaque, uint64_t gpu, void *buf, size_t n);
++    int (*gart_write)(void *opaque, uint64_t gpu, const void *buf, size_t n);
++    /* any thread: GPU work completed; the owner should call r5xx_exec_poll soon */
++    void (*wake)(void *opaque);
++} R5xxExecHost;
++
++/* BUSY: not drawn yet, its shader compiles on Metal's threads; the host keeps the packet and runs it again after the
++ * wake callback (Ptolemy's deferred draw: a first compile of 100-400 ms no longer holds the device lock). */
++enum { R5XX_EXEC_DONE, R5XX_EXEC_REFUSED, R5XX_EXEC_FAILED, R5XX_EXEC_BUSY };
++
++typedef struct {
++    uint64_t draws, done, refused, failed, materialize_calls, materialize_failures, vram_writes_seen;
++    uint64_t fences, fences_pending;
++    char last_refusal[160];
++} R5xxExecStats;
++
++/* NULL with *why on failure (no Metal device, allocation). */
++R5xxExec *r5xx_exec_create(const R5xxExecHost *host, const char **why);
++void r5xx_exec_destroy(R5xxExec *x);
++/* A register write the CP or the CPU made, after the device stored it: the 3D state shadow (Optics r300_state). */
++void r5xx_exec_reg(R5xxExec *x, uint32_t reg, uint32_t val);
++/* One draw packet (type-3 0x34 VBUF_2, 0x35 IMMD_2, 0x36 INDX_2): payload = the packet's n dwords.  why: a static
++ * or executor-owned string for REFUSED/FAILED. */
++int r5xx_exec_draw(R5xxExec *x, uint8_t opcode, const uint32_t *payload, uint32_t n, const char **why);
++/* Fast clear (type-3 0x32/0x33 forms in Ptolemy): a buffer by GPU address, plane 1 colour / 2 depth. 0 accepted. */
++int r5xx_exec_clear(R5xxExec *x, uint64_t gpu, int plane);
++/* Before the CPU, the 2D engine or the display touches VRAM [start, end): GPU-produced bytes are written back
++ * (write: the access modifies them, GPU copies are dropped).  0 = VRAM is current. */
++int r5xx_exec_materialize(R5xxExec *x, uint64_t start, uint64_t end, int write);
++/* After VRAM [off, off+n) was written behind the executor (2D engine, CPU writes seen by dirty logging):
++ * versions of GPU copies of those pages advance, so cached textures are uploaded again. 0 = ok. */
++int r5xx_exec_vram_written(R5xxExec *x, uint64_t off, uint64_t n);
++/* The same for all runs of one dirty-log scan at once (runs: n pairs start, end). Required for CPU writes: a GPU-owned
++ * surface under several runs is exported once with all of their bytes kept. 0 = ok. */
++int r5xx_exec_vram_written_runs(R5xxExec *x, const uint64_t *runs, size_t n);
++/* Completion point (scratch write, end of an IB): commits the GPU work so far; never blocks.
++ * 0 done, 1 pending (wake follows), -1 failed. */
++int r5xx_exec_fence(R5xxExec *x);
++int r5xx_exec_poll(R5xxExec *x);
++void r5xx_exec_stats(const R5xxExec *x, R5xxExecStats *s);
++const char *r5xx_exec_device_name(const R5xxExec *x);
++/* Evergreen (ati-evergreen-stub through eg_exec.c): one translated draw on the same executor, owned surfaces and
++ * texture cache (frontend_eg.inc); 0 drawn, else why is filled.  Depth buffer `key` filled with value. */
++struct EgMetalDraw;
++int r5xx_exec_draw_eg(R5xxExec *x, const struct EgMetalDraw *d, char *why, size_t why_len);
++int r5xx_exec_eg_clear_depth(R5xxExec *x, uint64_t key, uint32_t w, uint32_t h, float value);
++/* timeline positions: the last job issued (one per executed draw) and the last one the GPU completed (poll first;
++ * jobs reach the GPU's ledger at r5xx_exec_fence) */
++uint64_t r5xx_exec_issued(const R5xxExec *x);
++uint64_t r5xx_exec_gpu_done(const R5xxExec *x);
++
++/* Optics options (options.c; the OPTICS_* / EG_OPTICS_* environment variables until 2026-11-13), one table for the
++ * process.  Scopes: DIAG the log switches behind ati-r5xx-stub "diag", R5XX ati-r5xx-stub "optics", EG
++ * ati-evergreen-stub "optics".  set: "name=value,…" ('_' and '-' alike; a piece without '=' continues the previous
++ * string value); 0, or -1 with err filled and nothing changed (unknown name, not an integer, or a creation-time
++ * option changed once an executor exists).  get: "name=value,…" of every option in scope, snprintf-style length.
++ * env_name: the environment variable an option replaced (NULL if none). */
++enum { R5XX_OPT_DIAG = 1, R5XX_OPT_R5XX = 2, R5XX_OPT_EG = 4 };
++int r5xx_optics_set(const char *spec, unsigned scope, char *err, size_t err_len);
++size_t r5xx_optics_get(unsigned scope, char *buf, size_t len);
++const char *r5xx_optics_env_name(const char *name);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/meson_options.txt b/meson_options.txt
+index 20c3b7e48..2dc17a3f9 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -392,3 +392,7 @@ option('rust', type: 'feature', value: 'disabled',
+        description: 'Rust support')
+ option('strict_rust_lints', type: 'boolean', value: false,
+        description: 'Enable stricter set of Rust warnings')
++option('eg_optics', type: 'boolean', value: false,
++       description: 'ati-evergreen-stub draws on the Optics executor in -Dr5xx_optics= (eg_exec.c)')
++option('r5xx_optics', type: 'string', value: '',
++       description: 'path to liboptics-r5xx.a: Metal 3D executor for the ati-r5xx-stub device (macOS)')

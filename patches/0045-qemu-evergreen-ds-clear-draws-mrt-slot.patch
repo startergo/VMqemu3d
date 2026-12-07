@@ -1,0 +1,52 @@
+From: startergo
+Subject: [PATCH] ati-evergreen: scissored / masked D/S clear draws are not decompress draws; an MRT slot with BASE and INFO set is a target
+
+- Apple's scissored and masked depth / stencil clears are draws (DB_RENDER_CONTROL 0x20, DB_DEPTH_CONTROL 0x76 /
+  0x00049701, Apple's clear shader, CB off). The depth-decompress gate matched them on one compress-disable bit and
+  culled them; it now requires both bits (decompress draws: DB_RENDER_CONTROL 0x60 with DB_DEPTH_CONTROL 0).
+- A colour slot whose CB_COLORn_BASE and CB_COLORn_INFO are set is a configured target even with PITCH / DIM 0: the
+  hardware writes it at target 0's geometry (mixed-mrt's buffer 1); the old gate skipped it.
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870): piglit-2012 general/scissor-depth-clear, glean/maskedClear,
+ARB_color_buffer_float/mixed-mrt (pass on the real HD 5770) 0 -> 3; re-verified 2026-11-29 against e423bc219.
+
+---
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index e2875e0a4..62b24c003 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -4291,10 +4291,15 @@ have_programs:
+                             GSIZE_TO_POINTER((gsize)(md.zkey << 32 | zsize)));
+     }
+     int depth_only = 0;
+-    if (((ctl >> 4) & 7) == 0 && (CTX(0x28000) & 0x60) && (zinfo & 3) && CTX(0x28050)) {
++    if (((ctl >> 4) & 7) == 0 && (CTX(0x28000) & 0x60) == 0x60 && (zinfo & 3) && CTX(0x28050)) {
+         /* Apple's depth "decompress" draw (DB_RENDER_CONTROL 0x60: STENCIL/DEPTH_COMPRESS_DISABLE, no colour) runs
+          * before the depth buffer is sampled as a texture (glmark shadow: the floor pass samples DB_Z_WRITE_BASE
+-         * as FMT_16, 2026-11-04 log): the Metal depth buffer is written to VRAM in the DB_Z_INFO format */
++         * as FMT_16, 2026-11-04 log): the Metal depth buffer is written to VRAM in the DB_Z_INFO format.
++         * Both compress-disable bits are the decompress signature (rc 0x60 with DB_DEPTH_CONTROL 0, trace
++         * 2026-11-29 draws 14250-14346): a scissored or masked D/S clear draw carries only bit 5 (rc 0x20/0x21)
++         * with DB_DEPTH_CONTROL 0x76 (Z_ALWAYS + write) or 0x00049701 (stencil REPLACE) — one bit must NOT
++         * enter this branch, or the clear draw is culled (scissor-depth-clear's depth 1.0 quad,
++         * maskedClear's stencil REPLACE quads, trace draws 57559/64088). */
+         if ((zinfo & 3) != 2) {       /* the window's Z_16 / Z_32_FLOAT images: the DB tile rows only */
+             eg_depth_to_vram(s, (uint64_t)CTX(0x28050) << 8, zinfo, zsize, 0);
+             /* the zdirty entry survives: the decompress write is bounded by DB_DEPTH_SIZE's tile rows (a
+@@ -4575,9 +4580,14 @@ have_programs:
+         if (!msk) {
+             continue;
+         }
+-        if (!CTX(0x28c64 + r) && !CTX(0x28c78 + r)) {   /* unconfigured slot: PITCH 0 and DIM 0 */
++        if (!CTX(0x28c60 + r) && !CTX(0x28c70 + r) && !CTX(0x28c64 + r) && !CTX(0x28c78 + r)) {
++            /* unconfigured slot: BASE, INFO, PITCH and DIM all 0.  BASE+INFO set with PITCH/DIM 0 is a
++             * configured target of this pass: the second attachment of an MRT FBO (mixed-mrt's render
++             * draw, 2026-11-29 capture record 804: CB_COLOR1_BASE 0000aba0, INFO 01080268 = T0's, PITCH 0,
++             * DIM 0) — the hardware writes it at the minimum pitch (= T0's, the same register values), so
++             * the DIM-0 fallback below lands on target 0's geometry and the draw must not skip it */
+             char skip[96];
+-            snprintf(skip, sizeof(skip), "colour target %d skipped (PITCH 0 DIM 0: not configured for this draw)", n);
++            snprintf(skip, sizeof(skip), "colour target %d skipped (BASE/INFO/PITCH/DIM 0: not configured for this draw)", n);
+             eg_note(s, skip);
+             continue;
+         }

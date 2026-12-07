@@ -1,0 +1,3 @@
+[submodule "firmware/AppleOvmfPkg"]
+	path = firmware/AppleOvmfPkg
+	url = https://github.com/startergo/AppleOvmfPkg.git

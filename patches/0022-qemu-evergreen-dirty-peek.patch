@@ -1,0 +1,255 @@
+From: startergo
+Subject: [PATCH] physmem, ati-evergreen-stub: peek clean VRAM spans before the dirty snapshot; word-walk dirty spans
+
+system/physmem.c, include/exec/ram_addr.h: cpu_physical_memory_next_dirty() reads a span's dirty bitmap
+words under RCU without clearing them, and cpu_physical_memory_snapshot_dirty_page_runs() walks a snapshot
+a word at a time, reporting runs of dirty pages.
+
+hw/display/ati-evergreen-stub.c: the per-batch VRAM scan (eg_cpu_dirty_scan_span, on the CP thread) peeks
+the span first. A clean span returns after the word read: no snapshot, no bitmap copy-and-clear, no
+allocation and no tlb_reset_dirty_range_all (the call that takes every vCPU's TLB lock and re-arms
+TLB_NOTDIRTY; with nothing cleared there is nothing to re-arm). A dirty span keeps the previous semantics
+(the same written runs and CPU-write pages, cleared, TLB reset), walked word by word instead of one call per
+64 KiB chunk.
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870, 256 MiB VRAM): phong ran 3.6 whole-VRAM scans
+per frame, 99.5 % of them clean; per scan 48-56 us before, 0.23-0.62 us after; dirty delivery unchanged.
+glmark2, 3 boots per side alternating: terrain +49 %, refract +39-44 %, texture +8 %, phong and jellyfish
+within boot noise (guest-CPU bound). glfeat 142 pass / 1 known fail before and after.
+
+---
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 44dad8ab2..3b56220a6 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -1647,10 +1647,54 @@ static bool eg_written_since(AtiEgStub *s, uint64_t off, uint64_t len, uint64_t
+  * memory_region_snapshot_and_clear_dirty: that one first walks the memory listeners for log_sync, a list kept under
+  * the BQL, which the CP thread cannot take (a vCPU holds the BQL while it waits for the device lock).  Under TCG
+  * guest stores mark the bitmap themselves, so there is nothing to sync; these use RCU, atomic bitmap operations and
+- * the per-vCPU TLB locks only. */
++ * the per-vCPU TLB locks only.  cpu_physical_memory_next_dirty only peeks (clears nothing): a clean span then needs
++ * no snapshot and no TLB dirty reset — a fast-store TLB entry exists only for a page notdirty_write has already
++ * marked dirty, so with no bit cleared there is no entry to re-arm (the rule cpu_physical_memory_test_and_clear_
++ * dirty applies with its `if (dirty)`), and skipping the reset leaves the vCPU's TLB and its notdirty slow path
++ * untouched.  cpu_physical_memory_snapshot_dirty_page_runs walks a taken snapshot a word at a time. */
+ DirtyBitmapSnapshot *cpu_physical_memory_snapshot_and_clear_dirty(MemoryRegion *mr, hwaddr offset, hwaddr length,
+                                                                   unsigned client);
+ bool cpu_physical_memory_snapshot_get_dirty(DirtyBitmapSnapshot *snap, ram_addr_t start, ram_addr_t length);
++ram_addr_t cpu_physical_memory_next_dirty(MemoryRegion *mr, hwaddr offset, hwaddr length, unsigned client,
++                                          ram_addr_t start);
++void cpu_physical_memory_snapshot_dirty_page_runs(DirtyBitmapSnapshot *snap,
++                                                  void (*cb)(void *, ram_addr_t, ram_addr_t), void *opaque);
++
++/* one dirty page run of a scan: eg_cpuw its exact pages, the write log the ch-widened merged run */
++struct eg_scan_ctx {
++    AtiEgStub *s;
++    uint64_t ch;                /* run granularity: 64 KiB (4 KiB with Optics) */
++    ram_addr_t base;            /* RAM address of VRAM offset 0 */
++    uint64_t run, run_end;      /* the open widened run (VRAM offsets); UINT64_MAX: none */
++};
++
++static void eg_scan_page_run(void *op, ram_addr_t start, ram_addr_t len)
++{
++    struct eg_scan_ctx *c = op;
++    uint64_t lo = start - c->base, rlo, rhi;
++
++    if (eg_cpuw) {
++        eg_cpuw_set(lo, len, true);
++    }
++    rlo = QEMU_ALIGN_DOWN(lo, c->ch);
++    rhi = QEMU_ALIGN_UP(lo + len, c->ch);
++    if (c->run != UINT64_MAX && rlo > c->run_end) {
++        eg_vram_written(c->s, c->run, c->run_end - c->run);
++#ifdef CONFIG_EG_OPTICS
++        if (c->s->mtl) {
++            uint64_t r2[2] = { c->run, c->run_end };
++            eg_metal_written_runs(c->s->mtl, r2, 1);
++        }
++#endif
++        c->run = UINT64_MAX;
++    }
++    if (c->run == UINT64_MAX) {
++        c->run = rlo;
++        c->run_end = rhi;
++    } else if (rhi > c->run_end) {
++        c->run_end = rhi;
++    }
++}
+ 
+ /* [lo, hi) of VRAM; the snapshot clears whole blocks of 64 target pages (physmem.c: align = page << BITS_PER_LEVEL,
+  * 256 KiB), so the span is widened to them and every page in it is reported */
+@@ -1673,31 +1717,23 @@ static void eg_cpu_dirty_scan_span(AtiEgStub *s, uint64_t lo, uint64_t hi)
+     if (hi <= lo) {
+         return;
+     }
++    struct eg_scan_ctx c = { s, ch, base, UINT64_MAX, 0 };
++
++    /* the peek: a span with no dirty page is left untouched — no clear, so no TLB reset (see above) */
++    if (cpu_physical_memory_next_dirty(&s->vram, lo, hi - lo, DIRTY_MEMORY_VGA, base + lo) >= base + hi) {
++        return;
++    }
+     DirtyBitmapSnapshot *snap = cpu_physical_memory_snapshot_and_clear_dirty(&s->vram, lo, hi - lo,
+                                                                              DIRTY_MEMORY_VGA);
+-    uint64_t run = UINT64_MAX;
+-
+-    for (uint64_t o = lo; o <= hi; o += ch) {
+-        bool d = o < hi && cpu_physical_memory_snapshot_get_dirty(snap, base + o, MIN(ch, hi - o));
+-        if (d && eg_cpuw) {
+-            for (uint64_t q = o; q < MIN(o + ch, hi); q += 4 * KiB) {
+-                if (cpu_physical_memory_snapshot_get_dirty(snap, base + q, MIN(4 * KiB, hi - q))) {
+-                    eg_cpuw_set(q, 4 * KiB, true);
+-                }
+-            }
+-        }
+-        if (d && run == UINT64_MAX) {
+-            run = o;
+-        } else if (!d && run != UINT64_MAX) {
+-            eg_vram_written(s, run, o - run);
++    cpu_physical_memory_snapshot_dirty_page_runs(snap, eg_scan_page_run, &c);
++    if (c.run != UINT64_MAX) {
++        eg_vram_written(s, c.run, c.run_end - c.run);
+ #ifdef CONFIG_EG_OPTICS
+-            if (s->mtl) {
+-                uint64_t r2[2] = { run, o };
+-                eg_metal_written_runs(s->mtl, r2, 1);
+-            }
+-#endif
+-            run = UINT64_MAX;
++        if (s->mtl) {
++            uint64_t r2[2] = { c.run, c.run_end };
++            eg_metal_written_runs(s->mtl, r2, 1);
+         }
++#endif
+     }
+     g_free(snap);
+ }
+@@ -2430,7 +2466,7 @@ static void eg_texc(AtiEgStub *s, EgMetalDraw *md, const uint32_t *w, uint32_t s
+     if (!eg_cpuw) {
+         eg_cpuw_pages = (uint64_t)s->vram_mb * MiB >> 12;
+         eg_cpuw = bitmap_new(eg_cpuw_pages);
+-        eg_cpu_dirty_scan(s);           /* (pages stored to before the bitmap existed: CPU-sourced as of now) */
++        eg_cpu_dirty_scan(s);  /* (pages stored to before the bitmap existed: CPU-sourced as of now) */
+     }
+     uint64_t row = (uint64_t)t->w * tb, len = (uint64_t)(rows - 1) * t->pitch + row;
+     if (row > t->pitch || len > 64 * MiB) {
+diff --git a/include/exec/ram_addr.h b/include/exec/ram_addr.h
+index e4c28fbec..4022f5401 100644
+--- a/include/exec/ram_addr.h
++++ b/include/exec/ram_addr.h
+@@ -470,6 +470,16 @@ bool cpu_physical_memory_snapshot_get_dirty(DirtyBitmapSnapshot *snap,
+                                             ram_addr_t start,
+                                             ram_addr_t length);
+ 
++/* the first dirty page of client's bitmap at or after start (peek: clears nothing, so no
++ * TLB dirty reset follows); >= mr's base + offset + length when the span is clean */
++ram_addr_t cpu_physical_memory_next_dirty(MemoryRegion *mr, hwaddr offset, hwaddr length,
++                                          unsigned client, ram_addr_t start);
++
++/* the maximal dirty page runs of a taken snapshot, one cb() each (word-at-a-time) */
++void cpu_physical_memory_snapshot_dirty_page_runs(DirtyBitmapSnapshot *snap,
++                                                  void (*cb)(void *, ram_addr_t, ram_addr_t),
++                                                  void *opaque);
++
+ static inline void cpu_physical_memory_clear_dirty_range(ram_addr_t start,
+                                                          ram_addr_t length)
+ {
+diff --git a/system/physmem.c b/system/physmem.c
+index 71f620247..ade43253b 100644
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -992,6 +992,95 @@ bool cpu_physical_memory_snapshot_get_dirty(DirtyBitmapSnapshot *snap,
+     return false;
+ }
+ 
++/*
++ * The first dirty page of `client`'s bitmap at or after `start` (a target-page
++ * address), or >= base + length when none: a peek that clears nothing, so no
++ * TLB dirty reset follows (callers that then clear bits must use
++ * cpu_physical_memory_snapshot_and_clear_dirty, which resets).  A device's
++ * dirty scan uses this to leave a clean span untouched: the "fast store" TLB
++ * state exists only for pages notdirty_write already marked dirty, so when no
++ * bit is cleared no entry needs re-arming (the same rule
++ * cpu_physical_memory_test_and_clear_dirty applies with its `if (dirty)`).
++ */
++ram_addr_t cpu_physical_memory_next_dirty(MemoryRegion *mr, hwaddr offset,
++                                          hwaddr length, unsigned client,
++                                          ram_addr_t start)
++{
++    DirtyMemoryBlocks *blocks;
++    ram_addr_t base, end;
++
++    base = memory_region_get_ram_addr(mr);
++    assert(base != RAM_ADDR_INVALID);
++    base += offset;
++    end = base + length;
++    assert(base <= start && start < end);
++
++    WITH_RCU_READ_LOCK_GUARD() {
++        blocks = qatomic_rcu_read(&ram_list.dirty_memory[client]);
++        ram_addr_t page = start >> TARGET_PAGE_BITS, last = end >> TARGET_PAGE_BITS;
++
++        while (page < last) {
++            unsigned long idx = page / DIRTY_MEMORY_BLOCK_SIZE;
++            unsigned long ofs = page % DIRTY_MEMORY_BLOCK_SIZE;
++            unsigned long num = MIN(last - page, DIRTY_MEMORY_BLOCK_SIZE - ofs);
++            unsigned long found = find_next_bit(blocks->blocks[idx], ofs + num, ofs);
++
++            if (found < ofs + num) {
++                return (page - ofs + found) << TARGET_PAGE_BITS;
++            }
++            page += num;
++        }
++    }
++    return end;
++}
++
++/* snap->dirty bit index of the first set / clear bit at or after `from`, or `end` */
++static unsigned long snapshot_next_bit(const unsigned long *dirty, unsigned long from,
++                                       unsigned long end, bool zero)
++{
++    while (from < end) {
++        unsigned long w = from / BITS_PER_LONG;
++        unsigned long n = MIN(end - w * BITS_PER_LONG, BITS_PER_LONG);
++        unsigned long word = dirty[w];
++        unsigned long found;
++
++        if (zero || word) {
++            found = zero ? find_next_zero_bit(&word, n, from - w * BITS_PER_LONG)
++                         : find_next_bit(&word, n, from - w * BITS_PER_LONG);
++            if (found < n) {
++                return w * BITS_PER_LONG + found;
++            }
++        }
++        from = w * BITS_PER_LONG + BITS_PER_LONG;
++    }
++    return end;
++}
++
++/*
++ * The maximal dirty page runs of `snap` (which its caller has just cleared),
++ * each one target page at least, as calls cb(opaque, start, length); addresses
++ * are in the same space as snap->start.  Widening and merging to a coarser
++ * granularity is the caller's.
++ */
++void cpu_physical_memory_snapshot_dirty_page_runs(DirtyBitmapSnapshot *snap,
++                                                  void (*cb)(void *, ram_addr_t, ram_addr_t),
++                                                  void *opaque)
++{
++    unsigned long last = (snap->end - snap->start) >> TARGET_PAGE_BITS;
++
++    for (unsigned long page = 0; page < last; ) {
++        unsigned long d = snapshot_next_bit(snap->dirty, page, last, false);
++
++        if (d == last) {
++            break;
++        }
++        unsigned long c = snapshot_next_bit(snap->dirty, d + 1, last, true);
++
++        cb(opaque, snap->start + d * TARGET_PAGE_SIZE, (c - d) * TARGET_PAGE_SIZE);
++        page = c;
++    }
++}
++
+ /* Called from RCU critical section */
+ hwaddr memory_region_section_get_iotlb(CPUState *cpu,
+                                        MemoryRegionSection *section)

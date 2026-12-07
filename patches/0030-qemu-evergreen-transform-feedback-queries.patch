@@ -1,0 +1,229 @@
+From: startergo
+Subject: [PATCH] ati-evergreen: transform feedback queries, offset restore, quad records, rasterizer discard
+
+Four EXT_transform_feedback mechanisms of Apple's 10.6.8 ATI driver that the device handled wrongly:
+
+- GL_PRIMITIVES_GENERATED / GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN: the driver brackets the query with
+  EVENT_WRITE 0x320 (SAMPLE_STREAMOUTSTATS) carrying the query buffer address (begin at slot*16, end at slot*16+16);
+  the device now writes the generated / written counts there.
+- PKT3 0x34 (STRMOUT_BUFFER_UPDATE) restoring the offset from memory takes the source address from words 3/4 (it read
+  words 1/2, address 0), so the buffer offset survives a command-buffer boundary.
+- Streamout records follow the primitive expansion: a QUADS draw of 4 vertices writes the 6 records of its two
+  triangles.
+- VGT_STRMOUT_CONFIG RAST_STREAM naming a stream that is not enabled (the driver's GL_RASTERIZER_DISCARD) feeds
+  nothing to the rasterizer while the records are still written.
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870): piglit-2012 spec/EXT_transform_feedback rows that pass on
+the real HD 5770 — builtin-varyings x6, intervening-read x3, position-readback-bufferbase-discard,
+query-primitives_generated x6, query-primitives_written x2, separate-attribs — 0 -> 19 of 19 (interleaved-attribs and
+position-readback-bufferbase still pass). glfeat 167 cases: tf_query, tf_query_discard and tf_quads pass run alone;
+in the full run 163 pass / 4 fail (point_smooth_stipple, tex_rgb10_a2, and tf_query / tf_query_discard: after an
+occlusion query in the same GL process the driver emits no TF query samples — seen on the previous build too).
+
+---
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index b1b0183ae..f125945c8 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -1553,7 +1553,12 @@ char *egx_translate_lc(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+                "  uint st = 0u; bool pred = false; uint stk[32]; int sp = 0;%s\n"
+                "  for (int i = 0; i < 128; i++) R[i] = 0.0f;\n"
+                "  VO o = {};\n"
+-               "  R[0] = as_type<float4>(uint4(eg_ix(n, ix, va), 0u, 0u, 0u));\n"
++               "  uint rprim = n / va.prim.z, rk = n %% va.prim.z, rbase = rprim * va.prim.x, rcorner = va.map[rk];\n"
++               "  if (va.prim.w == 1u) { rbase = 0u; rcorner = rk == 0u ? 0u : rprim + rk; }   /* fan: 0, t+1, t+2 */\n"
++               "  if (va.prim.w == 2u) { rbase = 0u; rcorner = rprim + rk; }                    /* strip: t, t+1, t+2 */\n"
++               "  if (va.prim.w == 3u) { rbase = 0u; rcorner = rprim + rk; }                    /* line strip: t, t+1 */\n"
++               "  if (va.prim.w == 4u) { rbase = 0u; rcorner = (rprim + rk) %% va.prim.x; }     /* line loop */\n"
++               "  R[0] = as_type<float4>(uint4(eg_ix(rbase + rcorner, ix, va), 0u, 0u, 0u));\n"
+                "  {\n%s  }\n"
+                "  uint sb = sop.x + n * sop.y;\n"
+                "%s"
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 03c0a77aa..ac0f06d3e 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -362,6 +362,11 @@ struct AtiEgStub {
+     bool grade_snap, grade_done;
+     const char *grade_why;          /* why an executed draw is not graded */
+     uint32_t zpass_noted;           /* ZPASS_DONE notes written (diag exec) */
++    /* streamout statistics: running totals of the primitives the streamout stage was fed (PrimitiveStorageNeeded,
++     * the PRIMITIVES_GENERATED query) and of complete primitives it wrote (NumPrimitivesWritten, the
++     * PRIMITIVES_WRITTEN query); the VGT keeps them monotonic and SAMPLE_STREAMOUTSTATS samples the pair */
++    uint64_t so_gen, so_wr;
++    uint32_t so_noted;              /* SAMPLE_STREAMOUTSTATS notes written (diag exec) */
+     char refuse_why[200];           /* the last refusal reason (diag grade prints it on the refused draw's line) */
+     uint32_t grade_lines;
+     struct { uint64_t mc, len; char kind; } gin[24];   /* the memory the draw reads (grade line "in") */
+@@ -3584,10 +3589,25 @@ static uint32_t eg_flat_mask(AtiEgStub *s)
+  * window: buffer mask 0xf), so the pass runs once per buffer the program writes, each with its own staged
+  * region and its own offset advance.  Runs before the colour gates: a rasterizer-discarded draw
+  * (CB_COLOR_CONTROL mode disable, the "no colour output" cull) has no pixels but still writes its records. */
+-static void eg_so_exec(AtiEgStub *s, EgProg *pg, uint32_t count, uint64_t ixa, unsigned op)
++static void eg_so_exec(AtiEgStub *s, EgProg *pg, uint32_t count, uint64_t ixa, unsigned op,
++                       const uint32_t prim[4], uint32_t nverts)
+ {
+     char why[192], mwhy[192];
+     uint32_t wmask = 0;
++    /* the streamout statistics the SAMPLE_STREAMOUTSTATS event samples: PRIMITIVES_GENERATED counts every
++     * primitive the draw feeds the streamout stage (the decomposed ones: a quad is two triangles — the
++     * VGT's PrimitiveStorageNeeded), PRIMITIVES_WRITTEN the complete ones among the records it wrote (a
++     * clamp discards a trailing partial primitive's records, and no primitive spans buffers or draws).
++     * RECTLIST keeps its raw three records per rectangle, one primitive. */
++    uint32_t vpp = prim[1] ? 3 : (prim[2] < 3 ? prim[2] : 3);
++    uint32_t minrec = 0xffffffffu, nbuf = 0;
++    /* the records follow the VGT's primitive expansion (a QUADLIST draw of n writes 2 * n records, its two
++     * triangles; a strip of n writes (n - 2) * 3), so the so pass's own va gets the same shape with the
++     * PLAIN maps — flat shading rotates the rasterizer's corners, never the records.  RECTLIST keeps its
++     * raw vertices (the fourth corner is synthesized for rasterization only). */
++    static const uint32_t qmap[8] = { 0, 1, 2, 0, 2, 3 }, qsmap[8] = { 0, 1, 3, 0, 3, 2 },
++                          lmap[8] = { 0, 1, 2 };
++    uint32_t nexp = count;
+ 
+     if (!pg->vsb.nso || !(CTX(0x28b94) & 0xf)) {
+         return;     /* no streamout in this program, or the setup disabled it (records are not written) */
+@@ -3643,6 +3663,18 @@ static void eg_so_exec(AtiEgStub *s, EgProg *pg, uint32_t count, uint64_t ixa, u
+         md.vb = vb;
+     }
+ 
++    if (!prim[1]) {
++        md.va.prim[0] = prim[0];
++        md.va.prim[2] = prim[2];
++        md.va.prim[3] = prim[3];
++        memcpy(md.va.map, prim[2] == 6 ? (prim[0] == 4 ? qmap : qsmap) : lmap, sizeof(md.va.map));
++        nexp = nverts;
++    } else {
++        md.va.prim[0] = 1;
++        md.va.prim[2] = 1;      /* RECTLIST: record n is vertex n, three records per rectangle */
++    }
++    s->so_gen += prim[1] ? nexp / 3 : nverts / (prim[2] < 3 ? prim[2] : 3);
++
+     for (int b = 0; b < 4 && wmask >> b; b++) {
+         uint32_t size = CTX(0x28ad0 + 16 * b), stride = CTX(0x28ad4 + 16 * b), off = CTX(0x28adc + 16 * b);
+         uint64_t base = (uint64_t)CTX(0x28ad8 + 16 * b) << 8;
+@@ -3653,11 +3685,15 @@ static void eg_so_exec(AtiEgStub *s, EgProg *pg, uint32_t count, uint64_t ixa, u
+         if (!base || !stride || !count || off >= size) {
+             continue;     /* no buffer bound, or its end is reached: the hardware stops at BUFFER_SIZE */
+         }
+-        uint64_t nrec = MIN((uint64_t)count, ((uint64_t)(size - off)) / stride);
++        uint64_t nrec = MIN((uint64_t)nexp, ((uint64_t)(size - off)) / stride);
+         size_t nbytes = nrec * stride * 4;
+         if (!nrec) {
+             continue;
+         }
++        if (nrec < minrec) {
++            minrec = nrec;
++        }
++        nbuf++;
+         if (nbytes > 64 * MiB) {
+             snprintf(why, sizeof(why), "streamout write of %zu bytes (count %u stride %u buffer %d)", nbytes,
+                      count, stride, b);
+@@ -3694,11 +3730,16 @@ static void eg_so_exec(AtiEgStub *s, EgProg *pg, uint32_t count, uint64_t ixa, u
+             a = e;
+         }
+         if (eg_on(s, EGD_EXEC)) {
+-            fprintf(s->pm4, "# exec: streamout buf %d %u vertices stride %u dwords at %010" PRIx64
+-                            " +%u -> %zu bytes\n", b, count, stride, base, off, nbytes);
++            fprintf(s->pm4, "# exec: streamout buf %d %u records (draw %u vertices) stride %u dwords at %010" PRIx64
++                            " +%u -> %zu bytes\n", b, (uint32_t)nrec, count, stride, base, off, nbytes);
+         }
+         CTX(0x28adc + 16 * b) = off + nrec * stride;   /* the advanced offset: the filled size the store reports */
+     }
++    if (nbuf) {
++        /* NumPrimitivesWritten: complete primitives among the records (no primitive spans buffers or
++         * draws — the clamp discards its tail) */
++        s->so_wr += minrec / vpp;
++    }
+ }
+ 
+ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+@@ -4003,7 +4044,21 @@ have_programs:
+     }
+     md.key = key;
+     md.msl = pg->msl;
+-    eg_so_exec(s, pg, count, ixa, op);      /* records before the colour gates (a discarded draw writes them) */
++    eg_so_exec(s, pg, count, ixa, op, md.va.prim, md.nverts);  /* records before the colour gates (a
++        discarded draw — CB_COLOR_CONTROL mode disable, and Apple's rasterizer-discard idiom below — has
++        no pixels but still writes them) */
++    {
++        /* rasterizer discard, Apple's way: VGT_STRMOUT_CONFIG.RAST_STREAM [6:4] names the stream to
++         * rasterize; the discard draws set it to 4 (config 0x41 vs 0x01 for the same test without
++         * discard — a stream that does not exist), so nothing reaches the rasterizer while streamout
++         * still runs.  Mesa uses PA_CL_CLIP_CNTL bit 22 DX_RASTERIZATION_KILL for the same purpose
++         * (evergreen_state.c:507); Apple's config bit is the one observed. */
++        uint32_t cfg = CTX(0x28b94), rs = (cfg >> 4) & 7;
++        if ((cfg & 0xf) && (rs > 3 || !(cfg & (1u << rs)))) {
++            s->draws_culled++;
++            return;
++        }
++    }
+     if (pg->ncap < 4 && s->draws >= s->draw_cap) {
+         pg->ncap++;
+         s->cap_force = true;
+@@ -5600,6 +5655,29 @@ static void eg_cp_type3(AtiEgStub *s, const uint32_t *d, uint32_t cnt, int depth
+                 eg_note(s, note);
+             }
+         }
++        if (cnt >= 3 && (b[0] & 0xfff) == 0x320) {
++            /* SAMPLE_STREAMOUTSTATS (event 0x20, EVENT_INDEX 3): the VGT writes its 16-byte sample at the
++             * address — {PrimitiveStorageNeeded, NumPrimitivesWritten}, each with bit 63 marking it written
++             * (the driver's result reader 0x3b680 only believes end - begin when both carry it; Mesa
++             * r600_query.c reads the same pair at offsets 0/8 for PRIMITIVES_GENERATED / EMITTED).  Apple's
++             * driver brackets a TF query with the begin sample at slot * 16 and the end one at slot * 16 + 16
++             * (the GLD emitter 0x3b6c0: token 0x23, EVENT_WRITE 00000320, the relative address), so the
++             * difference is the query's count.  The totals stay monotonic — never reset — exactly like the
++             * zpass counter. */
++            uint64_t a = ((uint64_t)(b[2] & 0xff) << 32) | (b[1] & ~7u);
++            uint64_t w[2] = { s->so_gen | 1ull << 63, s->so_wr | 1ull << 63 };
++            eg_mem_w32(s, a + 0, (uint32_t)w[0]);
++            eg_mem_w32(s, a + 4, (uint32_t)(w[0] >> 32));
++            eg_mem_w32(s, a + 8, (uint32_t)w[1]);
++            eg_mem_w32(s, a + 12, (uint32_t)(w[1] >> 32));
++            if (s->so_noted < 16) {       /* (diag exec: the first 16, then quiet) */
++                char note[120];
++                s->so_noted++;
++                snprintf(note, sizeof(note), "SAMPLE_STREAMOUTSTATS at %010" PRIx64 ": needed %" PRIu64
++                                 " written %" PRIu64, a, s->so_gen, s->so_wr);
++                eg_note(s, note);
++            }
++        }
+ #endif
+         break;
+     case 0x47:  /* EVENT_WRITE_EOP: event, addr lo, hi[7:0] | DATA_SEL[31:29] | INT_SEL[25:24], data lo, data hi */
+@@ -5674,24 +5752,29 @@ static void eg_cp_type3(AtiEgStub *s, const uint32_t *d, uint32_t cnt, int depth
+         eg_shadow(s, op - 0x68, b[0] & 0xffff, b + 1, cnt - 1);
+         break;
+     case 0x34:  /* STRMOUT_BUFFER_UPDATE: control = SELECT_BUFFER [9:8] | OFFSET_SOURCE [2:1] (0 the packet's
+-                 * data word, 1 VGT_FILLED_SIZE, 2 the source address, 3 none) | STORE_BUFFER_FILLED_SIZE [0];
+-                 * words 1, 2 the source / destination address, word 3 the offset in dwords (sid.h PKT3 0x34,
+-                 * r600_streamout.c's begin / end).  The write offset register it loads is the one eg_so_exec
+-                 * advances, so the store's filled size is what the driver's transform-feedback query reads */
++                 * data word, 1 VGT_FILLED_SIZE, 2 the source address, 3 none) | STORE_BUFFER_FILLED_SIZE [0].
++                 * The two addresses sit in different words: a store (bit 0) takes its destination from words
++                 * 1, 2, a from-memory load (source 2) takes its source from words 3, 4 (Mesa r600_streamout.c
++                 * 203-256, and the guest's packets: ctl 7 'c0043400 00000007 1078dffc 0 0 0' stores to
++                 * 1078dffc, ctl 4 'c0043400 00000004 0 0 1078dffc 0' loads from it).  The write offset
++                 * register it loads is the one eg_so_exec advances, so the store's filled size is what the
++                 * driver restores across a command-buffer boundary: draw, store, [readback], load, draw
++                 * (piglit intervening-read's exact sequence, both observed on the ring) */
+         if (cnt >= 4) {
+             uint32_t ctl = b[0];
+             unsigned buf = (ctl >> 8) & 3;
+-            uint64_t addr = ((uint64_t)(b[2] & 0xff) << 32) | (b[1] & ~3u);
++            uint64_t daddr = ((uint64_t)(b[2] & 0xff) << 32) | (b[1] & ~3u);
++            uint64_t saddr = ((uint64_t)(cnt >= 5 ? (b[4] & 0xff) : 0) << 32) | b[3];
+             uint32_t src = (ctl >> 1) & 3;
+             if (buf < 4) {
+                 if (ctl & 1) {
+                     uint32_t v = cpu_to_le32(CTX(0x28adc + 16 * buf));
+-                    eg_mem_rw(s, addr, &v, 4, true);
++                    eg_mem_rw(s, daddr, &v, 4, true);
+                 } else if (src == 0) {
+                     CTX(0x28adc + 16 * buf) = b[3];
+                 } else if (src == 2) {
+                     uint32_t v;
+-                    if (eg_mem_rw(s, addr, &v, 4, false)) {
++                    if (eg_mem_rw(s, saddr, &v, 4, false)) {
+                         CTX(0x28adc + 16 * buf) = le32_to_cpu(v);
+                     }
+                 }

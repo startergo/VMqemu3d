@@ -1,0 +1,67 @@
+From: startergo
+Subject: [PATCH] ati-evergreen: CB_BLENDn_CONTROL constant-alpha blend factors (codes 19/20); SRC1 codes refused
+
+Mesa's evergreend.h (V_028780_BLEND_*) numbers the blend factors 15 SRC1_COLOR, 16 INV_SRC1_COLOR, 17 SRC1_ALPHA,
+18 INV_SRC1_ALPHA (dual-source), 19 CONST_ALPHA, 20 ONE_MINUS_CONST_ALPHA. The device mapped 15/16 to Metal's
+constant-alpha factors and refused everything above 16, so every GL_CONSTANT_ALPHA / GL_ONE_MINUS_CONSTANT_ALPHA draw
+was refused (the largest refusal family of a piglit sweep), and a dual-source draw would have blended with the
+constant alpha. Now 19/20 map to MTLBlendFactorBlendAlpha / OneMinusBlendAlpha (the alpha of CB_BLEND_RED..ALPHA,
+already set per draw) and 15..18 refuse with "blend factor N (SRC1 dual-source) not modelled".
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870): glean/blendFunc FAIL -> PASS (1216 blend refusals -> 0
+in its run; it passes on the real HD 5770). A new glfeat case blend_const_alpha fails on the previous build and passes
+with this change; glfeat 162 cases = 160 pass / 2 fail (point_smooth_stipple, tex_rgb10_a2). The ARB_blend_func_extended
+tests skip on this driver, and no SRC1 factor appeared in the measured boots.
+
+---
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index e1568a8ab..d505a882f 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -131,7 +131,7 @@ typedef struct EgMetalDraw {
+     uint32_t xshift;
+     uint32_t write_mask;            /* CB_TARGET_MASK[3:0] */
+     uint32_t blend;                 /* CB_BLEND0_CONTROL (bit 30 enable) */
+-    float blend_color[4];           /* CB_BLEND_RED/GREEN/BLUE/ALPHA: the constant blend colour (factors 13-16) */
++    float blend_color[4];           /* CB_BLEND_RED/GREEN/BLUE/ALPHA: the constant blend colour (factors 13/14 RGB, 19/20 alpha) */
+     int rop;                        /* 1 + CB_COLOR_CONTROL.ROP3 minterm code, pattern-less logic op; 0 = none */
+     uint32_t st_ctl;                /* stencil, packed from DB_DEPTH_CONTROL (eg_draw): front func [2:0], fail [6:4],
+                                      * zpass [10:8], zfail [14:12]; back fail [18:16], zpass [22:20], zfail [26:24],
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index dba5d9cbd..7517237f1 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -360,8 +360,14 @@ static MTLBlendFactor bf(uint32_t v)
+     case 12: return MTLBlendFactorOneMinusSourceAlpha;    /* BOTH_ONE_MINUS_SRC_ALPHA */
+     case 13: return MTLBlendFactorBlendColor;             /* CONST_COLOR */
+     case 14: return MTLBlendFactorOneMinusBlendColor;     /* ONE_MINUS_CONST_COLOR */
+-    case 15: return MTLBlendFactorBlendAlpha;             /* CONST_ALPHA */
+-    case 16: return MTLBlendFactorOneMinusBlendAlpha;     /* ONE_MINUS_CONST_ALPHA */
++    /* 15..18 (SRC1_COLOR / INV_SRC1_COLOR / SRC1_ALPHA / INV_SRC1_ALPHA, evergreend.h:849-852) are the
++     * dual-source factors: refused in eg_mtl_blend — a second fragment colour is not exported.  (They were
++     * mapped here to BlendAlpha / OneMinusBlendAlpha, i.e. the CONST_ALPHA pair of codes 19/20, which was
++     * wrong twice: a SRC1 draw silently blended with the constant alpha, and the real CONST_ALPHA codes
++     * were left unmodelled — the 1217-line refusal family of the 2026-11-26 piglit sweep, all from
++     * glean/blendFunc.) */
++    case 19: return MTLBlendFactorBlendAlpha;             /* CONST_ALPHA */
++    case 20: return MTLBlendFactorOneMinusBlendAlpha;     /* ONE_MINUS_CONST_ALPHA */
+     }
+     return MTLBlendFactorOne;
+ }
+@@ -390,7 +396,15 @@ static bool eg_mtl_blend(MTLRenderPipelineColorAttachmentDescriptor *ca, uint32_
+                       sep ? (blend >> 16) & 0x1f : blend & 0x1f,
+                       sep ? (blend >> 24) & 0x1f : (blend >> 8) & 0x1f };
+     for (int i = 0; i < 4; i++) {
+-        if (fs[i] > 16) {      /* 11 BOTH_*_SRC_ALPHA decodes per position; 17+ is dual-source: not modelled */
++        /* 11 BOTH_*_SRC_ALPHA decodes per position (bf); 15..18 = the SRC1_* dual-source factors — the
++         * shader side exports one colour, so a second blend source cannot exist (the guest's GL 2.1 stack
++         * has no ARB_blend_func_extended, nothing emits them); 21..31 are undefined codes */
++        if (fs[i] >= 15 && fs[i] <= 18) {
++            snprintf(why, len, "CB_BLEND%d_CONTROL %08x: blend factor %u (SRC1 dual-source) not modelled",
++                     n, blend, fs[i]);
++            return false;
++        }
++        if (fs[i] > 20) {
+             snprintf(why, len, "CB_BLEND%d_CONTROL %08x: blend factor %u not modelled", n, blend, fs[i]);
+             return false;
+         }

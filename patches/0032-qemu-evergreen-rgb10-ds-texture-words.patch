@@ -1,0 +1,364 @@
+From: startergo
+Subject: [PATCH] ati-evergreen: RGB10 and packed depth/stencil texture words (10_10_10_2, 8_24, X24_8_32_FLOAT)
+
+Three texture formats whose bit layouts Metal has no equivalent for; Apple's 10.6.8 driver samples them and fills
+them with upload draws. Each is now carried as raw words with an explicit unpack (resource side) and pack (colour
+target side, the staging route):
+
+- FMT_10_10_10_2 (GL_RGB10, GL_RGB10_A2): the driver's words are r[31:22] g[21:12] b[11:2] a[1:0] (measured: red
+  ffc00003, white ffffffff); unpacked to an RGBA16 image, packed back after the draw.
+- FMT_8_24 (GL_DEPTH24_STENCIL8 textures): X = z24, Y = s8 (word = z24 | s8 << 24), at non-depth-image bases.
+- FMT_X24_8_32_FLOAT (GL_DEPTH32F_STENCIL8 textures): X = the 32-bit float depth, Y = s8 in the next word; refused at
+  depth-image bases (a float view of 8-byte texels failed Metal's stride validation and stopped QEMU).
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870): piglit-2012 texwrap-2D-GL_RGB10{,-bordercolor},
+GL_RGB10_A2{,-bordercolor}, GL_DEPTH24_STENCIL8{,-bordercolor}, GL_DEPTH32F_STENCIL8{,-bordercolor} — rows that pass
+on the real HD 5770 — 0 -> 8 of 8. glfeat 168 cases = 165 pass / 3 fail (point_smooth_stipple, and tf_query /
+tf_query_discard after an occlusion query in the same process); tex_rgb10_a2 now passes. A depth/stencil piglit
+sweep of 121 rows: 109 pass (104 before).
+
+---
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index 5791149ed..b6c15ff5c 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -20,9 +20,14 @@ typedef struct EgMetal EgMetal;
+ 
+ enum { EGM_BGRA8, EGM_RGBA8, EGM_R16, EGM_R8, EGM_RG8, EGM_B5G6R5, EGM_R32F, EGM_RGBA32F, EGM_R32UI, EGM_RGBA32UI, EGM_R8UI,
+        EGM_RGBA16F, EGM_BGR5A1, EGM_ABGR4, EGM_A1BGR5, EGM_RGBA16, EGM_RG16, EGM_R16F, EGM_RG16F, EGM_RG32F,
+-       EGM_RGB10A2, EGM_RG11B10F, EGM_RGB9E5F,
++       EGM_RGB10A2, EGM_RG11B10F, EGM_RGB9E5F, EGM_RGB10A2_UNP,
+        EGM_NONE /* no colour output (depth-only draw): a private dummy target, nothing written */ };
+ 
++/* EGM_RGB10A2_UNP: the CPU-unpacked view of a FMT_10_10_10_2 (GL_RGB10 / GL_RGB10_A2) word image: an RGBA16
++ * unorm buffer whose Metal r, g, b, a hold the hardware components W, Z, Y, X (r = bits [31:22], g = [21:12],
++ * b = [11:2], a = the 2-bit field [1:0] of the guest word — the GL UNSIGNED_INT_10_10_10_2 layout, the hardware's
++ * low-to-high component numbering).  Metal itself has no 10_10_10_2 with the 2-bit channel at the low bits. */
++
+ /* integer formats: read and written as raw bits (no conversion, no blending) */
+ static inline int egm_is_int(int f) { return f == EGM_R32UI || f == EGM_RGBA32UI || f == EGM_R8UI; }
+ 
+@@ -141,7 +146,9 @@ typedef struct EgMetalDraw {
+     uint32_t rt_ds;                 /* the target is a D/S readback staging: CB_COLOR0_INFO 0x11 (COLOR_8_24) or
+                                         0x13 (COLOR_24_8); rendered into an RGBA32F and packed to the packed
+                                         layout by the caller after the draw (rt_host then holds w * 16 bytes per
+-                                        row of floats, not the target bytes) */
++                                        row of floats, not the target bytes).  0x1b: a FMT_10_10_10_2 word target
++                                        (the RGB10 pack route), packed with the COMP_SWAP in rt_pk10 */
++    uint8_t rt_pk10;                /* the 0x1b rt_ds route's COMP_SWAP + 1 (0: not this route) */
+     uint32_t scissor[4];            /* x, y, w, h */
+     /* pixels the draw lands right of the target's origin: a linear target whose address is not 256-byte aligned
+      * (CB_COLOR0_VIEW SLICE_START, see ati-evergreen-stub.c); what passes the row's end goes on the next row */
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index aa05da000..4da28d8c6 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -140,6 +140,7 @@ static MTLPixelFormat fmt_of(int f)
+     case EGM_ABGR4: return MTLPixelFormatABGR4Unorm;
+     case EGM_A1BGR5: return MTLPixelFormatA1BGR5Unorm;
+     case EGM_RGBA16: return MTLPixelFormatRGBA16Unorm;
++    case EGM_RGB10A2_UNP: return MTLPixelFormatRGBA16Unorm;
+     case EGM_R32F: return MTLPixelFormatR32Float;
+     case EGM_RGBA32F: return MTLPixelFormatRGBA32Float;
+     case EGM_R32UI: return MTLPixelFormatR32Uint;
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 24fe50bf7..b83b84934 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -4193,6 +4193,7 @@ have_programs:
+         (((info >> 12) & 7) != 0 && !((fmt == 0x0d || fmt == 0x22) && (num == 4 || num == 5 || num == 7)) &&
+          !((fmt == 0x20 || fmt == 0x23 || fmt == 0x0e) && num == 7) &&
+          !((fmt == 0x06 || fmt == 0x10 || fmt == 0x1e || fmt == 0x16) && num == 7) &&
++         !(fmt == 0x1c && num == 7) &&
+          !(fmt == 0x01 && (num == 4 || num == 5))))) {
+         const char *clause = ((ctl >> 4) & 7) != 1 ? "mode" :
+                              (md.rop == 0 && ((ctl >> 16) & 0xff) != 0xcc) ? "rop3-pattern" : "number-type";
+@@ -4203,15 +4204,33 @@ have_programs:
+     if (depth_only) {
+         md.rt.fmt = EGM_NONE;
+         bpp = 1;
+-    } else if ((fmt == 0x11 || fmt == 0x13) && eg_vram_off(s, (uint64_t)CTX(0x28c60) << 8) < 0) {
+-        /* COLOR_8_24 / COLOR_24_8 in the GART: the D/S readback extract's staging (the RECTLIST vs 00984400 /
++    } else if (fmt == 0x11 || fmt == 0x13) {
++        /* COLOR_8_24 / COLOR_24_8: in the GART, the D/S readback extract's staging (the RECTLIST vs 00984400 /
+          * ps 00986000 the driver issues after its decompress for glReadPixels of depth/stencil from an FBO; the
+          * default framebuffer's copy is synthesized by eg_ds_copy_to_staging and never gets here).  The extract
+          * exports the depth and stencil as two floats, so it is rendered into an RGBA32F and packed to the
+-         * staging's packed layout after the draw.  A VRAM target of this format stays refused (none measured). */
++         * staging's packed layout after the draw.  A VRAM target of this format is the DEPTH24_STENCIL8 texture
++         * upload draw (measured 2026-11-26, texwrap-2D-GL_DEPTH24_STENCIL8: draw #1047, cb0 0000a99000
++         * COLOR_8_24 swap 0, the staged source a 0x11 GART texture with DST_SEL (0,1,4,5) — the de-pack
++         * exports (z, s) as two floats, the same pair the extract's pack packs): it takes the same RGBA32F
++         * staging + pack route (the host staging is forced whatever the target's memory is), and the packed
++         * words retire any D/S image state at the base — the surface there is a word image now. */
+         md.rt.fmt = EGM_RGBA32F;
+         md.rt_ds = fmt;
++        md.rt_pk10 = 0;
+         bpp = 4;
++    } else if (fmt == 0x1c && num == 7) {
++        /* COLOR_X24_8_32_FLOAT (8 bytes per texel: the 32F depth in bits [31:0], the stencil in [39:32] —
++         * eg_ds_copy_to_staging packs the driver's own decompress the same way).  In the GART, the
++         * DEPTH32F_STENCIL8 readback extract's staging; in VRAM, the texture upload draw (measured
++         * 2026-11-26, the texwrap D32FS8 rows: the upload's CB_COLOR0_INFO 00507270 = fmt 0x1c num 7 at the
++         * VRAM texture, the staged source a fmt-0x1c GART texture with DST_SEL (0,1,4,5) — X = the 32F
++         * depth, Y = the s8, the de-pack exports (z, s)).  Both render into an RGBA32F and pack the words
++         * after the draw; a VRAM target retires any D/S image state at the base like the 8_24 route. */
++        md.rt.fmt = EGM_RGBA32F;
++        md.rt_ds = fmt;
++        md.rt_pk10 = 0;
++        bpp = 8;
+     } else {
+         md.rt.fmt = eg_cb_format(info, md.osw, &bpp, why, sizeof(why));
+         if (md.rt.fmt < 0) {
+@@ -4230,6 +4249,24 @@ have_programs:
+         md.rt.w = md.rt.pitch / bpp;
+         md.rt.h = (uint32_t)(((uint64_t)(CTX(0x28c68 + cbr) & 0x3fffff) + 1) * 64 / md.rt.w);
+     }
++    if (md.rt.fmt == EGM_RGB10A2) {
++        /* COLOR_10_10_10_2 target (the RGB10 / RGB10_A2 texture upload draws, the generatemipmap RGB10 levels,
++         * the FBO clears): the words the guest reads pack r[31:22] g[21:12] b[11:2] a[1:0] (the resource
++         * decode's numbering, measured 2026-11-26) and no Metal format matches them, so the draw renders into
++         * an RGBA32F staging (the rt_ds route of the D/S readback extract; the identity osw keeps the staging
++         * in export order) and the words are packed after it with the 4-channel COMP_SWAP table — the same
++         * field assignment the 8_8_8_8 decode uses, which is what makes the driver's WZYX DST_SEL uploads
++         * round-trip.  A VRAM target takes the same host-staging route: the packed words are written back
++         * through eg_mem_rw after the draw. */
++        md.rt_ds = 0x1b;
++        md.rt_pk10 = (uint8_t)((info >> 15) & 3) + 1;
++        md.rt.fmt = EGM_RGBA32F;
++        off = -1;        /* force the host-staging route whatever the target's memory is (rt_mc unchanged) */
++    }
++    if (md.rt_ds && off >= 0) {
++        off = -1;        /* the D/S extract staging was GART-only until 2026-11-26; a VRAM 8_24 word target
++                          * (the DEPTH24_STENCIL8 texture upload) takes the same host staging + pack route */
++    }
+     /* this draw's sample count: PA_SC_AA_CONFIG MSAA_NUM_SAMPLES [1:0] is log2 of it (Mesa
+      * evergreen_state.c:1686, util_logbase2(nr_samples)); 0 (not 1) when it says single-sample — the field's
+      * convention is "0 = single-sample" (eg_pend and the scanout rows test !md.rt.samples, and a plain draw
+@@ -4738,6 +4775,26 @@ have_programs:
+             tf = EGM_R32F;
+             tb = 4;
+         }
++        /* FMT_24_8 at any other base: a DEPTH24_STENCIL8 texture — the words (z24 | s8 << 24, COLOR_8_24's
++         * layout) are gathered and decoded by the branch below the compressed one; tf is only set here so
++         * the format gate at the loop's head lets it through (the decode overrides pitch and format). */
++        if (tf < 0 && (w[7] & 0x3f) == 0x11 && (w[0] & 7) < 2) {   /* plain 1D / 2D */
++            tf = EGM_RGBA32F;
++            tb = 4;
++        }
++        /* FMT_X24_8_32_FLOAT: a DEPTH32F_STENCIL8 texture — 8 bytes per texel (the 32F depth in bits [31:0],
++         * the stencil in [39:32]); the words are gathered and decoded by the same branch (its sel is
++         * (0,1,4,5) on the staged upload source — X = the depth, Y = the stencil — and (0,0,0,5) on the
++         * texture, measured 2026-11-26).  A base in zbases is a D/S surface this device keeps an image at:
++         * there is no 0x1c image route (the 0x11 escape is fmt-0x11 only), so it stays refused — setting tf
++         * there would send the normal path into an RGBA32F view of 8-byte words (bytesPerRow 2048 < 4096),
++         * which Metal asserts on and takes QEMU down (measured: the fbo-clear-formats D32FS8 sweep crashed
++         * exactly there, boot 6). */
++        if (tf < 0 && (w[7] & 0x3f) == 0x1c && (w[0] & 7) < 2 &&
++            !g_hash_table_contains(s->zbases, GSIZE_TO_POINTER((gsize)w[2] << 8))) {
++            tf = EGM_RGBA32F;
++            tb = 8;
++        }
+         /* the same extract's res 1: the stencil surface as FMT_8 with NUM_FORMAT_ALL 1 (integer — the driver
+          * reads the raw byte).  The image is the plane's bytes, and the norm view round-trips them: the extract
+          * exports the sample unchanged and the staging pack multiplies by 255 again.  Scoped to the stencil
+@@ -4934,6 +4991,121 @@ have_programs:
+                                                                  call (eg_border_invert's comment) */
+             continue;
+         }
++        if (bcf == 0x1b && !cube && !arr && !vol) {
++            /* FMT_10_10_10_2 (GL_RGB10 / GL_RGB10_A2): the words pack r[31:22] g[21:12] b[11:2] a[1:0] — the GL
++             * UNSIGNED_INT_10_10_10_2 layout; in the hardware's low-to-high component numbering X = the 2-bit
++             * alpha at [1:0], Y = blue, Z = green, W = red (measured 2026-11-26: the driver's staged texwrap
++             * upload words are red (1,0,0,1) = ffc00003, white = ffffffff, black = 00000003, cyan = 003fffff,
++             * its DST_SEL is (3,2,1,0)/(3,2,1,5) — r <- W — and its upload draw's COMP_SWAP STD_REV writes the
++             * exports reversed into those fields, so on real HW the words are copied through bit for bit).
++             * Metal has no 10_10_10_2 with the 2-bit channel at the low bits (RGB10A2Unorm keeps it high), so
++             * the words are gathered (VRAM or GART, at this resource's own pitch) and unpacked into an unorm16
++             * RGBA image the sampler filters natively; the sel maps through the same component row as
++             * EGM_ABGR4 (Metal r holds W).  Mip levels 1.. stay raw words (open; no measured case). */
++            static const uint8_t unp10_sel[8] = { 3, 2, 1, 0, 4, 5, 6, 7 };   /* sel (component) -> Metal channel */
++            uint64_t len = (uint64_t)md.tex[i].pitch * rows;
++            g_autofree uint8_t *src = g_malloc(len);
++            if (len > (64 << 20) || !eg_mem_rw(s, (uint64_t)w[2] << 8, src, len, false)) {
++                snprintf(why, sizeof(why), "texture res %d at %010" PRIx64 " not readable: words %08x %08x"
++                         " %08x %08x %08x %08x %08x %08x", pg->psb.tex_res[i], (uint64_t)w[2] << 8,
++                         w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
++                eg_refuse(s, why);
++                goto out;
++            }
++            md.tex[i].fmt = EGM_RGB10A2_UNP;
++            {
++                uint32_t wstride = md.tex[i].pitch / 4;      /* words per row, at the resource's own pitch */
++                md.tex[i].pitch = md.tex[i].w * 8;
++                texbuf[i] = g_malloc0((size_t)md.tex[i].pitch * md.tex[i].h);
++                const uint32_t *wd = (const uint32_t *)(const void *)src;
++                uint16_t *px = (uint16_t *)(void *)texbuf[i];
++                for (uint32_t y = 0; y < md.tex[i].h; y++) {
++                    for (uint32_t x = 0; x < md.tex[i].w; x++) {
++                        uint32_t v = wd[(size_t)y * wstride + x];
++                        /* W = r (bits 31:22), Z = g (21:12), Y = b (11:2), X = a (1:0) */
++                        *px++ = (uint16_t)((v >> 22) * 65535 / 1023);
++                        *px++ = (uint16_t)(((v >> 12) & 0x3ff) * 65535 / 1023);
++                        *px++ = (uint16_t)(((v >> 2) & 0x3ff) * 65535 / 1023);
++                        *px++ = (uint16_t)((v & 3) * 21845);      /* 3 -> 65535 */
++                    }
++                }
++            }
++            md.tex[i].host = texbuf[i];
++            md.tdim[i][2] = md.tex[i].w;
++            md.tdim[i][3] = md.tex[i].h;
++            eg_grade_in(s, 't', (uint64_t)w[2] << 8, len);
++            md.samp[i] = s->st[5][pg->psb.tex_samp[i] * 3];
++            md.samp1[i] = s->st[5][pg->psb.tex_samp[i] * 3 + 1];
++            eg_cap_mem(s, "TEXR", (uint64_t)w[2] << 8, len, false);     /* the words as gathered */
++            eg_tex_extras(s, &md, i, pg->psb.tex_samp[i], 1, pg->psb.tex_unnorm[i], w[4]);
++            md.unnorm[i] = pg->psb.tex_unnorm[i];
++            for (int k = 0; k < 4; k++) {
++                md.tsw[i][k] = unp10_sel[(w[4] >> (16 + 3 * k)) & 7];
++            }
++            eg_border_invert(md.tx[2 * i], md.tsw[i]);
++            continue;
++        }
++        if ((bcf == 0x11 || bcf == 0x1c) && !cube && !arr && !vol &&
++            !g_hash_table_contains(s->zbases, GSIZE_TO_POINTER((gsize)w[2] << 8))) {
++            /* FMT_24_8 (GL_DEPTH24_STENCIL8, bcf 0x11) or FMT_X24_8_32_FLOAT (GL_DEPTH32F_STENCIL8, bcf 0x1c)
++             * as a texture whose base this device keeps no D/S image at (not in zbases — the readback
++             * extract's res 0 and the FBO attachments are, and the 0x11 CB pack
++             * route below retires the base it writes words to): the words pack z24[23:0] | s8[31:24]
++             * (COLOR_8_24's layout, the components X = z24, Y = s8 — measured 2026-11-26, the texwrap
++             * D24S8 rows: the upload draw #1047's staged source is a 0x11 GART texture with DST_SEL
++             * (0,1,4,5) and its CB target is COLOR_8_24 swap 0, so the de-pack exports (z, s) as two
++             * floats, the same pair the D/S extract packs).  The words are gathered and unpacked into an
++             * RGBA32F image (r = float(z24/2^24), g = s8/255); the texture's sel (0,0,0,5) reads the depth
++             * through all three colour channels, the staged source's sel (0,1,4,5) reads (z, s).  Mip
++             * levels 1.. stay raw words (open; no measured case). */
++            uint64_t len = (uint64_t)md.tex[i].pitch * rows;
++            g_autofree uint8_t *src = g_malloc(len);
++            if (len > (64 << 20) || !eg_mem_rw(s, (uint64_t)w[2] << 8, src, len, false)) {
++                snprintf(why, sizeof(why), "texture res %d at %010" PRIx64 " not readable: words %08x %08x"
++                         " %08x %08x %08x %08x %08x %08x", pg->psb.tex_res[i], (uint64_t)w[2] << 8,
++                         w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
++                eg_refuse(s, why);
++                goto out;
++            }
++            md.tex[i].fmt = EGM_RGBA32F;
++            {
++                uint32_t wstride = md.tex[i].pitch / 4;      /* words per row, at the resource's own pitch */
++                md.tex[i].pitch = md.tex[i].w * 16;
++                texbuf[i] = g_malloc0((size_t)md.tex[i].pitch * md.tex[i].h);
++                const uint32_t *wd = (const uint32_t *)(const void *)src;
++                float *px = (float *)(void *)texbuf[i];
++                for (uint32_t y = 0; y < md.tex[i].h; y++) {
++                    for (uint32_t x = 0; x < md.tex[i].w; x++) {
++                        if (bcf == 0x11) {
++                            uint32_t v = wd[(size_t)y * wstride + x];
++                            *px++ = (float)(v & 0xffffff) / 16777216.0f;   /* X = z24 */
++                            *px++ = (float)(v >> 24) / 255.0f;             /* Y = s8 */
++                        } else {    /* 0x1c: FMT_X24_8_32_FLOAT, two words per texel */
++                            const uint32_t *v = wd + (size_t)y * wstride + x * 2;
++                            float zf = *(const float *)(const void *)v;
++                            *px++ = MAX(0.0f, MIN(zf, 1.0f));               /* X = zf32 */
++                            *px++ = (float)(v[1] & 0xff) / 255.0f;          /* Y = s8 */
++                        }
++                        *px++ = 0.0f;
++                        *px++ = 1.0f;
++                    }
++                }
++            }
++            md.tex[i].host = texbuf[i];
++            md.tdim[i][2] = md.tex[i].w;
++            md.tdim[i][3] = md.tex[i].h;
++            eg_grade_in(s, 't', (uint64_t)w[2] << 8, len);
++            md.samp[i] = s->st[5][pg->psb.tex_samp[i] * 3];
++            md.samp1[i] = s->st[5][pg->psb.tex_samp[i] * 3 + 1];
++            eg_cap_mem(s, "TEXR", (uint64_t)w[2] << 8, len, false);     /* the words as gathered */
++            eg_tex_extras(s, &md, i, pg->psb.tex_samp[i], 1, pg->psb.tex_unnorm[i], w[4]);
++            md.unnorm[i] = pg->psb.tex_unnorm[i];
++            for (int k = 0; k < 4; k++) {
++                md.tsw[i][k] = (w[4] >> (16 + 3 * k)) & 7;   /* RGBA32F: Metal r = X, g = Y — the sel as set */
++            }
++            eg_border_invert(md.tx[2 * i], md.tsw[i]);
++            continue;
++        }
+         if (cube) {
+             rows = 6 * eg_cube_rows(s, w, md.tex[i].h);
+             md.tex[i].h = rows;
+@@ -5401,7 +5573,60 @@ have_programs:
+          * page's old bytes, read before the draw, over the pixel just written (RESULTS 2026-11-16 06:xx). */
+         size_t len = (size_t)md.rt.pitch * md.rt.h;
+         uint8_t *wr = rt_host;
+-        if (md.rt_ds) {
++        if (md.rt_ds == 0x1b) {
++            /* the 10_10_10_2 pack route: the staging's floats are the shader exports (the identity osw); the
++             * fields X[1:0] (2 bits), Y[11:2], Z[21:12], W[31:22] take the exports the 4-channel COMP_SWAP table
++             * assigns (the same rows the 8_8_8_8 decode uses) — the resource decode's component numbering, so
++             * the driver's WZYX DST_SEL uploads round-trip through the swap (measured 2026-11-26). */
++            static const uint8_t sw4f[4][4] = {
++                { 0, 1, 2, 3 }, { 2, 1, 0, 3 }, { 3, 2, 1, 0 }, { 3, 0, 1, 2 },
++            };
++            const uint8_t *sw = sw4f[md.rt_pk10 - 1];
++            const float *f = (const float *)rt_host;
++            uint32_t rw = md.rt.pitch / 4;    /* words per row: never past the target's own row */
++            rt_pk = g_malloc(len);
++            for (uint32_t y = 0; y < md.rt.h; y++) {
++                for (uint32_t x = 0; x < md.rt.w && x < rw; x++) {
++                    const float *p = f + ((size_t)y * md.rt.w + x) * 4;
++                    uint32_t q[4];
++                    for (int k = 0; k < 4; k++) {
++                        int32_t v = (int32_t)(p[sw[k]] * (k ? 1023.0f : 3.0f) + 0.5f);
++                        q[k] = MAX(0, MIN(v, k ? 1023 : 3));
++                    }
++                    *(uint32_t *)(void *)(rt_pk + (size_t)y * md.rt.pitch + x * 4) =
++                        q[0] | q[1] << 2 | q[2] << 12 | q[3] << 22;
++                }
++            }
++            wr = rt_pk;
++            char n[128];
++            snprintf(n, sizeof(n), "10_10_10_2 staged %010" PRIx64 ": %ux%u pitch %u, swap %u", rt_mc, md.rt.w,
++                     md.rt.h, md.rt.pitch, md.rt_pk10 - 1);
++            eg_note(s, n);
++        } else if (md.rt_ds == 0x1c) {
++            /* COLOR_X24_8_32_FLOAT: two words per texel — the 32F depth bits then the stencil byte (the
++             * layout of eg_ds_copy_to_staging; measured 2026-11-26, the texwrap D32FS8 rows).  The staging's
++             * first float is the depth as the de-pack sampled it (the original f32), the second the stencil. */
++            const float *f = (const float *)rt_host;
++            uint32_t rw = md.rt.pitch / 8;    /* texels per row: never past the target's own row */
++            rt_pk = g_malloc(len);
++            for (uint32_t y = 0; y < md.rt.h; y++) {
++                for (uint32_t x = 0; x < md.rt.w && x < rw; x++) {
++                    const float *p = f + ((size_t)y * md.rt.w + x) * 4;
++                    float z = MAX(0.0f, MIN(p[0], 1.0f));
++                    uint32_t zf;
++                    memcpy(&zf, &z, 4);
++                    uint32_t s8 = (uint32_t)(p[1] * 255.0f + 0.5f) & 0xff;
++                    uint32_t *w2 = (uint32_t *)(void *)(rt_pk + (size_t)y * md.rt.pitch + x * 8);
++                    w2[0] = zf;
++                    w2[1] = s8;
++                }
++            }
++            wr = rt_pk;
++            char n[128];
++            snprintf(n, sizeof(n), "D/S extract staged %010" PRIx64 ": %ux%u pitch %u, fmt %#x", rt_mc, md.rt.w,
++                     md.rt.h, md.rt.pitch, md.rt_ds);
++            eg_note(s, n);
++        } else if (md.rt_ds) {
+             /* the D/S readback extract's two floats to the staging's packed word: COLOR_8_24 = stencil [31:24] |
+              * depth24 [23:0] (the same packing the DB->CB synthesis writes — measured), COLOR_24_8 the reverse.
+              * The depth float is z24/2^24 exactly (the z24 kernel), so the *2^24 reproduces z24 bit for bit. */
+@@ -5435,6 +5660,15 @@ have_programs:
+             eg_mem_rw(s, rt_mc + a, wr + a, (uint32_t)(b - a), true);
+             a = b;
+         }
++        if (md.rt_ds && md.rt_ds != 0x1b && eg_vram_off(s, rt_mc) >= 0) {
++            /* the packed 8_24 words replace whatever D/S image state this device kept at the base: a
++             * DEPTH24_STENCIL8 texture upload wrote it (measured 2026-11-26 — the texwrap rows' VRAM
++             * texture at a base a stale zbases entry points at).  The 0x11 resource decode must read
++             * the words, not the old image, and a zdirty entry must not write the image over the words. */
++            g_hash_table_remove(s->zbases, GSIZE_TO_POINTER((gsize)rt_mc));
++            g_hash_table_remove(s->zdirty, GSIZE_TO_POINTER((gsize)rt_mc));
++            g_hash_table_remove(s->sdirty, GSIZE_TO_POINTER((gsize)rt_mc));
++        }
+         s->rb_n++;
+         s->rb_bytes += (size_t)md.rt.pitch * md.rt.h;
+         if (eg_on(s, EGD_READBACK)) {

@@ -1,0 +1,171 @@
+From: startergo
+Subject: [PATCH] ati-evergreen: long runs of identical TEX clauses become an MSL loop; a D32FS8 texture at a live depth base reads the device's image
+
+- Metal returns zero past a static count of dependent sample statements: a host-side repro of the generated
+  statement shape passes 1016 chained samples and returns 0 at 1017; a loop of 8192 iterations passes. The
+  translator now emits a run of 512 or more byte-identical TEX CF clauses as an MSL for loop instead of unrolling it.
+- A FMT_X24_8_32_FLOAT (0x1c) texture bound at a live depth base has no words in VRAM there; it now gathers this
+  device's own R32F depth image and exposes (z, 0, 0, 1); eg_zdirty_flush's accepted-view list gains 0x1c. The
+  gather is placed after the width / height decode.
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870): piglit-2012 shaders/fp-indirections2 and
+ARB_depth_buffer_float fbo-depth-GL_DEPTH32F_STENCIL8-tex1d (pass on the real HD 5770) 0 -> 2; re-verified 2026-11-29
+against 80a3cc888.
+
+---
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 0b1c3a6e3..fc1450ff8 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -1122,6 +1122,44 @@ static void program(Ctx *c, const uint8_t *fs, size_t fs_len, EgxBind *fsb)
+         case 0x00:                                                  /* NOP */
+             break;
+         case 0x01: case 0x02:                                       /* TEX, VTX */
++            if (inst == 0x01) {
++                /* A run of byte-identical TEX clauses (piglit fp-indirections2 chains up to 1024 SAMPLEs
++                 * through R0.x) is emitted as a loop instead of unrolled: Metal mis-executes a statically
++                 * unrolled dependent-sample chain past ~1016 statements — measured 2026-11-29 on the host
++                 * device with the exact generated statement shape (tests: 1016 chained samples pass, 1017
++                 * return 0; two independent 515-sample chains pass; a for-loop of 8192 iterations of the
++                 * same statement passes) — the limit is the static count of dependent sample statements,
++                 * not the instruction count and not the dynamic depth.  The loop is semantically identical
++                 * to the unrolled clauses: the clause words are equal (same instruction, same registers,
++                 * same count), a TEX clause cannot change st, and the gradients a clause sets are re-set
++                 * from the same registers each iteration.  Only runs that reach for Metal's cliff loop;
++                 * shorter ones keep the unrolled form so no other program's MSL changes. */
++                uint32_t addr = w0 & 0xffffff, cnt = ((w1 >> 10) & 0x3f) + 1, run = 1;
++                while ((pc + run) * 8 + 8 <= c->len) {
++                    uint32_t n1 = w32(c, (pc + run) * 8 + 4);
++                    if (((n1 >> 22) & 0xff) != 0x01 || n1 != w1 || (n1 >> 21) & 1) {
++                        break;
++                    }
++                    uint32_t n0 = w32(c, (pc + run) * 8), na = n0 & 0xffffff;
++                    int same = 1;
++                    for (uint32_t i = 0; same && i < cnt * 4; i++) {
++                        same = w32(c, addr * 8 + i * 4) == w32(c, na * 8 + i * 4);
++                    }
++                    if (!same) {
++                        break;
++                    }
++                    run++;
++                }
++                if (run >= 512) {
++                    bp(c->o, "    // TEX @%u x%u (a run of %u identical clauses - looped, see the comment"
++                             " in ati-evergreen-shader.c)\n    if (st == 0u) {\n"
++                             "      for (uint egr = 0u; egr < %uu; egr++) {\n", addr, run, run, run);
++                    fetch_clause(c, addr, cnt);
++                    bp(c->o, "      }\n    }\n");
++                    pc += run - 1;
++                    break;
++                }
++            }
+             bp(c->o, "    // %s @%u\n    if (st == 0u) {\n", inst == 1 ? "TEX" : "VTX", w0 & 0xffffff);
+             fetch_clause(c, w0 & 0xffffff, ((w1 >> 10) & 0x3f) + 1);
+             bp(c->o, "    }\n");
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 62b24c003..0e7d1e446 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -2422,7 +2422,7 @@ static void eg_zdirty_flush(AtiEgStub *s, uint64_t zbase, gpointer zd, uint32_t
+      * a 448-wide one), so epitch*erows routinely exceeds the plane's texels while the entry is perfectly live —
+      * the zw rows' flush was retired by that misfire (entry 512x256 over plane 256x256).  A DB whose rows run
+      * more than 32 past the plane's height describes a taller surface than the plane, i.e. another one. */
+-    if ((bcf0 != 0x11 && bcf0 != 0x0e && bcf0 != 0x05 && bcf0 != 0x01) ||
++    if ((bcf0 != 0x11 && bcf0 != 0x1c && bcf0 != 0x0e && bcf0 != 0x05 && bcf0 != 0x01) ||
+         (s->mtl && eg_metal_ds_plane_get(s->mtl, zbase, 0, &pw, &ph) == 0 &&
+          erows * 8 > ph + 32)) {
+         char note[160];
+@@ -4965,12 +4965,16 @@ have_programs:
+     bool cpu_scanned = false;     /* (the Optics export path below scans once per draw) */
+ #endif
+     uint8_t *texbuf[EGX_MAX_TEX] = { NULL }, *vtexbuf[EGX_MAX_TEX] = { NULL };
++    gpointer zdp = NULL;        /* a live zdirty entry at a 0x1c texture's base: gather_d32fs8 (see below) */
++    bool zdgate = false;
+     void *texmb[EGX_MAX_TEX] = { NULL };     /* Metal buffers system-memory textures were gathered into */
+     md.ntex = pg->psb.ntex;
+     for (int i = 0; i < pg->psb.ntex; i++) {
+         const uint32_t *w = &s->st[4][pg->psb.tex_res[i] * 8];
+         uint32_t tb;
+         int tf = eg_tex_fmt(w[7] & 0x3f, (w[4] >> 8) & 3, &tb);
++        zdp = NULL;
++        zdgate = false;
+         /* FMT_24_8 (0x11) is only read where this device keeps a depth image: a DB surface the driver samples
+          * directly (the D/S readback extract of an FBO, res 0 of vs 00984400 / ps 00986000 — its VRAM image is
+          * written by eg_depth_to_vram as float(z24/2^24)).  Elsewhere it stays refused (a sampled DEPTH24_STENCIL8
+@@ -4999,6 +5003,20 @@ have_programs:
+             tf = EGM_RGBA32F;
+             tb = 8;
+         }
++        /* FMT_X24_8_32_FLOAT at a zbases base with a live zdirty entry - the tex1d row's shape (a
++         * DEPTH32F_STENCIL8 texture that is the FBO's own depth attachment, piglit fbo-depth-
++         * GL_DEPTH32F_STENCIL8-tex1d): the words are NOT there.  This device keeps its own R32F image at
++         * that base (eg_zdirty_flush writes it at the DB's pitch, 4 B/texel - a Z_32_FLOAT DB's layout),
++         * while the resource declares the packed (z32f, s8) words (8 B/texel) of an upload, so the word
++         * gather below would stride wrong.  tf is only marked here (the format gate above lets it
++         * through); the image is gathered after the w/h decode - gather_d32fs8 below. */
++        if (tf < 0 && (w[7] & 0x3f) == 0x1c && (w[0] & 7) < 2) {
++            if (g_hash_table_lookup_extended(s->zdirty, GSIZE_TO_POINTER((gsize)w[2] << 8), NULL, &zdp)) {
++                tf = EGM_RGBA32F;
++                tb = 8;
++                zdgate = true;
++            }
++        }
+         /* the same extract's res 1: the stencil surface as FMT_8 with NUM_FORMAT_ALL 1 (integer — the driver
+          * reads the raw byte).  The image is the plane's bytes, and the norm view round-trips them: the extract
+          * exports the sample unchanged and the staging pack multiplies by 255 again.  Scoped to the stencil
+@@ -5075,6 +5093,55 @@ have_programs:
+         md.tex[i].pitch = (((w[0] >> 6) & 0xfff) + 1) * 8 * tb;
+         md.tex[i].w = ((w[0] >> 18) & 0x3fff) + 1;
+         md.tex[i].h = (w[1] & 0x3fff) + 1;
++        if (zdgate) {
++            /* the image gather for the 0x1c-at-a-live-zbase case marked above: flush the entry (so the
++             * image is current), gather this device's own R32F image and expose (z, 0, 0, 1) - the
++             * driver's D/S texture sel (0,0,0,5) reads the depth through r; the stencil stays 0 (the S
++             * plane sits at a base this walk does not see - the same loss the 0x11+zbases escape has).
++             * Without a live entry the pitch is unknown, so that case stays refused (the frontier
++             * moves, it does not regress). */
++            uint32_t zsize = (uint32_t)(gsize)zdp, epitch = ((zsize & 0x7ff) + 1) * 8;
++            uint32_t rows = md.tex[i].h;
++            eg_zdirty_flush(s, (uint64_t)w[2] << 8, zdp, 0x1c, rows);
++            uint64_t len = (uint64_t)epitch * 4 * rows;
++            g_autofree uint8_t *src = g_malloc(len);
++            if (len > (64 << 20) || !eg_mem_rw(s, (uint64_t)w[2] << 8, src, len, false)) {
++                snprintf(why, sizeof(why), "texture res %d at %010" PRIx64 " not readable: words %08x %08x"
++                         " %08x %08x %08x %08x %08x %08x", pg->psb.tex_res[i], (uint64_t)w[2] << 8,
++                         w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
++                eg_refuse(s, why);
++                goto out;
++            }
++            md.tex[i].pitch = md.tex[i].w * 16;
++            texbuf[i] = g_malloc0((size_t)md.tex[i].pitch * md.tex[i].h);
++            {
++                const float *img = (const float *)(const void *)src;
++                float *px = (float *)(void *)texbuf[i];
++                for (uint32_t y = 0; y < md.tex[i].h; y++) {
++                    for (uint32_t x = 0; x < md.tex[i].w; x++) {
++                        float zf = img[(size_t)y * epitch + x];
++                        *px++ = MAX(0.0f, MIN(zf, 1.0f));      /* X = the depth, clamped as the word gather */
++                        *px++ = 0.0f;                          /* Y = the stencil (approximated) */
++                        *px++ = 0.0f;
++                        *px++ = 1.0f;
++                    }
++                }
++            }
++            md.tex[i].host = texbuf[i];
++            md.tdim[i][2] = md.tex[i].w;
++            md.tdim[i][3] = md.tex[i].h;
++            eg_grade_in(s, 't', (uint64_t)w[2] << 8, len);
++            md.samp[i] = s->st[5][pg->psb.tex_samp[i] * 3];
++            md.samp1[i] = s->st[5][pg->psb.tex_samp[i] * 3 + 1];
++            eg_cap_mem(s, "TEXR", (uint64_t)w[2] << 8, len, false);
++            eg_tex_extras(s, &md, i, pg->psb.tex_samp[i], 1, pg->psb.tex_unnorm[i], w[4]);
++            md.unnorm[i] = pg->psb.tex_unnorm[i];
++            for (int k = 0; k < 4; k++) {
++                md.tsw[i][k] = (w[4] >> (16 + 3 * k)) & 7;   /* RGBA32F: the sel as set (Metal r = X) */
++            }
++            eg_border_invert(md.tx[2 * i], md.tsw[i]);
++            continue;
++        }
+         /* a non-mip-filtered sample (sampler WORD0 MIP_FILTER 0 — GL NEAREST / LINEAR) still samples the BASE
+          * level (WORD4 [31:28]), not level 0: the mip path further below is not taken, and binding level 0's
+          * slice read the wrong level whenever BASE_LEVEL > 0 (piglit tex-miplevel-selection-texture2DLod{,

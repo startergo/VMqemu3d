@@ -1,0 +1,37 @@
+From: startergo
+Subject: [PATCH] ui/cocoa: build the Metal layer from the scanout texture when ANGLE gave no device
+
+The ANGLE Metal device query in egl-helpers.c is compiled only when EGL_METAL_DEVICE_ANGLE is
+defined; the libepoxy headers do not define it (ANGLE's eglext_angle.h does, 0x34A6), so the
+built binary has no EGL_EXT_device_query string and qemu_egl_angle_native_device stays NULL.
+cocoa then has no metalLayer, and a native Metal scanout switched the view to a nil layer:
+a white window. The layer and command queue are now created on the first native Metal
+scanout from the texture's own device.
+
+Only reached when no ANGLE device was found; virtio-gpu-virgl requests native sharing only
+when that device is set, so its path is unchanged.
+
+---
+diff --git a/ui/cocoa.m b/ui/cocoa.m
+index 5caa1d228..ce6bc0486 100644
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -1373,6 +1373,18 @@ - (void)scanoutMetalTexture:(id<MTLTexture>)metalTexture origin:(MTLOrigin)origi
+     self.fbOrigin = origin;
+     self.fbSize = size;
+ 
++    if (metalTexture && !_metalLayer) {
++        /*
++         * No ANGLE Metal device was found at init (the libepoxy headers do not define EGL_METAL_DEVICE_ANGLE, so the
++         * device query in egl-helpers.c is compiled out), yet a native Metal scanout arrived: build the layer on the
++         * texture's own device.  Without this the scanout switch removes glLayer and adds a nil layer.
++         */
++        _metalLayer = [[CAMetalLayer alloc] init];
++        _metalLayer.device = metalTexture.device;
++        _metalLayer.framebufferOnly = NO;
++        _metalLayer.autoresizingMask = kCALayerNotSizable;
++        _commandQueue = [metalTexture.device newCommandQueue];
++    }
+     if (metalTexture) {
+         CGFloat scale = self.window.backingScaleFactor;
+         CGRect frame = CGRectMake(0, 0, size.width / scale, size.height / scale);

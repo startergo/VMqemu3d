@@ -1,0 +1,135 @@
+From: startergo
+Subject: [PATCH] ati-evergreen: re-created stencil planes keep the clear value; the D/S staging copy retires stale state; 2D array layers retire per layer
+
+- ds_planes re-created a DB stencil plane with 0 on a size change while the depth plane got the base's remembered
+  clear value. A whole-plane D/S clear never resizes the planes, so a clear that landed on a smaller plane was lost in
+  the rows the later grow added (fbo-generatemipmap-formats leaves a 384x320 plane at a DB base that
+  hiz-stencil-test-window-depth0's window then reuses with DB_STENCIL_CLEAR 3). The new plane is filled with the base's
+  last stencil clear value.
+- The driver recycles freed DB bases as its D/S staging CB. eg_ds_copy_to_staging wrote the packed depth+stencil words
+  there but, unlike the driver's own D/S extract, left the zbases / zdirty / sdirty entries in place; a later
+  DEPTH_COMPONENT32F copy at that base then read the packed 8_24 word for depth 0.75 (00c00000) as its float. The
+  staging copy now retires those entries (packed D/S formats 0x11 / 0x13 / 0x1c, staging in VRAM).
+- A 2D depth array's zdirty entries are retired per layer (slice stride 0x1000), like a cube's six faces; layers 1..n
+  read 0 before.
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870): piglit-2012 general/stencil-twoside,
+hiz/hiz-stencil-test-window-depth0 and fbo/fbo-depth-array (pass on the real HD 5770) 0 -> 3, each passing in two
+runs of the 191-row open-list chunk; re-verified 2026-11-29 against 67948683c.
+
+---
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 75143a910..7bf4bdd21 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -39,6 +39,8 @@
+     bool snap_wanted;
+     NSMutableDictionary *zstate;    /* test/write/func -> MTLDepthStencilState */
+     NSMutableDictionary *zclear;    /* DB_Z_WRITE_BASE -> last clear value */
++    NSMutableDictionary *sclear;    /* DB_Z_WRITE_BASE -> last stencil clear value (the zclear twin: the plane
++                                       * re-created on a size change is filled with it, not 0) */
+     id<MTLTexture> dummy;           /* the colour attachment of depth-only draws (EGM_NONE) */
+     id<MTLTexture> dummy_ms;        /* the same, multisampled: the depth attachment's sample count (Metal: equal) */
+     id<MTLCommandBuffer> last;      /* the last committed draw, not yet waited for (see eg_metal_sync) */
+@@ -200,6 +202,7 @@ static MTLPixelFormat fmt_of_surf(const EgMetalSurface *s)
+         m->rttex = [[NSMutableDictionary alloc] init];
+         m->zstate = [[NSMutableDictionary alloc] init];
+         m->zclear = [[NSMutableDictionary alloc] init];
++        m->sclear = [[NSMutableDictionary alloc] init];
+         m->miptex = [[NSMutableDictionary alloc] init];
+         m->mstex = [[NSMutableDictionary alloc] init];
+         m->rpipe = [[NSMutableDictionary alloc] init];
+@@ -261,6 +264,7 @@ void eg_metal_destroy(EgMetal *m)
+     [m->rttex release];
+     [m->zstate release];
+     [m->zclear release];
++    [m->sclear release];
+     [m->miptex release];
+     [m->mstex release];
+     [m->rpipe release];
+@@ -1173,10 +1177,10 @@ static void ds_ensure(EgMetal *m, uint64_t key, uint32_t w, uint32_t h, uint32_t
+  * ShaderRead — the ZCOPY kernels read it), STENCIL a Stencil8 texture, shared when single-sample (the only
+  * measured way this device's stencil plane reaches the host, getBytes), private for multisample (shared
+  * storage has no multisampled textures).  A size change recreates BOTH planes: first cleared whole to the
+- * base's last depth clear value (stencil 0), THEN the old overlap is blitted back over the clear — in that
+- * order, or the stencil built by an earlier pass of another size is lost (measured 2026-11-22: glfeat
+- * stencil's colour-masked REPLACE pass runs at rt 512x128, the comparing pass at 128x128; the old
+- * single-texture code blitted both aspects after one clear, which is where the rule comes from — RESULTS
++ * base's last depth and stencil clear values (zclear / sclear), THEN the old overlap is blitted back over
++ * the clear — in that order, or the stencil built by an earlier pass of another size is lost (measured
++ * 2026-11-22: glfeat stencil's colour-masked REPLACE pass runs at rt 512x128, the comparing pass at 128x128;
++ * the old single-texture code blitted both aspects after one clear, which is where the rule comes from — RESULTS
+  * 2026-11-16 08:xx).  Multisample planes keep nothing (a blit cannot copy samples; the resolve reads colour). */
+ static void ds_planes(EgMetal *m, uint64_t key, uint32_t w, uint32_t h, uint32_t samples)
+ {
+@@ -1228,7 +1232,15 @@ static void ds_planes(EgMetal *m, uint64_t key, uint32_t w, uint32_t h, uint32_t
+         [ns release];
+     }
+     if (nd != od || ns != os) {
+-        depth_fill(m, nd, ns, 3, cv ? [cv floatValue] : 1.0f, 0);
++        /* the fill of a re-created plane is the base's last DEPTH and STENCIL clear value (zclear / sclear):
++         * a size change is how a surface smaller than the current target gets grown, and a clear that landed
++         * on the smaller plane (ds_ensure never resizes) must survive the growth — with 0 here the hiz row
++         * that cleared stencil to 3 read 0 in the rows outside the old overlap after the grow (measured
++         * 2026-11-29: piglit generatemipmap-formats leaves a 384x320 plane at the base the next row's window
++         * uses; its clear covers 384x320, its draws grow the plane to 448x416 filled 0, and the bottom 92
++         * window rows lose the 3 — hiz-stencil-test-window-depth0 fails after that row and passes solo) */
++        NSNumber *sv = [m->sclear objectForKey:@(key)];
++        depth_fill(m, nd, ns, 3, cv ? [cv floatValue] : 1.0f, sv ? [sv intValue] : 0);
+         if (od && samples < 2) {
+             plane_overlap(m, od, nd);
+         }
+@@ -1461,6 +1473,9 @@ int eg_metal_clear_depth(EgMetal *m, uint64_t zkey, uint32_t zw, uint32_t zh, in
+         if (what & 1) {
+             [m->zclear setObject:@(value) forKey:@(zkey)];
+         }
++        if (what & 2) {
++            [m->sclear setObject:@(sval & 0xff) forKey:@(zkey)];
++        }
+         ds_ensure(m, zkey, zw, zh, samples);
+         depth_fill(m, m->ds_depth, m->ds_stencil, what, value, sval);
+     }
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 0e7d1e446..2c34beb2b 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -2601,6 +2601,20 @@ static int eg_ds_copy_to_staging(AtiEgStub *s)
+     if (off >= 0) {
+         eg_pend(s, off, (uint64_t)pitch * bpp * h);
+     }
++    if ((fmt == 0x11 || fmt == 0x13 || fmt == 0x1c) && cb != (uint64_t)CTX(0x28050) << 8 &&
++        eg_vram_off(s, cb) >= 0) {
++        /* the packed D/S words this copy just wrote replace whatever D/S image state this device kept at
++         * the staging base: the driver recycles freed DB bases for its staging CB (measured 2026-11-29,
++         * glfeat copytex_depth after the piglit D/S oracle — the staging base still carried a zbases entry
++         * from the oracle's depth surfaces, so the driver's 0x11 staging resource fired the zbases escape
++         * and read the packed words as R32F floats, a denormal, and the copied depth came out 0; without
++         * the escape the 0x11 decode reads the words and the depth is right).  A zdirty entry must not
++         * write an image over the words either — the same retirement the extract's own staging write does
++         * sixty lines below (eg_draw_exec's D/S extract). */
++        g_hash_table_remove(s->zbases, GSIZE_TO_POINTER((gsize)cb));
++        g_hash_table_remove(s->zdirty, GSIZE_TO_POINTER((gsize)cb));
++        g_hash_table_remove(s->sdirty, GSIZE_TO_POINTER((gsize)cb));
++    }
+     snprintf(note, sizeof(note), "depth/stencil copied to %010" PRIx64 ": %ux%u of %ux%u pitch %u%s, CB_COLOR0_INFO"
+              " %08x, DB base %010" PRIx64 " DB_Z_INFO %08x", cb, w, h, tw, th, pitch, ok ? "" : " (staging partly"
+              " unmapped: changed bytes written anyway)", info, (uint64_t)CTX(0x28050) << 8, CTX(0x28040));
+@@ -5175,10 +5189,16 @@ have_programs:
+          * DB_Z_WRITE_BASE base + f * (pitch * face rows) — measured 2026-11-28, piglit texturing/depth-cube-map:
+          * the 2x2 depth cube's six upload draws set 0x...a830, a831, ..., a835 (0x100 apart, one per face tile),
+          * so only face 0's zdirty entry sits at the resource's own base.  The stacked view reads all six tiles,
+-         * and each face's entry is flushed here. */
++         * and each face's entry is flushed here.
++         * A 2D array is the same thing with `layers` surfaces: piglit fbo/fbo-depth-array's driver renders
++         * each layer's depth into its own scratch DB, then copies it into the ARRAY's slice with a RECTLIST
++         * depth draw at DB_Z_WRITE_BASE base + l * (pitch * layer rows) (measured 2026-11-29, capture da1:
++         * slices 0xb840, 0xb850, ..., pitch 128 B x 32 rows = 0x1000 apart), so the array's VRAM only ever
++         * gets slice 0's plane flushed here — layers 1..5 sampled 0 and the row failed every solo run. */
+         uint32_t frows = ((w[1] >> 28) >= 2) ? ROUND_UP(md.tex[i].h, 8) : md.tex[i].h;
+         uint64_t zstride = (uint64_t)md.tex[i].pitch * frows;
+-        for (int zf = 0; zf < (cube ? 6 : 1); zf++) {
++        int zfaces = cube ? 6 : (arr && layers > 1) ? (int)layers : 1;
++        for (int zf = 0; zf < zfaces; zf++) {
+             uint64_t zbase = ((uint64_t)w[2] << 8) + zf * zstride;
+         if (g_hash_table_lookup_extended(s->zdirty, GSIZE_TO_POINTER((gsize)zbase), NULL, &zd)) {
+             /* a depth buffer a draw wrote, sampled with no decompress draw between: Apple's depth texture upload

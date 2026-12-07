@@ -1,0 +1,163 @@
+From: startergo
+Subject: [PATCH] ati-evergreen: sample mipmapped cubes as a Metal texturecube from the reconstructed direction
+
+The driver's cube sequence is CUBE -> RECIP |2 major| -> MULADD +1.5: each fragment normalises its face coordinate by
+its own major axis. Differentiating that 2D face coordinate across a raster quad jumps where a helper fragment
+extrapolates past the face pyramid (CUBE re-selects the face: 0.871 -> 0.096), which picked one mip level too high at
+piglit's odd-offset corner probes. A cube resource with a mip chain now binds as a Metal texturecube (the same face
+blits, faces = slices) and the pixel shader samples it with the direction rebuilt from (face, s, t) — the inverse of
+the CUBE chart; Metal's cube chart matches r600's face for face. Explicit LOD samples with level(), implicit with
+bias(), SAMPLE_G maps the guest gradients through the fragment's face chart.
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870): piglit-2012 texturing/cubemap, texturing/cubemap npot and
+fbo/fbo-cubemap (pass on the real HD 5770) 0 -> 3; re-verified 2026-11-28 against 6f91dd221.
+
+---
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 2817ecc25..0c801216c 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -812,7 +812,10 @@ static uint32_t mip_levels(EgMetal *m, const EgMetalSurface *s, uint64_t *lo, ui
+  * layout (egm_cube_mip_* / egm_arr_mip_*, ati-evergreen-metal.h): level 0 of slice f at off + f * (h / ns) *
+  * pitch — the stack the level-0 view reads — and level l >= 1 of slice f at mip_off + lo[l] + f * sl[l],
+  * (lw >> l) x (lh >> l) texels, lp[l] bytes a row.  One texture per (surface, levels) like mip_view (same
+- * cache, the key's cube bit / array count apart); refilled per dirty write (mip_fresh). */
++ * cache, the key's cube bit / array count apart); refilled per dirty write (mip_fresh).
++ * A CUBE is a MTLTextureTypeCube instead (slice = face, the same blits): the pixel shader then samples it
++ * through egt_cubec* with the reconstructed direction, so the face selection and the LOD (face-continuous —
++ * the driver's 2D chart coordinate jumps at a face edge) are Metal's own, not the chart's (s, t). */
+ static id<MTLTexture> slice_mip_view(EgMetal *m, const EgMetalSurface *s, uint32_t ns, char *why, size_t n)
+ {
+     MTLPixelFormat pf = fmt_of_surf(s);
+@@ -837,11 +840,11 @@ static uint32_t mip_levels(EgMetal *m, const EgMetalSurface *s, uint64_t *lo, ui
+     if (!t) {
+         MTLTextureDescriptor *td = [[MTLTextureDescriptor alloc] init];   /* (no 2D-array convenience
+                                     * initializer in this SDK: the type, then the fields) */
+-        td.textureType = MTLTextureType2DArray;
++        td.textureType = s->cube ? MTLTextureTypeCube : MTLTextureType2DArray;
+         td.pixelFormat = pf;
+         td.width = s->lw;
+         td.height = s->lh;
+-        td.arrayLength = ns;
++        td.arrayLength = s->cube ? 1 : ns;   /* a cube's faces are its 6 slices: arrayLength stays 1 */
+         td.mipmapLevelCount = nlev;
+         td.usage = MTLTextureUsageShaderRead;
+         td.storageMode = MTLStorageModePrivate;
+@@ -1719,10 +1722,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             imask |= egm_is_int(d->tex[i].fmt) ? 2u << i : 0;
+             imask |= d->cube[i] ? 0x10000u << i : 0;    /* (cube maps: their own EG_SMPn, below) */
+             imask |= d->cube[i] && d->tex[i].nlev > 1 ? 0x100000000ull << i : 0;   /* (a cube with its mip
+-                                      levels: a texture2d_array, its own EG_SMPn below — the library must not
+-                                      be shared with the same program sampling the cube at level 0 only) */
+-            imask |= d->cube[i] && d->tex[i].nlev > 1 ? 0x100000000ull << i : 0;   /* (a cube with its mip
+-                                      levels: a texture2d_array, its own EG_SMPn below — the library must not
++                                      levels: a texturecube, its own EG_SMPn below — the library must not
+                                       be shared with the same program sampling the cube at level 0 only) */
+             imask |= d->tarr[i] && d->tex[i].nlev > 1 ? 0x200000000ull << i : 0;   /* (an array with its mip
+                                       levels: a texture2d_array, its own EG_SMPn below — likewise) */
+@@ -1769,11 +1769,16 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                                       "#define EG_SMG%d(t, s, c, d, f, h, v) egt_u(t, c, d, %s)\n",
+                                       i, i, d->unnorm[i] ? "true" : "false", i, d->unnorm[i] ? "true" : "false"];
+                 } else if (d->cube[i] && (imask & (0x100000000ull << i))) {
+-                    /* a cube with its mip levels: a texture2d_array (slice = face, level = the guest's level,
+-                     * measured layout — mip_view); the face is the slice, the coordinate does not move with the level */
+-                    [src appendFormat:@"#define EG_TEX%d texture2d_array<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_cubearr##m(t, s, c, d, v, f)\n"
+-                                      "#define EG_SMG%d(t, s, c, d, f, h, v) egt_gamarr0(t, s, c, d, f, h, v)\n",
+-                                      i, i, i];
++                    /* a cube with its mip levels: a texturecube (a face a slice, a level a guest level — the
++                     * measured layout, mip_view's cube branch) sampled through the DIRECTION reconstructed
++                     * from the driver's chart (egt_cubec*): Metal picks the face and takes the LOD from the
++                     * direction's derivatives, which are face-continuous where the chart's (s, t) jump
++                     * (egt_cdir).  SAMPLE_C keeps its after-the-sample compare (egt_cmp) — the tcmp gate in
++                     * the stub never binds a cube as a compare texture */
++                    [src appendFormat:@"#define EG_TEX%d texturecube<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_cubec##m(t, s, c, d, v, f)\n"
++                                      "#define EG_SMC%d(t, s, c, d, m, v, f, r) egt_cmp(egt_cubec##m(t, s, c, d, v, f).x, r, tx[%d])\n"
++                                      "#define EG_SMG%d(t, s, c, d, f, h, v) egt_gcubec(t, s, c, d, f, h, v)\n",
++                                      i, i, i, 2 * i + 1, i];
+                 } else if (d->cube[i]) {
+                     [src appendFormat:@"#define EG_TEX%d texture2d<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_cube##m(t, s, c, d, v, f)\n"
+                                       "#define EG_SMG%d(t, s, c, d, f, h, v) egt_cube0(t, s, c, d, 0.0f, f)\n",
+@@ -2034,7 +2039,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                 tex[i] = mip_view(m, &d->tex[i], mwhy, sizeof(mwhy));
+                 nl = tex[i] ? (int)tex[i].mipmapLevelCount : 1;
+                 if (!tex[i] && d->tex[i].cube) {
+-                    /* the compiled slot is a texture2d_array: the stacked level-0 view (a texture2d) cannot
++                    /* the compiled slot is a texturecube: the stacked level-0 view (a texture2d) cannot
+                      * stand in for it — refuse rather than sample the wrong levels */
+                     snprintf(why, why_len, "%s", mwhy);
+                     goto out;
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 0f7eb0d7a..cd2b17acf 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -1366,6 +1366,70 @@ static const char PRELUDE2[] =
+     "static float4 egt_cubearr1(texture2d_array<float> t, sampler s, float2 c, uint4 d, float v, float f) {\n"
+     "  return t.sample(s, egt_cauv(c, d), uint(clamp(rint(f), 0.0f, 5.0f)), bias(v));\n"
+     "}\n"
++    /* the same cube as a Metal texturecube (the host binds it when the resource carries a mip chain — the
++     * face is Metal's own selection, the LOD its own, from the DIRECTION this reconstructs from the driver's
++     * chart): the inverse of egx_cube and the driver's CUBE -> RECIP(2 * major) -> MULADD 1.5 chain, the
++     * hardware convention Mesa documents as "dst.yx / abs(dst.z) + 1.5" (nir_opcodes.py, cube_amd) —
++     * c.x = sc / |2 ma| + 1.5, c.y = tc / |2 ma| + 1.5 with the ABSOLUTE major axis, sc / tc per egx_cube's
++     * table (which is nir cube_amd slot for slot).  So st = 2(c - 1.5) = (sc, tc) / |ma| and the direction
++     * with its major axis at +-1:
++     *   face 0 (1, -st.y, -st.x)  1 (-1, -st.y, st.x)  2 (st.x, 1, st.y)
++     *   face 3 (st.x, -1, -st.y)  4 (st.x, -st.y, 1)   5 (-st.x, -st.y, -1)
++     * The chart is piecewise — a helper fragment past the face edge lands on another face and its (s, t)
++     * jumps (piglit texturing/cubemap's 4x4 and cubemap npot's 3x3 level images, the corner probes of odd
++     * quads: 2026-11-28, the coordinate jumps 0.871 -> 0.096, one level too high) — while the DIRECTION is
++     * smooth across the quad (any chart maps back to the same direction).  The hardware's LOD is derived
++     * from it (the real card passes those probes with this same driver shader, so its reading cannot be the
++     * 2D chart coordinate's quad derivative), so the sample takes the direction, not the chart's (s, t).
++     * Metal's own cube chart was measured host-side (texturecube probe: 6 quadrant-coded faces, 9
++     * directions a face, /tmp/mslt/probe of 2026-11-28) and is IDENTICAL to this one face for face — the
++     * face selection and the (s, t) placement need no correction; only the LOD comes through the direction. */
++    "static float3 egt_cdir(float2 c, float f) {\n"
++    "  float2 st = 2.0f * (c - 1.5f);\n"
++    "  int fc = int(clamp(rint(f), 0.0f, 5.0f));\n"
++    "  switch (fc) {\n"
++    "  case 0: return float3( 1.0f, -st.y, -st.x);\n"
++    "  case 1: return float3(-1.0f, -st.y,  st.x);\n"
++    "  case 2: return float3( st.x,  1.0f,  st.y);\n"
++    "  case 3: return float3( st.x, -1.0f, -st.y);\n"
++    "  case 4: return float3( st.x, -st.y,  1.0f);\n"
++    "  default: return float3(-st.x, -st.y, -1.0f);\n"
++    "  }\n"
++    "}\n"
++    /* v: 0 an explicit level (SAMPLE_L — the operand already carries BASE_LEVEL, the host's level rebase);
++     * 1 the sampler's LOD bias (tx), Metal's own bias argument.  The implicit LOD is Metal's own from the
++     * direction, and it is the right one: measured host-side (texturecube fragment probes, 2026-11-28) a
++     * 4x4 quad at an odd window offset — 3 fragments on the face, the helper past its edge onto another
++     * face — takes lambda exactly 4 (the 1:1 level), and a 1x1 quad takes exactly 6, where the quad
++     * difference of the per-fragment-normalised direction (dfdx of the reconstruction, what a gradientcube
++     * form would need) reads a level low (the helper is normalised by its own major axis, which is 2x the
++     * fragment's).  Metal's implicit path applies the quotient rule to the raw direction instead — the
++     * same reading the real card must have to pass piglit's corner probes with this driver shader. */
++    "static float4 egt_cubec0(texturecube<float> t, sampler s, float2 c, uint4 d, float v, float f) {\n"
++    "  return t.sample(s, egt_cdir(c, f), level(v));\n"
++    "}\n"
++    "static float4 egt_cubec1(texturecube<float> t, sampler s, float2 c, uint4 d, float v, float f) {\n"
++    "  return t.sample(s, egt_cdir(c, f), bias(v));\n"
++    "}\n"
++    /* SAMPLE_G: the guest's SET_GRADIENTS_H / V are the chart coordinate's derivatives, and the direction
++     * above is linear in them per face, so they map through the fragment's own face — the same partials
++     * (exact for a quad on one face; a helper on another face brings the driver's jump in its gradients,
++     * not a new one) */
++    "static float3 egt_cgdir(float2 g, float f) {\n"
++    "  float2 st = 2.0f * g;\n"
++    "  int fc = int(clamp(rint(f), 0.0f, 5.0f));\n"
++    "  switch (fc) {\n"
++    "  case 0: return float3( 0.0f, -st.y, -st.x);\n"
++    "  case 1: return float3( 0.0f, -st.y,  st.x);\n"
++    "  case 2: return float3( st.x,  0.0f,  st.y);\n"
++    "  case 3: return float3( st.x,  0.0f, -st.y);\n"
++    "  case 4: return float3( st.x, -st.y,  0.0f);\n"
++    "  default: return float3(-st.x, -st.y,  0.0f);\n"
++    "  }\n"
++    "}\n"
++    "static float4 egt_gcubec(texturecube<float> t, sampler s, float2 c, uint4 d, float f, float2 h, float2 v) {\n"
++    "  return t.sample(s, egt_cdir(c, f), gradientcube(egt_cgdir(h, f), egt_cgdir(v, f)));\n"
++    "}\n"
+     /* a 3D texture as a 2D texture with its slices one under the other, d.w / depth rows apart (the host's view);
+      * q (host, per slot): [12:0] depth, [13] Z filter linear, [14] Z wraps (else clamped), [15] Y wraps (else
+      * clamped), [16] Y mirror once, [17] Z mirror once (the MIRROR_ONCE codes 3 / 5 / 7: fabs before the clamp),

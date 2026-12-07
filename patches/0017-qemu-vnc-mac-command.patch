@@ -1,0 +1,35 @@
+From: startergo
+Subject: [PATCH] ui/vnc: QEMU_VNC_MAC_COMMAND maps macOS Screen Sharing Command to the GUI keys
+
+macOS Screen Sharing sends Command as Alt_L/Alt_R and Option as Meta_L, so both reached a
+macOS guest as Option.  With QEMU_VNC_MAC_COMMAND=1, Alt_L/Alt_R go to the left/right GUI keys
+(Command); Meta stays Alt (Option).
+
+---
+diff --git a/ui/vnc.c b/ui/vnc.c
+index 8be69754e..cd70ed98e 100644
+--- a/ui/vnc.c
++++ b/ui/vnc.c
+@@ -2063,6 +2063,22 @@ static void key_event(VncState *vs, int down, uint32_t sym)
+ 
+     keycode = keysym2scancode(vs->vd->kbd_layout, lsym & 0xFFFF,
+                               vs->vd->kbd, down) & SCANCODE_KEYMASK;
++    /*
++     * QEMU_VNC_MAC_COMMAND=1: macOS Screen Sharing sends Command as Alt_L/Alt_R (0xffe9/0xffea) and Option as Meta_L
++     * (0xffe7), and both became the guest's Alt (Option): Command shortcuts did not reach a macOS guest.  Alt_L/Alt_R go
++     * to the Left/Right GUI keys (Command); Meta stays Alt (Option).  Measured with vnc_key_event_map: Cmd+K
++     * "sym 0xffe9 -> [alt]", Option+K "sym 0xffe7 -> [alt]".
++     */
++    {
++        static int mac = -1;
++        if (mac < 0) {
++            const char *v = getenv("QEMU_VNC_MAC_COMMAND");
++            mac = v && atoi(v) != 0;
++        }
++        if (mac && (sym == 0xffe9 || sym == 0xffea)) {
++            keycode = sym == 0xffe9 ? 0xdb : 0xdc;   /* meta_l / meta_r scancodes (0xe0 0x5b / 0xe0 0x5c) */
++        }
++    }
+     trace_vnc_key_event_map(down, sym, keycode, code2name(keycode));
+     do_key_event(vs, down, keycode, sym);
+ }

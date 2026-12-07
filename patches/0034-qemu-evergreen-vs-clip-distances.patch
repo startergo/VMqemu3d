@@ -1,0 +1,130 @@
+From: startergo
+Subject: [PATCH] ati-evergreen: VS-computed clip distances (gl_ClipVertex / gl_ClipDistance) from POS 61/62/63
+
+Apple's 10.6.8 driver lowers gl_ClipVertex (and user clip distances) into DOT4s in the vertex shader and exports them
+as CCDIST to POS 61/62/63, with PA_CL_VS_OUT_CNTL CLIP_DIST_ENA (measured 0x00400001) and PA_CL_CLIP_CNTL 0. The
+device took export 61 as the point size and refused 62, so such draws rendered unclipped. Exports 61/62/63 are now
+decoded into the clip-distance outputs (61 keeps the point size), and each clip plane is taken from
+UCP_ENA_i ? dot(ucp[i], position) : CLIP_DIST_ENA_i ? the exported distance : 1.0.
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870): piglit-2012 rows that pass on the real HD 5770 —
+glsl-1.10 interpolation-none-{gl_FrontColor, gl_BackColor, gl_FrontSecondaryColor, gl_BackSecondaryColor,
+other}-{flat,smooth}-vertex (10; they failed only at their clipped-away probes), clip-plane-transformation
+{clipvert_pos, pos_clipvert}, glsl-1.20 vs-clip-vertex rows (1 -> 6) — 18 more pass. glfeat 173 cases = 168 pass /
+5 fail (point_smooth_stipple, tf_query, tf_query_discard, tex_lod_bias, and the new clip_vertex case's second half).
+
+---
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index d8e40f74c..4b292fc56 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -69,6 +69,9 @@ typedef struct Ctx {
+     int npos, nexp;
+     int zexp;                       /* PS: exports depth (pixel export base 61) */
+     int ncol;                       /* PS: colour targets exported (the burst of export 0) */
++    int ccd;                        /* VS: bit 0/1/2 = a type-1 export at base 61/62/63, the clip-distance
++                                     * (CCDIST) / misc vectors; PA_CL_VS_OUT_CNTL selects the layout at draw
++                                     * time (VS_OUT_MISC_VEC_ENA [21] moves CCDIST0 from 61 to 62) */
+     int loops, open;                /* LOOP_START_DX10 count / nesting (per-thread for loops) */
+     int idx;                        /* ALU word0 [28:26] INDEX_MODE of the instruction being decoded */
+     int *ar_used;                   /* set when MOVA_INT / a relative operand appeared (only then is ar declared) */
+@@ -961,8 +964,27 @@ static void export(Ctx *c, uint32_t w0, uint32_t w1)
+     } else if (type == 1 && base == 61) {
+         /* the misc vector (Mesa r600_shader.c: PSIZ x, LAYER z, VIEWPORT w; PA_CL_VS_OUT_CNTL VS_OUT_MISC_VEC_ENA):
+          * the point size is kept (vmain uses it with PA_CL_VS_OUT_CNTL USE_VTX_POINT_SIZE); one viewport, one
+-         * layer, so z and w have no effect here */
++         * layer, so z and w have no effect here.
++         *
++         * Without VS_OUT_MISC_VEC_ENA the driver puts CCDIST0 here instead (Mesa r600_shader.c:711,
++         * next_clip_pos = 61; PSIZ takes 61 and pushes CCDIST0 to 62): the VS-computed clip distances, one
++         * plane per component, live per PA_CL_VS_OUT_CNTL CLIP_DIST_ENA_n [7:0] (capture boot 1 draw #1797:
++         * gl_ClipVertex = one DOT4 exported "POS 61, R1.x000" with CLIP_DIST_ENA_0 | VS_OUT_CCDIST0_VEC_ENA
++         * = 0x00400001, PA_CL_CLIP_CNTL 0).  The whole vector rides VO.c61; vmain picks its use at draw
++         * time (the misc bit in va.ucpena.z) so the same program serves both layouts. */
+         bp(c->o, "    o.vpsz = %s;\n", e[0]);
++        bp(c->o, "    o.c61 = float4(%s, %s, %s, %s);\n", e[0], e[1], e[2], e[3]);
++        c->ccd |= 1;
++    } else if (type == 1 && base == 62) {
++        /* CCDIST0 when the misc vector took 61 (VS_OUT_MISC_VEC_ENA), else CCDIST1 (r600_shader.c:711);
++         * captured shapes: "POS 61, R0.xyzw" + "POS 62, R2.xy00" (six dot products, key 6fdb378781e27194),
++         * "POS 61, R0.x0z0" + "POS 62, R2.x000" (key 94a029bf964fd230) */
++        bp(c->o, "    o.c62 = float4(%s, %s, %s, %s);\n", e[0], e[1], e[2], e[3]);
++        c->ccd |= 2;
++    } else if (type == 1 && base == 63) {
++        /* CCDIST1 when the misc vector took 61 */
++        bp(c->o, "    o.c63 = float4(%s, %s, %s, %s);\n", e[0], e[1], e[2], e[3]);
++        c->ccd |= 4;
+     } else if (type == 2 && base < EGX_MAX_PARAM) {
+         bp(c->o, "    o.p%d = float4(%s, %s, %s, %s);\n", base, e[0], e[1], e[2], e[3]);
+         if (base + 1 > c->bind->nparam) {
+@@ -1551,6 +1573,7 @@ char *egx_translate_lc(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     vsb->nvb = fsb.nvb;
+     vsb->fs_used = fsb.used;
+     memcpy(vsb->vb_id, fsb.vb_id, sizeof(fsb.vb_id));
++    int ccd = c.ccd;                   /* survives the PS stage's memset below */
+ 
+     memset(&c, 0, sizeof(c));
+     c.o = &pbody; c.p = ps; c.len = ps_len; c.stage = 2; c.bind = psb; c.why = why; c.why_len = why_len;
+@@ -1597,7 +1620,15 @@ char *egx_translate_lc(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+          * translation also rotates vmain's Metal triangles below — their last corner moves to position 0. */
+         bp(&o, " float4 p%d [[user(p%d)%s]];", i, i, (psb->flat >> i) & 1 ? ", flat" : "");
+     }
+-    bp(&o, " float lsd [[user(lsd), center_no_perspective]]; float vpsz [[user(vpsz), flat]]; };\n");
++    bp(&o, " float lsd [[user(lsd), center_no_perspective]]; float vpsz [[user(vpsz), flat]];");
++    for (int i = 0; i < 3; i++) {
++        if (ccd & (1 << i)) {
++            /* the POS-export vectors at 61/62/63: the misc vector's companions (CCDIST0/1, the clip distances
++             * of gl_ClipVertex / gl_ClipDistance); plain attributes — the fragment shader never reads them */
++            bp(&o, " float4 c6%d [[user(c6%d)]];", i + 1, i + 1);
++        }
++    }
++    bp(&o, " };\n");
+     /* line stipple (PA_SC_LINE_STIPPLE): lsd is the distance along the line's major axis in pixels from the
+      * segment's first vertex; pattern bit (lsd / repeat) mod 16, first bit the lowest */
+     bp(&o, "#define EG_LINE_STIPPLE(i, v) do { if ((v).lstip.x != 0u) { uint b_ = uint((i).lsd / float((v).lstip.z)) & 15u;"
+@@ -1737,8 +1768,26 @@ char *egx_translate_lc(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+            "    VO e0 = egvs(eg_ix(i0, ix, va), cf, kc, vb, va%s), e1 = egvs(eg_ix(i1, ix, va), cf, kc, vb, va%s);\n"
+            "    float2 w0 = e0.pos.xy / e0.pos.w * va.vscale.xy, w1 = e1.pos.xy / e1.pos.w * va.vscale.xy;\n"
+            "    r.lsd = max(fabs(w1.x - w0.x), fabs(w1.y - w0.y));\n"
+-           "  }\n"
+-           "  for (uint i = 0u; i < 6u; i++) r.cd[i] = ((va.ucpena.x >> i) & 1u) != 0u ? dot(va.ucp[i], o.pos) : 1.0f;\n"
++           "  }\n",
++           va_.s, va_.s, va_.s, va_.s, va_.s, va_.s, va_.s);
++    if (ccd) {
++        /* VS-computed clip distances (gl_ClipVertex / gl_ClipDistance lowered by the guest driver into DOT4
++         * exports): PA_CL_VS_OUT_CNTL CLIP_DIST_ENA_n [7:0] picks the live planes (ucpena.y), one plane per
++         * component of CCDIST0 (planes 0-3) / CCDIST1 (4-7) — captured key 94a029bf964fd230 put plane 2's
++         * distance in CCDIST0.z and plane 4's in CCDIST1.x.  CCDIST0 is the POS export at 62 when the misc
++         * vector took 61 (VS_OUT_MISC_VEC_ENA, ucpena.z; Mesa r600_shader.c:711), else the export at 61. */
++        const char *a0 = ccd & 2 ? "o.c62" : "float4(1.0f)";        /* CCDIST0 with the misc vector at 61 */
++        const char *b0 = ccd & 1 ? "o.c61" : a0;                    /* CCDIST0 without it */
++        const char *a1 = ccd & 4 ? "o.c63" : "float4(1.0f)";        /* CCDIST1 with the misc vector at 61 */
++        const char *b1 = ccd & 2 ? "o.c62" : a1;                    /* CCDIST1 without it */
++        bp(&o, "  float4 ccd0 = va.ucpena.z != 0u ? %s : %s;   /* CCDIST0 */\n", a0, b0);
++        bp(&o, "  float4 ccd1 = va.ucpena.z != 0u ? %s : %s;   /* CCDIST1 */\n", a1, b1);
++        bp(&o, "  for (uint i = 0u; i < 6u; i++) r.cd[i] = ((va.ucpena.x >> i) & 1u) != 0u ? dot(va.ucp[i], o.pos)"
++               " : (((va.ucpena.y >> i) & 1u) != 0u ? (i < 4u ? ccd0[i] : ccd1[i - 4u]) : 1.0f);\n");
++    } else {
++        bp(&o, "  for (uint i = 0u; i < 6u; i++) r.cd[i] = ((va.ucpena.x >> i) & 1u) != 0u ? dot(va.ucp[i], o.pos) : 1.0f;\n");
++    }
++    bp(&o,
+            "  /* PA viewport transform to window coordinates, then window -> Metal NDC over the render target */\n"
+            "  float w = o.pos.w;\n"
+            "  float3 win = o.pos.xyz / w * va.vscale.xyz + va.voff.xyz;\n"
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index b58651d8b..01091cb80 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -4513,6 +4513,12 @@ have_programs:
+     /* user clip planes: PA_CL_CLIP_CNTL [5:0] UCP_ENA_n, planes PA_CL_UCP_n_{X,Y,Z,W} at 0x285bc + 16 n (clip space;
+      * measured: glClipPlane (-1, 0, 0, 64) under the 128-pixel ortho wrote UCP_0 (-64, 0, 0, 0)) */
+     md.va.ucpena[0] = CTX(0x28810) & 0x3f;
++    /* PA_CL_VS_OUT_CNTL: CLIP_DIST_ENA_n [7:0] — the VS-computed clip distances (gl_ClipVertex /
++     * gl_ClipDistance, exported as the CCDIST0/1 POS vectors; the UCP_ENA bits above are then clear, as with
++     * Mesa r600_state_common.c:2076), and VS_OUT_MISC_VEC_ENA [21] — the misc vector takes POS export 61 and
++     * pushes CCDIST0 to 62 (Mesa r600_shader.c:711) */
++    md.va.ucpena[1] = CTX(0x2881c) & 0xff;
++    md.va.ucpena[2] = (CTX(0x2881c) >> 21) & 1;
+     /* PA_SU_POINT_SIZE [31:16] WIDTH: the size times 8 (Mesa r600 state: point_size * 8; measured: glPointSize 1
+      * left 00080008) */
+     md.va.psize[0] = (float)(CTX(0x28a00) >> 16) / 8.0f;

@@ -1,0 +1,1547 @@
+From: startergo
+Subject: [PATCH] i386: pt-agent, host side of a guest clipboard and file-transfer agent
+
+A port of the transfer protocol of Ptolemy's Tools agent (hello, poll, XBEGIN/XCHUNK/XCOMMIT/XDONE with
+size and SHA-256), its export (a guest file to a host folder: EXSOURCE/EXBEGIN/EXCHUNK/EXCOMMIT) and its
+folder rule (a folder is sent as one NAME.tar), plus CLIPPUT for guest clipboard text.  Transport: CPUID
+with EAX 0x50544147 from 64-bit user mode, handled in helper_cpuid by hw/i386/pt-agent.c
+(-object pt-agent,id=agent0); guest buffers are user virtual addresses, every page probed with
+probe_access before any state moves.  Host side: files and folders dropped on the cocoa window or chosen
+with Machine > Send Files to Guest (qemu_ui_file_xfer), hashed on a worker thread before they are
+offered; Machine > Get File from Guest publishes a guest file into a chosen folder without replacing
+one; host clipboard text through a QEMU clipboard peer; guest text into the QEMU clipboard from a bottom
+half.  QOM for scripts: send-file, fetch-to, fetch-file, fetch-cancel, fetch-state.  ABI (version 2) in
+include/hw/i386/pt-agent-abi.h; the guest agent is guest/agent/ in VMqemu3d.
+PTA_LOG (no token): guest text with a tag printed on stderr as "guest[tag]: line" (tag limited to
+[A-Za-z0-9._-], controls as '?', 200 lines/s with a dropped count, identical lines folded); POLL returns ECX
+bit PTA_POLL_GUESTLOG while the QOM bool guest-log is on (the agent then forwards its system log lines).
+
+---
+diff --git a/hw/i386/meson.build b/hw/i386/meson.build
+index 10bdfde27..752329fb0 100644
+--- a/hw/i386/meson.build
++++ b/hw/i386/meson.build
+@@ -19,6 +19,7 @@ i386_ss.add(when: 'CONFIG_NITRO_ENCLAVE', if_true: files('nitro_enclave.c'))
+ i386_ss.add(when: 'CONFIG_Q35', if_true: files('pc_q35.c'))
+ i386_ss.add(when: 'CONFIG_VMMOUSE', if_true: files('vmmouse.c'))
+ i386_ss.add(when: 'CONFIG_VMPORT', if_true: files('vmport.c'))
++i386_ss.add(when: 'CONFIG_TCG', if_true: files('pt-agent.c'))
+ i386_ss.add(when: 'CONFIG_VTD', if_true: files('intel_iommu.c'))
+ i386_ss.add(when: 'CONFIG_SGX', if_true: files('sgx-epc.c','sgx.c'),
+                                 if_false: files('sgx-stub.c'))
+diff --git a/hw/i386/pt-agent.c b/hw/i386/pt-agent.c
+new file mode 100644
+index 000000000..0eb959ec8
+--- /dev/null
++++ b/hw/i386/pt-agent.c
+@@ -0,0 +1,1073 @@
++/*
++ * pt-agent: clipboard and file transfer with a guest agent (guest/agent in VMqemu3d), ported from Ptolemy's
++ * Tools agent (ptolemy src/agent.c, src/agent_guest.c: hello, poll, transfers XBEGIN / XCHUNK / XCOMMIT / XDONE).
++ * The guest calls in through CPUID (include/hw/i386/pt-agent-abi.h); nothing is emulated hardware.
++ *
++ *   -object pt-agent,id=agent0          (qom-set /objects/agent0 send-file PATH queues a host file, as a drop;
++ *                                        fetch-to DIR, fetch-file GUESTPATH, fetch-state: a guest file to DIR)
++ *
++ * Host -> guest: files dropped on the display window or chosen with Send Files (qemu_ui_file_xfer, ui/cocoa.m) and
++ * the host clipboard's text (a QEMU clipboard peer, as ui/vdagent.c) are queued as transfers; the guest agent pulls
++ * one at a time, checks its SHA-256 against the one announced here and publishes it (Desktop folder, or pasteboard).
++ * Guest -> host: the guest pasteboard's text (CLIPPUT) becomes the QEMU clipboard, which the cocoa UI hands to the
++ * Mac pasteboard; a guest file the UI asks for (Get File, Ptolemy's export) is queued as a PTA_XEXPORT transfer,
++ * uploaded by the guest agent in order, hashed as it arrives, and published into the chosen host folder by link()
++ * without replacing a file.
++ *
++ * Threads: the calls run on vCPU threads (MTTCG, no BQL); the queue is under `mu`.  Clipboard updates go through a
++ * bottom half (BQL).  A file's SHA-256 is computed on a worker thread before the transfer is offered.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/main-loop.h"
++#include "qemu/thread.h"
++#include "qemu/error-report.h"
++#include "qemu/cutils.h"
++#include "qom/object_interfaces.h"
++#include "qapi/error.h"
++#include "cpu.h"
++#include "exec/exec-all.h"
++#include "ui/clipboard.h"
++#include "ui/console.h"
++#include "hw/i386/pt-agent.h"
++#include "hw/i386/pt-agent-abi.h"
++
++#define TYPE_PT_AGENT "pt-agent"
++OBJECT_DECLARE_SIMPLE_TYPE(PtAgent, PT_AGENT)
++
++typedef struct PtaItem {
++    uint32_t kind;                  /* PTA_XFILE / PTA_XCLIPBOARD / PTA_XEXPORT */
++    char *name;                     /* file name (no '/') */
++    int fd;                         /* file, or -1; PTA_XEXPORT: the host partial file */
++    GBytes *data;                   /* clipboard text */
++    uint64_t size;
++    uint8_t sha[32];
++    bool ready;                     /* SHA-256 known (PTA_XEXPORT: always) */
++    bool failed;
++    /* PTA_XEXPORT */
++    char *src;                      /* the guest path asked for */
++    char *dir;                      /* the host folder it is published into */
++    char *part;                     /* the partial file in `dir` (hidden, 0600), removed unless published */
++    char *out;                      /* the published host path */
++    GChecksum *ck;                  /* SHA-256 of the bytes received, in order */
++    uint64_t got;                   /* bytes received */
++    bool begun, cancel;
++    char why[160];                  /* a host-side failure, for the UI */
++} PtaItem;
++
++struct PtAgent {
++    Object parent;
++    QemuMutex mu;
++    uint32_t token;                 /* 0: no guest agent registered */
++    GQueue queue;                   /* PtaItem, oldest first */
++    PtaItem *cur;                   /* the transfer the guest began */
++    uint32_t cur_id, next_id;
++    uint64_t served;                /* bytes of cur handed out in order */
++    QemuClipboardPeer cbpeer;
++    GBytes *clip_in;                /* guest text waiting for the clipboard BH */
++    QEMUBH *clip_bh;
++    uint64_t st_files, st_clip_in, st_clip_out;
++    uint32_t guest_version;         /* from HELLO */
++    mode_t umask;                   /* read once at creation (umask() is process-wide) */
++    /* the fetch the UI asked for (one at a time), under mu */
++    PtaItem *fx;                    /* queued or running; NULL when none */
++    unsigned fx_serial;
++    int fx_status;
++    char fx_text[1100];
++    /* PTA_LOG (log_emit), under log_mu: identical consecutive lines fold, the count flushed after 2 s of
++     * folding; at most PTA_LOG_RATE lines a second, the rest counted as dropped */
++    QemuMutex log_mu;
++    bool guest_log;                 /* QOM "guest-log": ask the guest agent for its system log lines (POLL) */
++    int64_t t0_ms;
++    char log_last[PTA_TAG_MAX + PTA_LOG_MAX + 4];
++    uint32_t log_rep, log_win_lines, log_dropped;
++    int64_t log_fold_ms, log_win_ms;
++};
++
++#define PTA_LOG_RATE 200
++
++static PtAgent *pt_agent;
++
++static void item_free(PtaItem *it)
++{
++    if (it) {
++        if (it->fd >= 0) {
++            close(it->fd);
++        }
++        if (it->part) {
++            unlink(it->part);       /* an export that was not published (publication clears `part`) */
++        }
++        if (it->data) {
++            g_bytes_unref(it->data);
++        }
++        if (it->ck) {
++            g_checksum_free(it->ck);
++        }
++        g_free(it->name);
++        g_free(it->src);
++        g_free(it->dir);
++        g_free(it->part);
++        g_free(it->out);
++        g_free(it);
++    }
++}
++
++/* XDONE status, as the UI shows it */
++static const char *status_text(unsigned s)
++{
++    switch (s) {
++    case 2:  return "the guest agent did not understand the request";
++    case 3:  return "cancelled";
++    case 4:  return "the transfer broke off";
++    case 5:  return "no space left";
++    case 6:  return "an I/O error";
++    case 7:  return "the SHA-256 check failed";
++    case 8:  return "the file could not be published";
++    case 10: return "not a readable regular file in the guest";
++    case 11: return "larger than the 4 GiB limit";
++    case 12: return "the host refused the upload";
++    default: return "failed";
++    }
++}
++
++/* ends the UI's fetch `it` (under mu); the caller frees it */
++static void fetch_end(PtAgent *a, PtaItem *it, int status, const char *text)
++{
++    if (a->fx != it) {
++        return;
++    }
++    a->fx = NULL;
++    a->fx_status = status;
++    pstrcpy(a->fx_text, sizeof(a->fx_text), text);
++    a->fx_serial++;
++    if (status) {
++        warn_report("pt-agent: get %s: %s", it->src, text);
++    } else {
++        info_report("pt-agent: guest %s (%" PRIu64 " bytes) -> %s", it->src, it->size, text);
++    }
++}
++
++/* drops the transfer the guest had begun (agent restarted or gone) */
++static void drop_cur(PtAgent *a)
++{
++    if (a->cur) {
++        fetch_end(a, a->cur, 4, "the guest agent stopped during the transfer");
++        item_free(a->cur);
++        a->cur = NULL;
++    }
++}
++
++static void sha256_bytes(const void *p, size_t n, uint8_t out[32])
++{
++    GChecksum *c = g_checksum_new(G_CHECKSUM_SHA256);
++    gsize len = 32;
++    g_checksum_update(c, p, n);
++    g_checksum_get_digest(c, out, &len);
++    g_checksum_free(c);
++}
++
++/* ---- host side: queueing ------------------------------------------------------------------------------------- */
++
++typedef struct {
++    PtAgent *a;
++    PtaItem *it;
++    char *folder;                   /* a folder to pack first (the item is its NAME.tar), or NULL */
++} HashJob;
++
++/* A folder goes to the guest as one NAME.tar, not unpacked there (as Ptolemy's drop_to_guest): tar writes a host
++ * temporary file, which is unlinked as soon as it is open, so nothing stays behind.  The arguments are bsdtar's
++ * (macOS /usr/bin/tar); COPYFILE_DISABLE keeps AppleDouble "._" entries out.  Worker thread. */
++static bool pack_folder(HashJob *j)
++{
++    g_autofree char *tmp = NULL, *parent = g_path_get_dirname(j->folder), *name = g_path_get_basename(j->folder);
++    g_auto(GStrv) env = g_environ_setenv(g_get_environ(), "COPYFILE_DISABLE", "1", TRUE);
++    gint wait = 0;
++    struct stat st;
++    int fd = g_file_open_tmp("pt-agent-XXXXXX.tar", &tmp, NULL);
++
++    if (fd < 0) {
++        return false;
++    }
++    close(fd);
++    const char *argv[] = { "/usr/bin/tar", "--format", "gnutar", "-cf", tmp, "-C", parent, "--", name, NULL };
++    bool ok = g_spawn_sync(NULL, (char **)argv, env, G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
++                           NULL, NULL, NULL, NULL, &wait, NULL) && WIFEXITED(wait) && !WEXITSTATUS(wait);
++    fd = ok ? open(tmp, O_RDONLY | O_CLOEXEC) : -1;
++    unlink(tmp);
++    if (fd < 0 || fstat(fd, &st) || (uint64_t)st.st_size > PTA_XLIMIT) {
++        if (fd >= 0) {
++            close(fd);
++        }
++        return false;
++    }
++    qemu_mutex_lock(&j->a->mu);
++    j->it->fd = fd;
++    j->it->size = st.st_size;
++    qemu_mutex_unlock(&j->a->mu);
++    return true;
++}
++
++static gpointer hash_file(gpointer opaque)
++{
++    HashJob *j = opaque;
++    GChecksum *c = g_checksum_new(G_CHECKSUM_SHA256);
++    static uint8_t buf[1 << 20];    /* (one worker at a time: under hash_mu) */
++    static QemuMutex hash_mu;
++    static gsize once;
++    uint64_t off = 0;
++    bool ok = true;
++
++    if (g_once_init_enter(&once)) {
++        qemu_mutex_init(&hash_mu);
++        g_once_init_leave(&once, 1);
++    }
++    qemu_mutex_lock(&hash_mu);
++    if (j->folder && !pack_folder(j)) {
++        warn_report("pt-agent: %s: the folder could not be packed (tar failed, or over %u bytes); not sent",
++                    j->folder, PTA_XLIMIT);
++        qemu_mutex_unlock(&hash_mu);
++        qemu_mutex_lock(&j->a->mu);
++        j->it->failed = true;
++        qemu_mutex_unlock(&j->a->mu);
++        g_checksum_free(c);
++        g_free(j->folder);
++        g_free(j);
++        return NULL;
++    }
++    while (off < j->it->size) {
++        ssize_t n = pread(j->it->fd, buf, MIN(sizeof(buf), j->it->size - off), off);
++        if (n <= 0) {
++            ok = false;
++            break;
++        }
++        g_checksum_update(c, buf, n);
++        off += n;
++    }
++    qemu_mutex_unlock(&hash_mu);
++    gsize len = 32;
++    if (!ok) {      /* before the item is marked: a failed item is freed by the next POLL */
++        warn_report("pt-agent: %s: read failed while hashing; not offered", j->it->name);
++    }
++    qemu_mutex_lock(&j->a->mu);
++    g_checksum_get_digest(c, j->it->sha, &len);
++    j->it->ready = ok;
++    j->it->failed = !ok;
++    qemu_mutex_unlock(&j->a->mu);
++    g_checksum_free(c);
++    g_free(j->folder);
++    g_free(j);
++    return NULL;
++}
++
++/* a file or folder dropped on the display window or chosen in its menu (UI thread, BQL not required); a folder is
++ * sent as NAME.tar (pack_folder) */
++static void pt_agent_file_drop(const char *path)
++{
++    PtAgent *a = pt_agent;
++    struct stat st;
++    int fd;
++    bool folder;
++
++    if (!a) {
++        return;
++    }
++    fd = open(path, O_RDONLY | O_CLOEXEC);
++    folder = fd >= 0 && !fstat(fd, &st) && S_ISDIR(st.st_mode);
++    if (fd < 0 || (!folder && (!S_ISREG(st.st_mode) || (uint64_t)st.st_size > PTA_XLIMIT))) {
++        warn_report("pt-agent: %s: not a folder or a regular file up to %u bytes; not sent", path, PTA_XLIMIT);
++        if (fd >= 0) {
++            close(fd);
++        }
++        return;
++    }
++    g_autofree char *leaf = g_path_get_basename(path);
++    g_autofree char *base = folder ? g_strconcat(leaf, ".tar", NULL) : g_strdup(leaf);
++    if (!*leaf || leaf[0] == '.' || !strcmp(leaf, "/") || strlen(base) > PTA_NAME_MAX) {
++        warn_report("pt-agent: %s: name not sendable (empty, hidden or longer than %u)", path, PTA_NAME_MAX);
++        close(fd);
++        return;
++    }
++    PtaItem *it = g_new0(PtaItem, 1);
++    it->kind = PTA_XFILE;
++    it->name = g_strdup(base);
++    it->fd = fd;
++    it->size = st.st_size;
++    HashJob *j = g_new0(HashJob, 1);
++    j->a = a;
++    j->it = it;
++    if (folder) {       /* the worker packs it; the tar's descriptor and size replace these */
++        close(fd);
++        it->fd = -1;
++        it->size = 0;
++        j->folder = g_strdup(path);
++        for (size_t n = strlen(j->folder); n > 1 && j->folder[n - 1] == '/'; n--) {
++            j->folder[n - 1] = 0;       /* "dir/": its parent and name are taken from the path */
++        }
++    }
++    qemu_mutex_lock(&a->mu);
++    g_queue_push_tail(&a->queue, it);
++    qemu_mutex_unlock(&a->mu);
++    g_thread_unref(g_thread_new("pt-agent-hash", hash_file, j));
++}
++
++/* host clipboard text for the guest: replaces a clipboard transfer that has not begun */
++static void queue_clipboard(PtAgent *a, const void *data, size_t n)
++{
++    PtaItem *it;
++
++    if (!n || n > PTA_CLIP_MAX) {
++        return;
++    }
++    it = g_new0(PtaItem, 1);
++    it->kind = PTA_XCLIPBOARD;
++    it->name = g_strdup("clipboard");
++    it->fd = -1;
++    it->data = g_bytes_new(data, n);
++    it->size = n;
++    sha256_bytes(data, n, it->sha);
++    it->ready = true;
++    qemu_mutex_lock(&a->mu);
++    for (GList *l = a->queue.head; l; ) {
++        GList *next = l->next;
++        PtaItem *q = l->data;
++        if (q->kind == PTA_XCLIPBOARD) {
++            g_queue_delete_link(&a->queue, l);
++            item_free(q);
++        }
++        l = next;
++    }
++    g_queue_push_tail(&a->queue, it);
++    qemu_mutex_unlock(&a->mu);
++}
++
++/* ---- host side: the UI's fetch of a guest file (Ptolemy's "Get Files from Tiger") ----------------------------- */
++
++static bool xfer_fetch(const char *guest_path, const char *host_dir, char *why, size_t why_len)
++{
++    PtAgent *a = pt_agent;
++    const char *base = guest_path ? strrchr(guest_path, '/') : NULL;
++    struct stat st;
++
++    if (!a) {
++        snprintf(why, why_len, "There is no pt-agent object.");
++        return false;
++    }
++    if (!base || guest_path[0] != '/' || strlen(guest_path) >= PTA_PATH_MAX || !base[1] || base[1] == '.' ||
++        strlen(base + 1) > PTA_NAME_MAX) {
++        snprintf(why, why_len, "Enter the full path of a file in the guest (starting with /, a name not starting "
++                 "with a dot, up to %u bytes).", PTA_NAME_MAX);
++        return false;
++    }
++    if (!host_dir || stat(host_dir, &st) || !S_ISDIR(st.st_mode)) {
++        snprintf(why, why_len, "The destination is not a folder.");
++        return false;
++    }
++    qemu_mutex_lock(&a->mu);
++    if (!a->token) {
++        snprintf(why, why_len, "No guest agent is running (guest/agent/install.sh in the guest).");
++    } else if (a->guest_version < 2) {
++        snprintf(why, why_len, "The guest agent is version %u; getting files needs version 2 (run "
++                 "guest/agent/install.sh in the guest again).", a->guest_version);
++    } else if (a->fx) {
++        snprintf(why, why_len, "A file is already being received.");
++    } else {
++        PtaItem *it = g_new0(PtaItem, 1);
++        it->kind = PTA_XEXPORT;
++        it->fd = -1;
++        it->src = g_strdup(guest_path);
++        it->name = g_strdup(base + 1);
++        it->dir = g_strdup(host_dir);
++        it->ready = true;
++        g_queue_push_tail(&a->queue, it);
++        a->fx = it;
++        qemu_mutex_unlock(&a->mu);
++        return true;
++    }
++    qemu_mutex_unlock(&a->mu);
++    return false;
++}
++
++static void xfer_cancel(void)
++{
++    PtAgent *a = pt_agent;
++    PtaItem *it;
++
++    if (!a) {
++        return;
++    }
++    qemu_mutex_lock(&a->mu);
++    it = a->fx;
++    if (it && it != a->cur) {           /* not begun: it is still in the queue */
++        g_queue_remove(&a->queue, it);
++        fetch_end(a, it, 3, status_text(3));
++        item_free(it);
++    } else if (it) {                    /* the guest sees PTA_CANCELLED and ends it with XDONE status 3 */
++        it->cancel = true;
++    }
++    qemu_mutex_unlock(&a->mu);
++}
++
++static void xfer_state(QemuUiFileXferState *s)
++{
++    PtAgent *a = pt_agent;
++
++    memset(s, 0, sizeof(*s));
++    if (!a) {
++        return;
++    }
++    qemu_mutex_lock(&a->mu);
++    s->active = a->fx != NULL;
++    if (a->fx) {
++        s->done = a->fx->got;
++        s->size = a->fx->begun ? a->fx->size : 0;
++    }
++    s->serial = a->fx_serial;
++    s->status = a->fx_status;
++    pstrcpy(s->text, sizeof(s->text), a->fx_text);
++    qemu_mutex_unlock(&a->mu);
++}
++
++static const QemuUiFileXfer pt_agent_xfer = {
++    .send = pt_agent_file_drop,
++    .fetch = xfer_fetch,
++    .cancel = xfer_cancel,
++    .state = xfer_state,
++};
++
++/* ---- clipboard peer (BQL) ------------------------------------------------------------------------------------ */
++
++static void clip_notify(Notifier *notifier, void *data)
++{
++    PtAgent *a = container_of(notifier, PtAgent, cbpeer.notifier);
++    QemuClipboardNotify *notify = data;
++    QemuClipboardInfo *info = notify->info;
++
++    if (notify->type != QEMU_CLIPBOARD_UPDATE_INFO || info->selection != QEMU_CLIPBOARD_SELECTION_CLIPBOARD ||
++        info->owner == &a->cbpeer) {
++        return;
++    }
++    /* no "is this the current info" test: qemu_clipboard_update() notifies before it makes the new info current
++     * (ui/clipboard.c), so the test drops every new update */
++    if (!info->types[QEMU_CLIPBOARD_TYPE_TEXT].available) {
++        return;
++    }
++    if (info->types[QEMU_CLIPBOARD_TYPE_TEXT].data) {
++        /* the text arrived (the owner answered the request below), or came with the update */
++        queue_clipboard(a, info->types[QEMU_CLIPBOARD_TYPE_TEXT].data, info->types[QEMU_CLIPBOARD_TYPE_TEXT].size);
++        a->st_clip_out++;
++        return;
++    }
++    /* asks the owner once per info (the core marks the type requested); its answer comes back as another update */
++    qemu_clipboard_request(info, QEMU_CLIPBOARD_TYPE_TEXT);
++}
++
++static void clip_request(QemuClipboardInfo *info, QemuClipboardType type)
++{
++    /* this peer's info always carries its data (set in clip_bh): nothing to fetch */
++}
++
++static void clip_bh(void *opaque)
++{
++    PtAgent *a = opaque;
++    GBytes *b;
++
++    qemu_mutex_lock(&a->mu);
++    b = a->clip_in;
++    a->clip_in = NULL;
++    qemu_mutex_unlock(&a->mu);
++    if (!b) {
++        return;
++    }
++    gsize n;
++    const void *p = g_bytes_get_data(b, &n);
++    g_autoptr(QemuClipboardInfo) info = qemu_clipboard_info_new(&a->cbpeer, QEMU_CLIPBOARD_SELECTION_CLIPBOARD);
++    info->types[QEMU_CLIPBOARD_TYPE_TEXT].available = true;
++    qemu_clipboard_set_data(&a->cbpeer, info, QEMU_CLIPBOARD_TYPE_TEXT, n, p, true);
++    g_bytes_unref(b);
++}
++
++/* ---- guest calls (vCPU thread) ------------------------------------------------------------------------------- */
++
++/* every page of [va, va + n) for `access`, all probed before anything moves: an unmapped page raises the guest's
++ * page fault (the CPUID is re-executed after it); device memory is refused */
++#define PTA_MAX_PAGES (PTA_CLIP_MAX / 4096 + 2)
++static int pages(CPUX86State *env, uint64_t va, uint32_t n, MMUAccessType access, uintptr_t ra, void **host)
++{
++    int idx = cpu_mmu_index(env_cpu(env), false), i = 0;
++
++    if (!n || n > PTA_CLIP_MAX || va + n < va) {
++        return PTA_INVALID;
++    }
++    while (n) {
++        uint32_t k = MIN(n, TARGET_PAGE_SIZE - (va & ~TARGET_PAGE_MASK));
++        void *h = probe_access(env, va, k, access, idx, ra);
++        if (!h) {
++            return PTA_FAULT;
++        }
++        host[i++] = h;
++        va += k;
++        n -= k;
++    }
++    return PTA_OK;
++}
++
++static void copy_pages(uint64_t va, void *b, uint32_t n, bool to_guest, void **host)
++{
++    int i = 0;
++    while (n) {
++        uint32_t k = MIN(n, TARGET_PAGE_SIZE - (va & ~TARGET_PAGE_MASK));
++        if (to_guest) {
++            memcpy(host[i++], b, k);
++        } else {
++            memcpy(b, host[i++], k);
++        }
++        b = (uint8_t *)b + k;
++        va += k;
++        n -= k;
++    }
++}
++
++static void be32(uint8_t *p, uint32_t v)
++{
++    p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v;
++}
++
++/* one line for the host's log (stderr: the per-boot log), folded and rate-capped (log_mu) */
++static void log_emit(PtAgent *a, const char *tag, const char *line)
++{
++    char full[sizeof(a->log_last)];
++    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
++    double t = (now - a->t0_ms) / 1e3;
++
++    if (now - a->log_win_ms >= 1000) {
++        if (a->log_dropped) {
++            fprintf(stderr, "[%9.3f] guest: %u lines dropped (over %u a second)\n", t, a->log_dropped,
++                    PTA_LOG_RATE);
++        }
++        a->log_win_ms = now;
++        a->log_win_lines = a->log_dropped = 0;
++    }
++    if (++a->log_win_lines > PTA_LOG_RATE) {
++        a->log_dropped++;
++        return;
++    }
++    snprintf(full, sizeof(full), "%s: %s", tag, line);
++    if (!strcmp(full, a->log_last)) {
++        a->log_rep++;
++        if (now - a->log_fold_ms >= 2000) {
++            fprintf(stderr, "[%9.3f]   (previous line repeated %u more times)\n", t, a->log_rep);
++            a->log_rep = 0;
++            a->log_fold_ms = now;
++        }
++        return;
++    }
++    if (a->log_rep) {
++        fprintf(stderr, "[%9.3f]   (previous line repeated %u more times)\n", t, a->log_rep);
++    }
++    fprintf(stderr, "[%9.3f] guest[%s]: %s\n", t, tag, line);
++    pstrcpy(a->log_last, sizeof(a->log_last), full);
++    a->log_rep = 0;
++    a->log_fold_ms = now;
++}
++
++/* PTA_LOG: any guest user program (no token); the text is split into lines, control characters shown as '?' */
++static int log_call(PtAgent *a, CPUX86State *env, uint64_t ptr, uint64_t n, uint64_t tn, uint32_t r[3],
++                    uintptr_t ra, void **host)
++{
++    char buf[PTA_LOG_MAX + 1], tag[PTA_TAG_MAX + 1];
++    int rc;
++
++    if (!n || n > PTA_LOG_MAX || tn > PTA_TAG_MAX || tn > n) {
++        return PTA_INVALID;
++    }
++    rc = pages(env, ptr, n, MMU_DATA_LOAD, ra, host);
++    if (rc) {
++        return rc;
++    }
++    copy_pages(ptr, buf, n, false, host);
++    buf[n] = 0;
++    for (uint64_t i = 0; i < tn; i++) {
++        char c = buf[i];
++        tag[i] = g_ascii_isalnum(c) || c == '.' || c == '-' || c == '_' ? c : '_';
++    }
++    tag[tn] = 0;
++    if (!tn) {
++        strcpy(tag, "log");
++    }
++    qemu_mutex_lock(&a->log_mu);
++    for (char *line = buf + tn, *next; line && *line; line = next) {
++        next = strchr(line, '\n');
++        if (next) {
++            *next++ = 0;
++        }
++        size_t len = strlen(line);
++        while (len && (line[len - 1] == '\r' || line[len - 1] == ' ')) {
++            line[--len] = 0;
++        }
++        for (char *c = line; *c; c++) {
++            if ((unsigned char)*c < 0x20 ? *c != '\t' : *c == 0x7f) {
++                *c = '?';
++            }
++        }
++        if (len) {
++            log_emit(a, tag, line);
++        }
++    }
++    qemu_mutex_unlock(&a->log_mu);
++    r[0] = PTA_MAGIC;
++    return PTA_OK;
++}
++
++static int call(PtAgent *a, CPUX86State *env, uint32_t op, uint32_t token, uint32_t id, uint64_t ptr, uint64_t a1,
++                uint64_t a2, uint32_t r[3], uintptr_t ra)
++{
++    void *host[PTA_MAX_PAGES];
++    int rc;
++
++    if (op == PTA_HELLO) {
++        qemu_mutex_lock(&a->mu);
++        drop_cur(a);            /* a restarted agent: the transfer it had begun is dropped */
++        do {
++            a->token = g_random_int();
++        } while (!a->token);
++        a->guest_version = a1;
++        r[0] = PTA_MAGIC;
++        r[1] = a->token;
++        r[2] = PTA_VERSION;
++        qemu_mutex_unlock(&a->mu);
++        info_report("pt-agent: guest agent version %u registered", (unsigned)a1);
++        return PTA_OK;
++    }
++    if (op == PTA_LOG) {
++        return log_call(a, env, ptr, a1, a2, r, ra, host);
++    }
++    if (!a->token || token != a->token) {
++        return PTA_DENIED;
++    }
++    switch (op) {
++    case PTA_POLL: {
++        qemu_mutex_lock(&a->mu);
++        PtaItem *it = g_queue_peek_head(&a->queue);
++        while (it && it->failed) {
++            item_free(g_queue_pop_head(&a->queue));
++            it = g_queue_peek_head(&a->queue);
++        }
++        rc = !a->cur && it && it->ready ? PTA_OK : PTA_AGAIN;
++        r[0] = rc == PTA_OK;
++        r[1] = qatomic_read(&a->guest_log) ? PTA_POLL_GUESTLOG : 0;
++        qemu_mutex_unlock(&a->mu);
++        return rc;
++    }
++    case PTA_XBEGIN: {
++        uint8_t head[PTA_XHEAD] = { 0 };
++        rc = pages(env, ptr, PTA_XHEAD, MMU_DATA_STORE, ra, host);
++        if (rc) {
++            return rc;
++        }
++        qemu_mutex_lock(&a->mu);
++        PtaItem *it = g_queue_peek_head(&a->queue);
++        if (a->cur || !it || !it->ready) {
++            qemu_mutex_unlock(&a->mu);
++            return a->cur ? PTA_BUSY : PTA_AGAIN;
++        }
++        g_queue_pop_head(&a->queue);
++        a->cur = it;
++        a->cur_id = ++a->next_id;
++        a->served = 0;
++        uint32_t nn = strlen(it->name);
++        be32(head, it->size >> 32);
++        be32(head + 4, (uint32_t)it->size);
++        memcpy(head + 8, it->sha, 32);
++        be32(head + 40, it->kind);
++        be32(head + 44, nn);
++        memcpy(head + 48, it->name, nn);
++        r[0] = a->cur_id;
++        qemu_mutex_unlock(&a->mu);
++        copy_pages(ptr, head, PTA_XHEAD, true, host);
++        return PTA_OK;
++    }
++    case PTA_XCHUNK: {
++        static __thread uint8_t buf[PTA_CHUNK];
++        uint32_t off = a1, n = 0;
++        rc = pages(env, ptr, PTA_CHUNK, MMU_DATA_STORE, ra, host);
++        if (rc) {
++            return rc;
++        }
++        qemu_mutex_lock(&a->mu);
++        PtaItem *it = a->cur;
++        if (!it || id != a->cur_id) {
++            qemu_mutex_unlock(&a->mu);
++            return PTA_CANCELLED;
++        }
++        if (off > a->served || off >= it->size) {     /* a gap, or past the end */
++            qemu_mutex_unlock(&a->mu);
++            return PTA_INVALID;
++        }
++        n = MIN((uint64_t)PTA_CHUNK, it->size - off);
++        if (it->data) {
++            memcpy(buf, (const uint8_t *)g_bytes_get_data(it->data, NULL) + off, n);
++        } else if (pread(it->fd, buf, n, off) != (ssize_t)n) {
++            qemu_mutex_unlock(&a->mu);
++            return PTA_INVALID;
++        }
++        if (off == a->served) {
++            a->served += n;
++        }
++        qemu_mutex_unlock(&a->mu);
++        copy_pages(ptr, buf, n, true, host);
++        r[0] = n;
++        return PTA_OK;
++    }
++    case PTA_XCOMMIT: {
++        uint8_t sha[32];
++        rc = pages(env, ptr, 32, MMU_DATA_LOAD, ra, host);
++        if (rc) {
++            return rc;
++        }
++        copy_pages(ptr, sha, 32, false, host);
++        qemu_mutex_lock(&a->mu);
++        rc = !a->cur || id != a->cur_id ? PTA_CANCELLED :
++             a->served != a->cur->size || memcmp(sha, a->cur->sha, 32) ? PTA_INVALID : PTA_OK;
++        qemu_mutex_unlock(&a->mu);
++        return rc;
++    }
++    case PTA_XDONE: {
++        char path[PTA_PATH_MAX];
++        rc = pages(env, ptr, PTA_PATH_MAX, MMU_DATA_LOAD, ra, host);
++        if (rc) {
++            return rc;
++        }
++        copy_pages(ptr, path, PTA_PATH_MAX, false, host);
++        path[PTA_PATH_MAX - 1] = 0;
++        qemu_mutex_lock(&a->mu);
++        PtaItem *it = a->cur;
++        if (!it || id != a->cur_id) {
++            qemu_mutex_unlock(&a->mu);
++            return PTA_CANCELLED;
++        }
++        a->cur = NULL;
++        if (it->kind == PTA_XFILE) {
++            a->st_files++;
++        }
++        if (it->kind == PTA_XEXPORT) {
++            if (!a1 && it->out) {
++                fetch_end(a, it, 0, it->out);
++            } else {
++                unsigned s = a1 ? a1 : 12;
++                g_autofree char *t = g_strdup_printf("%s%s%s", status_text(s), it->why[0] ? ": " : "", it->why);
++                fetch_end(a, it, s, t);
++            }
++        }
++        qemu_mutex_unlock(&a->mu);
++        if (it->kind == PTA_XFILE) {
++            if (a1) {
++                warn_report("pt-agent: %s (%" PRIu64 " bytes): guest status %u, not published", it->name, it->size,
++                            (unsigned)a1);
++            } else {
++                info_report("pt-agent: %s (%" PRIu64 " bytes) -> guest %s", it->name, it->size, path);
++            }
++        }
++        item_free(it);
++        return PTA_OK;
++    }
++    case PTA_CLIPPUT: {
++        uint32_t n = a1;
++        if (!n || n > PTA_CLIP_MAX) {
++            return PTA_INVALID;
++        }
++        rc = pages(env, ptr, n, MMU_DATA_LOAD, ra, host);
++        if (rc) {
++            return rc;
++        }
++        uint8_t *b = g_malloc(n);
++        copy_pages(ptr, b, n, false, host);
++        qemu_mutex_lock(&a->mu);
++        if (a->clip_in) {
++            g_bytes_unref(a->clip_in);
++        }
++        a->clip_in = g_bytes_new_take(b, n);
++        a->st_clip_in++;
++        qemu_mutex_unlock(&a->mu);
++        qemu_bh_schedule(a->clip_bh);
++        return PTA_OK;
++    }
++    case PTA_EXSOURCE: {
++        char path[PTA_PATH_MAX] = { 0 };
++        rc = pages(env, ptr, PTA_PATH_MAX, MMU_DATA_STORE, ra, host);
++        if (rc) {
++            return rc;
++        }
++        qemu_mutex_lock(&a->mu);
++        PtaItem *it = a->cur;
++        rc = !it || id != a->cur_id || it->kind != PTA_XEXPORT ? PTA_INVALID : it->cancel ? PTA_CANCELLED : PTA_OK;
++        if (!rc) {
++            pstrcpy(path, sizeof(path), it->src);
++        }
++        qemu_mutex_unlock(&a->mu);
++        if (!rc) {
++            copy_pages(ptr, path, PTA_PATH_MAX, true, host);
++        }
++        return rc;
++    }
++    case PTA_EXBEGIN: {
++        qemu_mutex_lock(&a->mu);
++        PtaItem *it = a->cur;
++        rc = !it || id != a->cur_id || it->kind != PTA_XEXPORT || it->begun ? PTA_INVALID :
++             it->cancel ? PTA_CANCELLED : a1 > PTA_XLIMIT ? PTA_INVALID : PTA_OK;
++        if (!rc) {
++            /* hidden beside its destination, so publication is a link() in the same folder (short: the name may
++             * already be at the 255-byte limit) */
++            it->part = g_strdup_printf("%s/.pt-agent-%u-%u.part", it->dir, (unsigned)getpid(), a->cur_id);
++            it->fd = open(it->part, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
++            if (it->fd < 0) {
++                snprintf(it->why, sizeof(it->why), "%s: %s", it->dir, strerror(errno));
++                g_free(it->part);
++                it->part = NULL;
++                rc = PTA_HOSTIO;
++            } else {
++                it->size = a1;
++                it->ck = g_checksum_new(G_CHECKSUM_SHA256);
++                it->begun = true;
++            }
++        }
++        qemu_mutex_unlock(&a->mu);
++        return rc;
++    }
++    case PTA_EXCHUNK: {
++        static __thread uint8_t buf[PTA_CHUNK];
++        uint32_t n = a2;
++        if (!n || n > PTA_CHUNK) {
++            return PTA_INVALID;
++        }
++        rc = pages(env, ptr, n, MMU_DATA_LOAD, ra, host);
++        if (rc) {
++            return rc;
++        }
++        copy_pages(ptr, buf, n, false, host);
++        qemu_mutex_lock(&a->mu);
++        PtaItem *it = a->cur;
++        rc = !it || id != a->cur_id || it->kind != PTA_XEXPORT || !it->begun ? PTA_INVALID :
++             it->cancel ? PTA_CANCELLED : a1 != it->got || n > it->size - it->got ? PTA_INVALID : PTA_OK;
++        if (!rc) {
++            uint32_t done = 0;
++            while (done < n) {
++                ssize_t k = pwrite(it->fd, buf + done, n - done, it->got + done);
++                if (k < 0 && errno == EINTR) {
++                    continue;
++                }
++                if (k <= 0) {
++                    snprintf(it->why, sizeof(it->why), "writing %s: %s", it->dir, strerror(k < 0 ? errno : EIO));
++                    rc = PTA_HOSTIO;
++                    break;
++                }
++                done += k;
++            }
++            if (!rc) {
++                g_checksum_update(it->ck, buf, n);
++                it->got += n;
++            }
++        }
++        qemu_mutex_unlock(&a->mu);
++        return rc;
++    }
++    case PTA_EXCOMMIT: {
++        uint8_t sha[32], mine[32];
++        gsize len = 32;
++        rc = pages(env, ptr, 32, MMU_DATA_LOAD, ra, host);
++        if (rc) {
++            return rc;
++        }
++        copy_pages(ptr, sha, 32, false, host);
++        qemu_mutex_lock(&a->mu);
++        PtaItem *it = a->cur;
++        rc = !it || id != a->cur_id || it->kind != PTA_XEXPORT || !it->begun || it->out ? PTA_INVALID :
++             it->cancel ? PTA_CANCELLED : it->got != it->size ? PTA_INVALID : PTA_OK;
++        if (!rc) {
++            g_checksum_get_digest(it->ck, mine, &len);
++            if (memcmp(sha, mine, 32)) {
++                snprintf(it->why, sizeof(it->why), "the bytes received differ from what the guest read");
++                rc = PTA_INVALID;
++            } else if (fsync(it->fd) || fchmod(it->fd, 0666 & ~a->umask)) {
++                snprintf(it->why, sizeof(it->why), "%s: %s", it->part, strerror(errno));
++                rc = PTA_HOSTIO;
++            }
++        }
++        if (!rc) {
++            /* published without replacing a file: "name", "name 2.ext", ... */
++            const char *dot = strrchr(it->name, '.');
++            int stem = dot && dot != it->name ? (int)(dot - it->name) : (int)strlen(it->name);
++            for (unsigned i = 1; i < 10000 && !it->out; i++) {
++                g_autofree char *p = i == 1 ? g_strdup_printf("%s/%s", it->dir, it->name) :
++                    g_strdup_printf("%s/%.*s %u%s", it->dir, stem, it->name, i, it->name + stem);
++                if (!link(it->part, p)) {
++                    it->out = g_steal_pointer(&p);
++                } else if (errno != EEXIST) {
++                    snprintf(it->why, sizeof(it->why), "%s: %s", it->dir, strerror(errno));
++                    break;
++                }
++            }
++            if (it->out) {
++                unlink(it->part);
++                g_free(it->part);
++                it->part = NULL;
++            } else {
++                if (!it->why[0]) {
++                    snprintf(it->why, sizeof(it->why), "no free name in %s", it->dir);
++                }
++                rc = PTA_HOSTIO;
++            }
++        }
++        qemu_mutex_unlock(&a->mu);
++        return rc;
++    }
++    case PTA_BYE:
++        qemu_mutex_lock(&a->mu);
++        a->token = 0;
++        drop_cur(a);
++        qemu_mutex_unlock(&a->mu);
++        return PTA_OK;
++    default:
++        return PTA_INVALID;
++    }
++}
++
++bool pt_agent_cpuid(CPUX86State *env, uintptr_t ra)
++{
++    PtAgent *a = qatomic_read(&pt_agent);
++    uint32_t r[3] = { 0 };
++    int rc;
++
++    if (!a || (uint32_t)env->regs[R_EAX] != PTA_MAGIC) {
++        return false;
++    }
++    if ((env->hflags & HF_CPL_MASK) != 3 || !(env->hflags & HF_CS64_MASK)) {
++        rc = PTA_DENIED;
++    } else {
++        rc = call(a, env, (uint32_t)env->regs[R_ECX], (uint32_t)env->regs[R_EDI], (uint32_t)env->regs[R_ESI],
++                  env->regs[R_EDX], env->regs[8], env->regs[9], r, ra);
++    }
++    env->regs[R_EAX] = (uint32_t)rc;
++    env->regs[R_EBX] = r[0];
++    env->regs[R_ECX] = r[1];
++    env->regs[R_EDX] = r[2];
++    return true;
++}
++
++/* ---- object -------------------------------------------------------------------------------------------------- */
++
++static void pt_agent_complete(UserCreatable *uc, Error **errp)
++{
++    PtAgent *a = PT_AGENT(uc);
++
++    if (pt_agent) {
++        error_setg(errp, "only one pt-agent object");
++        return;
++    }
++    a->clip_bh = qemu_bh_new(clip_bh, a);
++    a->cbpeer.name = "pt-agent";
++    a->cbpeer.notifier.notify = clip_notify;
++    a->cbpeer.request = clip_request;
++    qemu_clipboard_peer_register(&a->cbpeer);
++    a->umask = umask(0);    /* creation runs on the main thread before the vCPUs start */
++    umask(a->umask);
++    qemu_ui_file_xfer = &pt_agent_xfer;
++    qatomic_set(&pt_agent, a);
++}
++
++static void pt_agent_init(Object *obj)
++{
++    PtAgent *a = PT_AGENT(obj);
++    qemu_mutex_init(&a->mu);
++    qemu_mutex_init(&a->log_mu);
++    a->t0_ms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
++    g_queue_init(&a->queue);
++}
++
++/* QOM "send-file": queue a host file as if dropped on the window (scripts, tests: qom-set agent0 send-file PATH) */
++static void pt_agent_set_send_file(Object *obj, const char *value, Error **errp)
++{
++    if (!pt_agent) {
++        error_setg(errp, "pt-agent not complete");
++        return;
++    }
++    pt_agent_file_drop(value);
++}
++
++/* QOM "fetch-to" (host folder, default the current directory), "fetch-file" (a guest path: starts the fetch, as the
++ * UI's Get File), "fetch-cancel" and read-only "fetch-state" ("active DONE/SIZE" or "SERIAL STATUS TEXT"): scripts,
++ * tests */
++static char *fetch_to;
++
++static void pt_agent_set_fetch_to(Object *obj, const char *value, Error **errp)
++{
++    g_free(fetch_to);
++    fetch_to = g_strdup(value);
++}
++
++static char *pt_agent_get_fetch_to(Object *obj, Error **errp)
++{
++    return g_strdup(fetch_to ? fetch_to : ".");
++}
++
++static void pt_agent_set_fetch_file(Object *obj, const char *value, Error **errp)
++{
++    char why[300];
++    if (!xfer_fetch(value, fetch_to ? fetch_to : ".", why, sizeof(why))) {
++        error_setg(errp, "%s", why);
++    }
++}
++
++static void pt_agent_set_fetch_cancel(Object *obj, const char *value, Error **errp)
++{
++    xfer_cancel();          /* any value: as the UI's Cancel Transfer */
++}
++
++static char *pt_agent_get_fetch_state(Object *obj, Error **errp)
++{
++    QemuUiFileXferState s;
++    xfer_state(&s);
++    return s.active ? g_strdup_printf("active %" PRIu64 "/%" PRIu64, s.done, s.size)
++                    : g_strdup_printf("%u %d %s", s.serial, s.status, s.text);
++}
++
++/* QOM "guest-log": the guest agent forwards its system log lines (WindowServer, crashes, ATI / GL) while on */
++static bool pt_agent_get_guest_log(Object *obj, Error **errp)
++{
++    return qatomic_read(&PT_AGENT(obj)->guest_log);
++}
++
++static void pt_agent_set_guest_log(Object *obj, bool v, Error **errp)
++{
++    qatomic_set(&PT_AGENT(obj)->guest_log, v);
++}
++
++static void pt_agent_class_init(ObjectClass *oc, void *data)
++{
++    UserCreatableClass *ucc = USER_CREATABLE_CLASS(oc);
++    ucc->complete = pt_agent_complete;
++    object_class_property_add_str(oc, "send-file", NULL, pt_agent_set_send_file);
++    object_class_property_add_str(oc, "fetch-to", pt_agent_get_fetch_to, pt_agent_set_fetch_to);
++    object_class_property_add_str(oc, "fetch-file", NULL, pt_agent_set_fetch_file);
++    object_class_property_add_str(oc, "fetch-cancel", NULL, pt_agent_set_fetch_cancel);
++    object_class_property_add_str(oc, "fetch-state", pt_agent_get_fetch_state, NULL);
++    object_class_property_add_bool(oc, "guest-log", pt_agent_get_guest_log, pt_agent_set_guest_log);
++}
++
++static const TypeInfo pt_agent_info = {
++    .name = TYPE_PT_AGENT,
++    .parent = TYPE_OBJECT,
++    .instance_size = sizeof(PtAgent),
++    .instance_init = pt_agent_init,
++    .class_init = pt_agent_class_init,
++    .interfaces = (InterfaceInfo[]) {
++        { TYPE_USER_CREATABLE },
++        { }
++    },
++};
++
++static void pt_agent_register_types(void)
++{
++    type_register_static(&pt_agent_info);
++}
++type_init(pt_agent_register_types)
+diff --git a/include/hw/i386/pt-agent-abi.h b/include/hw/i386/pt-agent-abi.h
+new file mode 100644
+index 000000000..26b92e7fb
+--- /dev/null
++++ b/include/hw/i386/pt-agent-abi.h
+@@ -0,0 +1,76 @@
++/*
++ * pt-agent ABI: the guest agent's calls into QEMU (clipboard and file transfer), ported from Ptolemy's Tools agent
++ * (ptolemy include/pt_agent.h, src/agent_guest.c: protocol 2 transfers).  Shared with the guest: a copy of this file
++ * is guest/agent/pt-agent-abi.h in VMqemu3d and must stay identical.
++ *
++ * Transport: CPUID with EAX = PTA_MAGIC, executed in 64-bit user mode (CPL 3).  TCG runs it in helper_cpuid, which
++ * hands it to the pt-agent object when one exists; without one the leaf is an ordinary CPUID (HELLO then does not
++ * return PTA_MAGIC in EBX, so the guest agent knows there is no host side).
++ *   in:  EAX magic, ECX op, RDI token, RSI id, RDX guest pointer, R8 arg1, R9 arg2
++ *   out: EAX status (PTA_OK ...), EBX r0, ECX r1, EDX r2
++ * Guest buffers are user virtual addresses.  Every page of a buffer is probed before any state moves; a page that
++ * is not mapped raises the guest's own page fault, and the CPUID runs again after the guest's handler (no partial
++ * effect).
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef PT_AGENT_ABI_H
++#define PT_AGENT_ABI_H
++
++#define PTA_MAGIC 0x50544147u           /* 'PTAG' */
++#define PTA_VERSION 2u                  /* 2: PTA_XEXPORT (guest file -> host); a version-1 agent only receives */
++#define PTA_CHUNK 65536u                /* XCHUNK: the guest's buffer is this large */
++#define PTA_NAME_MAX 255u
++#define PTA_XHEAD (8u + 32u + 4u + 4u + PTA_NAME_MAX)  /* size BE64, sha256, kind BE32, name length BE32, name */
++#define PTA_CLIP_MAX (1024u * 1024u)    /* clipboard text, either direction (UTF-8) */
++#define PTA_XLIMIT 0xffff0000u          /* file size limit: offsets are 32-bit */
++#define PTA_PATH_MAX 1024u              /* XDONE: the published path, NUL-terminated in a buffer this large */
++#define PTA_LOG_MAX 1024u               /* PTA_LOG: bytes per call, tag included */
++#define PTA_TAG_MAX 16u                 /* PTA_LOG: tag bytes */
++#define PTA_POLL_GUESTLOG 1u            /* POLL ECX bit: the host wants the guest's system log lines (QOM guest-log) */
++
++enum {                                  /* XBEGIN kind */
++    PTA_XFILE,                          /* published into the guest's Desktop folder */
++    PTA_XCLIPBOARD,                     /* set the guest pasteboard (UTF-8 text) */
++    PTA_XEXPORT                         /* the host asks for a guest file: size and sha256 0, name its base name;
++                                         * EXSOURCE gives the full path, EXBEGIN / EXCHUNK / EXCOMMIT upload it,
++                                         * XDONE ends it as for the other kinds */
++};
++
++enum {                                  /* status in EAX */
++    PTA_OK,
++    PTA_AGAIN,                          /* nothing pending */
++    PTA_BUSY,
++    PTA_INVALID,
++    PTA_FAULT,
++    PTA_DENIED,                         /* not 64-bit user mode, or a bad token */
++    PTA_CANCELLED,
++    PTA_HOSTIO                          /* EXBEGIN / EXCHUNK / EXCOMMIT: the host file could not be written */
++};
++
++enum {                                  /* op in ECX */
++    PTA_HELLO,      /* R8 guest version -> EBX PTA_MAGIC, ECX token, EDX host version */
++    PTA_POLL,       /* -> PTA_OK with EBX 1 when a transfer is ready to begin, PTA_AGAIN otherwise; ECX PTA_POLL_* with either */
++    PTA_XBEGIN,     /* RDX head[PTA_XHEAD] -> EBX transfer id */
++    PTA_XCHUNK,     /* RSI id, R8 offset, RDX buf[PTA_CHUNK] -> EBX bytes; chunks in order from 0 (a chunk at the
++                     * served end advances; one inside the served part is re-read; a gap is refused) */
++    PTA_XCOMMIT,    /* RSI id, RDX sha256[32] of what the guest received: size and hash checked by the host */
++    PTA_XDONE,      /* RSI id, R8 guest status (0 published), RDX path[PTA_PATH_MAX] */
++    PTA_CLIPPUT,    /* RDX text, R8 length (<= PTA_CLIP_MAX): the guest pasteboard's text to the host clipboard */
++    PTA_BYE,
++    PTA_EXSOURCE,   /* RSI id, RDX path[PTA_PATH_MAX]: the guest path the host asks for, NUL-terminated */
++    PTA_EXBEGIN,    /* RSI id, R8 size (<= PTA_XLIMIT): the host opens its partial file */
++    PTA_EXCHUNK,    /* RSI id, R8 offset, R9 length (1..PTA_CHUNK), RDX data: in order from 0, no gaps or re-sends */
++    PTA_EXCOMMIT,   /* RSI id, RDX sha256[32] of what the guest read: the host checks size and hash, then publishes
++                     * into the chosen folder without replacing a file ("name 2.ext") */
++    PTA_LOG         /* RDX buffer, R8 its length (1..PTA_LOG_MAX), R9 how many of its first bytes are the tag
++                     * (0..PTA_TAG_MAX; 0 = "log"); the rest is text, one or more lines, for the host's log as
++                     * "guest[tag]: line".  No token: guest test programs call it (guest/agent/ptlog.h).
++                     * -> PTA_OK with EBX PTA_MAGIC (without a host the CPUID leaf answers something else) */
++};
++
++/* XDONE guest status (Ptolemy's receive() codes, plus export): 2 bad header, 3 cancelled, 4 chunk, 5 no space,
++ * 6 I/O, 7 hash, 8 publish, 9 pasteboard, 10 not a readable regular file, 11 larger than PTA_XLIMIT, 12 the host
++ * refused the upload */
++
++#endif
+diff --git a/include/hw/i386/pt-agent.h b/include/hw/i386/pt-agent.h
+new file mode 100644
+index 000000000..de47e6b9b
+--- /dev/null
++++ b/include/hw/i386/pt-agent.h
+@@ -0,0 +1,13 @@
++/*
++ * pt-agent: the guest agent's CPUID calls (hw/i386/pt-agent.c, ABI in pt-agent-abi.h).
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef HW_I386_PT_AGENT_H
++#define HW_I386_PT_AGENT_H
++
++/* helper_cpuid: true when this CPUID was a pt-agent call (handled: registers set), false for an ordinary CPUID.
++ * May raise the guest's page fault through `ra` (the CPUID then runs again). Needs cpu.h. */
++bool pt_agent_cpuid(CPUX86State *env, uintptr_t ra);
++
++#endif
+diff --git a/include/ui/console.h b/include/ui/console.h
+index 8e7364cfd..92a4b8b37 100644
+--- a/include/ui/console.h
++++ b/include/ui/console.h
+@@ -466,6 +466,28 @@ struct QemuDisplay {
+ };
+ 
+ void qemu_display_register(QemuDisplay *ui);
++/*
++ * File transfer between the host and a guest agent, for display UIs (menus, drops).  Set by its provider
++ * (hw/i386/pt-agent.c); NULL: there is none, and a UI offers no transfer.  Call with the BQL held.
++ */
++typedef struct QemuUiFileXferState {
++    bool active;                /* a fetch is queued or running */
++    uint64_t done, size;        /* bytes received; size 0 until the guest begins the upload */
++    unsigned serial;            /* +1 each time a fetch ends */
++    int status;                 /* how the last fetch ended: 0 published */
++    char text[1100];            /* the last fetch: the published host path, or why it failed */
++} QemuUiFileXferState;
++
++typedef struct QemuUiFileXfer {
++    void (*send)(const char *host_path);    /* a host file to the guest (as a drop); refusals are logged */
++    /* a guest file to a host folder; false with `why` set when it cannot start */
++    bool (*fetch)(const char *guest_path, const char *host_dir, char *why, size_t why_len);
++    void (*cancel)(void);                   /* the running fetch */
++    void (*state)(QemuUiFileXferState *s);
++} QemuUiFileXfer;
++
++extern const QemuUiFileXfer *qemu_ui_file_xfer;
++
+ bool qemu_display_find_default(DisplayOptions *opts);
+ void qemu_display_early_init(DisplayOptions *opts);
+ void qemu_display_init(DisplayState *ds, DisplayOptions *opts);
+diff --git a/qapi/qom.json b/qapi/qom.json
+index 28ce24cd8..a41084d4f 100644
+--- a/qapi/qom.json
++++ b/qapi/qom.json
+@@ -1120,6 +1120,7 @@
+     'pef-guest',
+     { 'name': 'pr-manager-helper',
+       'if': 'CONFIG_LINUX' },
++    'pt-agent',
+     'qtest',
+     'rng-builtin',
+     'rng-egd',
+diff --git a/target/i386/tcg/misc_helper.c b/target/i386/tcg/misc_helper.c
+index 2b5f092a2..124c673dc 100644
+--- a/target/i386/tcg/misc_helper.c
++++ b/target/i386/tcg/misc_helper.c
+@@ -23,6 +23,9 @@
+ #include "exec/helper-proto.h"
+ #include "exec/cputlb.h"
+ #include "helper-tcg.h"
++#ifndef CONFIG_USER_ONLY
++#include "hw/i386/pt-agent.h"
++#endif
+ 
+ /*
+  * NOTE: the translator must set DisasContext.cc_op to CC_OP_EFLAGS
+@@ -53,6 +56,11 @@ void helper_cpuid(CPUX86State *env)
+ 
+     cpu_svm_check_intercept_param(env, SVM_EXIT_CPUID, 0, GETPC());
+ 
++#ifndef CONFIG_USER_ONLY
++    if (pt_agent_cpuid(env, GETPC())) {     /* the guest agent's call (hw/i386/pt-agent.c) */
++        return;
++    }
++#endif
+     cpu_x86_cpuid(env, (uint32_t)env->regs[R_EAX], (uint32_t)env->regs[R_ECX],
+                   &eax, &ebx, &ecx, &edx);
+     env->regs[R_EAX] = eax;
+diff --git a/ui/cocoa.m b/ui/cocoa.m
+index 904fc2b2c..5caa1d228 100644
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -401,10 +401,34 @@ - (id)initWithFrame:(NSRect)frameRect
+         [[self layer] addSublayer:_glLayer];
+ #endif
+         [[self layer] addSublayer:_cursorLayer];
++        /* files dropped on the window go to the guest when a guest agent takes them (qemu_ui_file_xfer) */
++        [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+     }
+     return self;
+ }
+ 
++- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender
++{
++    return qemu_ui_file_xfer ? NSDragOperationCopy : NSDragOperationNone;
++}
++
++- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender
++{
++    NSArray<NSURL *> *urls = [[sender draggingPasteboard]
++        readObjectsForClasses:@[[NSURL class]]
++                      options:@{ NSPasteboardURLReadingFileURLsOnlyKey: @YES }];
++    if (!qemu_ui_file_xfer || !urls.count) {
++        return NO;
++    }
++    for (NSURL *u in urls) {
++        const char *path = [[u path] fileSystemRepresentation];
++        with_bql(^{
++            qemu_ui_file_xfer->send(path);
++        });
++    }
++    return YES;
++}
++
+ - (void) dealloc
+ {
+     COCOA_DEBUG("QemuCocoaView: dealloc\n");
+@@ -1424,6 +1448,14 @@ - (void)drawFrame
+ @interface QemuCocoaAppController : NSObject
+                                        <NSWindowDelegate, NSApplicationDelegate>
+ {
++    /* Get File from Guest: the progress sheet while a fetch runs */
++    NSAlert *fetchAlert;
++    NSProgressIndicator *fetchBar;
++    NSTextField *fetchLabel;
++    NSTimer *fetchTimer;
++    NSString *fetchName;
++    NSString *fetchLastPath;
++    unsigned fetchSerial;
+ }
+ - (void)doToggleFullScreen:(id)sender;
+ - (void)showQEMUDoc:(id)sender;
+@@ -1437,6 +1469,9 @@ - (void)restartQEMU:(id)sender;
+ - (void)powerDownQEMU:(id)sender;
+ - (void)ejectDeviceMedia:(id)sender;
+ - (void)changeDeviceMedia:(id)sender;
++- (void)sendFilesToGuest:(id)sender;
++- (void)getFileFromGuest:(id)sender;
++- (void)fetchTick:(NSTimer *)timer;
+ - (BOOL)verifyQuit;
+ - (void)openDocumentation:(NSString *)filename;
+ - (IBAction) do_about_menu_item: (id) sender;
+@@ -1806,6 +1841,172 @@ - (void)changeDeviceMedia:(id)sender
+     }
+ }
+ 
++/* Send Files to Guest… (Ptolemy's "Send Files to Tiger"): each chosen file or folder is queued as if dropped on the
++ * window; a folder arrives as one NAME.tar */
++- (void)sendFilesToGuest:(id)sender
++{
++    NSOpenPanel *panel = [NSOpenPanel openPanel];
++    [panel setCanChooseFiles:YES];
++    [panel setCanChooseDirectories:YES];
++    [panel setAllowsMultipleSelection:YES];
++    [panel setPrompt:@"Send"];
++    if ([panel runModal] != NSModalResponseOK) {
++        return;
++    }
++    for (NSURL *u in [panel URLs]) {
++        const char *path = [[u path] fileSystemRepresentation];
++        with_bql(^{
++            if (qemu_ui_file_xfer) {
++                qemu_ui_file_xfer->send(path);
++            }
++        });
++    }
++}
++
++/* the fetch's state, read on the main thread under the BQL */
++static QemuUiFileXferState fetch_state;
++
++static void read_fetch_state(void)
++{
++    with_bql(^{
++        if (qemu_ui_file_xfer) {
++            qemu_ui_file_xfer->state(&fetch_state);
++        } else {
++            memset(&fetch_state, 0, sizeof(fetch_state));
++        }
++    });
++}
++
++/* Get File from Guest… (Ptolemy's "Get Files from Tiger"): a guest path, then a host folder; a progress sheet with
++ * Cancel until the guest agent has uploaded and the file is published (or refused) */
++- (void)getFileFromGuest:(id)sender
++{
++    static char why[300];
++    NSWindow *window = [cocoaView window];
++
++    if (fetchAlert || [window attachedSheet]) {
++        NSBeep();
++        return;
++    }
++    NSAlert *ask = [[NSAlert new] autorelease];
++    [ask setMessageText:@"Get a File from the Guest"];
++    [ask setInformativeText:@"Enter the full path of a regular file in the guest. It is copied into a folder you "
++                             "choose, without replacing a file there."];
++    NSTextField *field = [[[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 420, 24)] autorelease];
++    [field setStringValue:fetchLastPath ? fetchLastPath : @"/Users/"];
++    [ask setAccessoryView:field];
++    [ask addButtonWithTitle:@"Choose Destination…"];
++    [ask addButtonWithTitle:@"Cancel"];
++    [[ask window] setInitialFirstResponder:field];
++    if ([ask runModal] != NSAlertFirstButtonReturn) {
++        return;
++    }
++    NSString *guest = [field stringValue];
++    [fetchLastPath release];
++    fetchLastPath = [guest copy];
++
++    NSOpenPanel *panel = [NSOpenPanel openPanel];
++    [panel setCanChooseFiles:NO];
++    [panel setCanChooseDirectories:YES];
++    [panel setCanCreateDirectories:YES];
++    [panel setPrompt:@"Receive File"];
++    if ([panel runModal] != NSModalResponseOK) {
++        return;
++    }
++    const char *g = [guest UTF8String];
++    const char *d = [[[panel URL] path] fileSystemRepresentation];
++    read_fetch_state();
++    fetchSerial = fetch_state.serial;
++    bool ok = bool_with_bql(^bool {
++        return qemu_ui_file_xfer && qemu_ui_file_xfer->fetch(g, d, why, sizeof(why));
++    });
++    if (!ok) {
++        NSAlert *no = [[NSAlert new] autorelease];
++        [no setMessageText:@"The File Cannot Be Received"];
++        [no setInformativeText:[NSString stringWithUTF8String:why]];
++        [no beginSheetModalForWindow:window completionHandler:nil];
++        return;
++    }
++
++    [fetchName release];
++    fetchName = [[guest lastPathComponent] copy];
++    fetchAlert = [NSAlert new];
++    [fetchAlert setMessageText:@"Receiving File…"];
++    [fetchAlert setInformativeText:guest];
++    [fetchAlert addButtonWithTitle:@"Cancel Transfer"];
++    NSView *box = [[[NSView alloc] initWithFrame:NSMakeRect(0, 0, 320, 40)] autorelease];
++    fetchLabel = [[[NSTextField alloc] initWithFrame:NSMakeRect(0, 22, 320, 18)] autorelease];
++    [fetchLabel setBezeled:NO];
++    [fetchLabel setDrawsBackground:NO];
++    [fetchLabel setEditable:NO];
++    [fetchLabel setSelectable:NO];
++    [[fetchLabel cell] setLineBreakMode:NSLineBreakByTruncatingMiddle];
++    [fetchLabel setStringValue:@"Waiting for the guest agent…"];
++    fetchBar = [[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(0, 0, 320, 16)] autorelease];
++    [fetchBar setMinValue:0];
++    [fetchBar setMaxValue:1];
++    [fetchBar setIndeterminate:YES];
++    [fetchBar startAnimation:nil];
++    [box addSubview:fetchLabel];
++    [box addSubview:fetchBar];
++    [fetchAlert setAccessoryView:box];
++    [fetchAlert beginSheetModalForWindow:window completionHandler:^(NSModalResponse r) {
++        if (r == NSAlertFirstButtonReturn) {
++            with_bql(^{
++                if (qemu_ui_file_xfer) {
++                    qemu_ui_file_xfer->cancel();
++                }
++            });
++            [fetchLabel setStringValue:@"Cancelling…"];
++        }
++    }];
++    fetchTimer = [NSTimer timerWithTimeInterval:0.25 target:self selector:@selector(fetchTick:) userInfo:nil
++                                        repeats:YES];
++    [[NSRunLoop mainRunLoop] addTimer:fetchTimer forMode:NSRunLoopCommonModes];
++}
++
++- (void)fetchTick:(NSTimer *)timer
++{
++    NSWindow *window = [cocoaView window];
++
++    read_fetch_state();
++    if (fetch_state.active || fetch_state.serial == fetchSerial) {
++        if (fetch_state.size) {
++            [fetchBar setIndeterminate:NO];
++            [fetchBar setDoubleValue:(double)fetch_state.done / fetch_state.size];
++            [fetchLabel setStringValue:[NSString stringWithFormat:@"%@ — %@ of %@", fetchName,
++                [NSByteCountFormatter stringFromByteCount:(long long)fetch_state.done
++                                               countStyle:NSByteCountFormatterCountStyleFile],
++                [NSByteCountFormatter stringFromByteCount:(long long)fetch_state.size
++                                               countStyle:NSByteCountFormatterCountStyleFile]]];
++        }
++        return;
++    }
++    [fetchTimer invalidate];
++    fetchTimer = nil;
++    if ([fetchAlert window] == [window attachedSheet]) {     /* Cancel already closed it otherwise */
++        [window endSheet:[fetchAlert window] returnCode:NSModalResponseStop];
++    }
++    [fetchAlert release];
++    fetchAlert = nil;
++    fetchBar = nil;
++    fetchLabel = nil;
++
++    NSAlert *done = [[NSAlert new] autorelease];
++    NSString *text = [NSString stringWithUTF8String:fetch_state.text];
++    if (fetch_state.status == 0) {
++        [done setMessageText:@"File Received"];
++        [done setInformativeText:[NSString stringWithFormat:@"Saved as %@.", text]];
++    } else if (fetch_state.status == 3) {
++        [done setMessageText:@"Transfer Cancelled"];
++        [done setInformativeText:@"Nothing was saved."];
++    } else {
++        [done setMessageText:@"File Was Not Received"];
++        [done setInformativeText:[NSString stringWithFormat:@"%@. Existing files were kept.", text]];
++    }
++    [done beginSheetModalForWindow:window completionHandler:nil];
++}
++
+ /* Verifies if the user really wants to quit */
+ - (BOOL)verifyQuit
+ {
+@@ -2653,6 +2854,14 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
+      */
+     add_console_menu_entries();
+     addRemovableDevicesMenuItems();
++    if (qemu_ui_file_xfer) {    /* a guest agent (-object pt-agent): Ptolemy's Media-menu file transfer */
++        NSMenu *machine = [[[NSApp mainMenu] itemWithTitle:@"Machine"] submenu];
++        [machine addItem:[NSMenuItem separatorItem]];
++        [machine addItem:[[[NSMenuItem alloc] initWithTitle:@"Send Files to Guest…"
++                                                     action:@selector(sendFilesToGuest:) keyEquivalent:@""] autorelease]];
++        [machine addItem:[[[NSMenuItem alloc] initWithTitle:@"Get File from Guest…"
++                                                     action:@selector(getFileFromGuest:) keyEquivalent:@""] autorelease]];
++    }
+ 
+     // register vga output callbacks
+     register_displaychangelistener(&dcl);
+diff --git a/ui/console.c b/ui/console.c
+index f6d7879ef..1c05125a1 100644
+--- a/ui/console.c
++++ b/ui/console.c
+@@ -68,6 +68,8 @@ struct DisplayState {
+ };
+ 
+ static DisplayState *display_state;
++const QemuUiFileXfer *qemu_ui_file_xfer;
++
+ static QTAILQ_HEAD(, QemuConsole) consoles =
+     QTAILQ_HEAD_INITIALIZER(consoles);
+ 

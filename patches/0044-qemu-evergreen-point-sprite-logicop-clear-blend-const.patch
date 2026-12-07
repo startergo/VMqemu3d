@@ -1,0 +1,180 @@
+From: startergo
+Subject: [PATCH] ati-evergreen: point-sprite PARAM_GEN coordinate; ROP3 GL_CLEAR and logic op with depth export; blend constant per output channel
+
+- The fixed-function AA point is a POINTLIST draw whose PS samples a 256x256 FMT_8 disc mask at the sprite
+  coordinate and KILLs on the byte. That coordinate is the SPI's PARAM_GEN param (SPI_PS_IN_CONTROL_0 0x10008001 =
+  NUM_INTERP 1 + PARAM_GEN 1, SPI_PS_INPUT_CNTL_1 0xfe); it was never filled, so every point sampled the mask at
+  (0,0) and was killed. PARAM_GEN params now carry the fixed-function point-sprite coordinate.
+- md.rop = 1 + ROP3 nibble was handed to the translator as md.rop - 1, where 0 means "no logic op": GL_CLEAR
+  (ROP3 0x00, nibble 0) collided and drew the source. The logic op also coexists with a depth export now
+  (EgFOut.c = minterm, .d = depth); several colour targets with a logic op stay refused.
+- The blend constant applies per EXPORT channel; Metal blends in its own channel order, so the constant follows the
+  target's output channel selection (con_metal[m] = blend_color[osw[m]]); RGBA4 / ABGR4 read it reversed before.
+
+Measured on a Snow Leopard 10.6.8 guest (emulated HD 5870): piglit-2012 general/point-line-no-cull, glean/logicOp,
+fbo/fbo-blending-formats (pass on the real HD 5770) 0 -> 3; re-verified 2026-11-28 against 8c839d1e2.
+
+---
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 74cd396b2..75143a910 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -2195,8 +2195,16 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         MTLScissorRect sr = { sx, sy, MIN(d->scissor[2], rs.w - sx), MIN(d->scissor[3], rs.h - sy) };
+         static const float zero[4] = { 0 };
+         [enc setRenderPipelineState:pipe];
+-        [enc setBlendColorRed:d->blend_color[0] green:d->blend_color[1] blue:d->blend_color[2]
+-                        alpha:d->blend_color[3]];
++        /* the constant applies per EXPORT channel (the CB treats the shader's X,Y,Z,W as R,G,B,A and
++         * COMP_SWAP only reorders the memory), and Metal blends in its own channel order — which holds
++         * export osw[m] in channel m.  So the Metal blend colour is the register colour permuted by the
++         * same osw the shader's output went through: con_metal[m] = blend_color[osw[m]].
++         * (fbo/fbo-blending-formats RGBA2/RGBA4, an ABGR4 COMP_SWAP STD target with osw (3,2,1,0): the
++         * observed effective constant was the set one reversed — nibbles 6 9 B 4 for the CONSTANT_COLOR
++         * probe at (32,0) — with the unpermuted constant.)  A staging route (rt_pk10, the D/S extract)
++         * leaves osw the identity and is unaffected. */
++        [enc setBlendColorRed:d->blend_color[d->osw[0]] green:d->blend_color[d->osw[1]]
++                        blue:d->blend_color[d->osw[2]] alpha:d->blend_color[d->osw[3]]];
+         [enc setViewport:vp];
+         [enc setScissorRect:sr];
+         if (zs) {
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index b10f1fb83..0b1c3a6e3 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -1487,7 +1487,7 @@ static const char PRELUDE2[] =
+     "}\n"
+     /* border colour (host eg_tex_extras): x = (fl.y bits) [0] s / [1] t axis in a border mode, [2] unnormalised;
+      * a coordinate outside [0, 1] on such an axis reads bc */
+-    /* a point-sprite input (host pmap 0x200): components by PNT_SPRITE_OVRD (0 zero, 1 one, 2 s, 3 t), t flipped
++    /* a point-sprite input (host pmap 0x2000): components by PNT_SPRITE_OVRD (0 zero, 1 one, 2 s, 3 t), t flipped
+      * with PNT_SPRITE_TOP_1; Metal's point_coord has its origin at the top left, like GL's default */
+     "static float4 egx_pcoord(uint m, float2 pc) {\n"
+     "  float2 q = float2(pc.x, (m & 1u) != 0u ? 1.0f - pc.y : pc.y); float4 r;\n"
+@@ -1689,8 +1689,11 @@ char *egx_translate_lc(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     if (!c.err && c.nexp != 1 && !(c.nexp == 0 && c.zexp)) {
+         fail(&c, "pixel shader exports %d colours", c.nexp);
+     }
+-    if (!c.err && (c.zexp || c.ncol > 1) && rop) {
+-        fail(&c, "depth export or several colour targets with a logic op");
++    if (!c.err && c.ncol > 1 && rop) {
++        fail(&c, "several colour targets with a logic op");   /* the minterm reads colour(0)'s dst only;
++                                                              * the depth export now coexists (glean/logicOp:
++                                                              * the solo runs' 8924 refusals of the old
++                                                              * wording, fbmisc 2026-11-28) */
+     }
+     int zexp = c.zexp, ncol = c.ncol > 1 ? c.ncol : 1;
+     psb->ncolor = ncol;
+@@ -1974,36 +1977,48 @@ char *egx_translate_lc(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     bp(&o, " };\n  float4 par[%d];\n"
+            "  for (uint i = 0; i < %du; i++) {\n"
+            "    uint m = %s;\n"
+-           "    par[i] = (m & 0x200u) != 0u ? egx_pcoord(m, pcoord) : m < %du ? vin[m] :"
++           "    par[i] = (m & 0x2000u) != 0u ? egx_pcoord(m, pcoord) : m < %du ? vin[m] :"
+            " float4((m & 2u) ? 1.0f : 0.0f, (m & 2u) ? 1.0f : 0.0f, (m & 2u) ? 1.0f : 0.0f, (m & 1u) ? 1.0f : 0.0f);\n"
+            "  }\n", np, np, np > 8 ? "i < 8u ? va.pmap[i] : va.pmap2[i - 8u]" : "va.pmap[i]", np);
+     if (rop) {
+         /* CB_COLOR_CONTROL ROP3, pattern-less (nibbles equal): bit (s<<1|d) of the code picks the minterm,
+          * on 8-bit channels of the (channel-swapped) output and the stored destination (GL logic-op
+-         * semantics: the logic op replaces blending; the Metal pipeline disables it). */
++         * semantics: the logic op replaces blending; the Metal pipeline disables it).  The code is
++         * passed as 1 + nibble (md.rop): nibble 0 — ROP3 0x00, GL_CLEAR, result 0 — must not collide
++         * with this function's 0 = no logic op (the old md.rop - 1 pass made CLEAR draw the source:
++         * glean/logicOp's first failure, actual (45,226,252,53) = the source, expected 0). */
++        uint32_t mint = rop - 1;
+         char mts[96] = "uint4(0u)";
+         char t[72] = "";
+-        if (rop & 1) {
++        if (mint & 1) {
+             strcat(t, "(~s8 & ~d8)");
+         }
+-        if (rop & 2) {
++        if (mint & 2) {
+             strcat(t, t[0] ? "|(~s8 & d8)" : "(~s8 & d8)");
+         }
+-        if (rop & 4) {
++        if (mint & 4) {
+             strcat(t, t[0] ? "|(s8 & ~d8)" : "(s8 & ~d8)");
+         }
+-        if (rop & 8) {
++        if (mint & 8) {
+             strcat(t, t[0] ? "|(s8 & d8)" : "(s8 & d8)");
+         }
+         if (t[0]) {
+             snprintf(mts, sizeof(mts), "%s", t);
+         }
++        char fret[512];
++        if (zexp) {     /* a depth export coexists with the logic op: the minterm colour + the depth */
++            snprintf(fret, sizeof(fret),
++                     "  EgFOut fo_; fo_.c = float4((%s) & 255u) / 255.0f; fo_.d = saturate(fdepth); return fo_;\n",
++                     mts);
++        } else {
++            snprintf(fret, sizeof(fret), "  return float4((%s) & 255u) / 255.0f;\n", mts);
++        }
+         bp(&o, "  {\n%s  }\n  (void)pv; (void)ps; (void)kc; (void)cf; (void)tsw; (void)par; (void)vb; (void)va; (void)tdim; (void)tx; (void)pred; (void)stk; (void)sp;%s\n"
+                "  EG_LINE_STIPPLE(in, va);\n  EG_ALPHA_TEST(color.w, at);\n"
+                "  uint4 s8 = uint4(rint(saturate(tsw4(color, osw)) * 255.0f));\n"
+                "  uint4 d8 = uint4(rint(saturate(eg_dst) * 255.0f));\n"
+-               "  return float4((%s) & 255u) / 255.0f;\n}\n",
+-           pbody.s ? pbody.s : "", p_ar ? " (void)ar;" : "", mts);
++               "%s}\n",
++           pbody.s ? pbody.s : "", p_ar ? " (void)ar;" : "", fret);
+     } else {
+         char fret[512] = "  return EG_RET(tsw4(color, osw));\n";
+         if (zexp || ncol > 1) {     /* the extra targets have target 0's format and swap (ati-evergreen-stub.c) */
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 182a99b9f..e2875e0a4 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -3651,6 +3651,18 @@ static bool eg_tex_sysmem(AtiEgStub *s, EgMetalDraw *md, EgProg *pg, int i, uint
+ static uint32_t eg_ps_in_route(AtiEgStub *s, int i)
+ {
+     uint32_t sem = CTX(0x28644 + 4 * i) & 0xff;
++    /* SPI_PS_IN_CONTROL_0 (0x286cc) PARAM_GEN [18:15]: the SPI generates params NUM_INTERP [5:0] ..
++     * NUM_INTERP+PARAM_GEN-1 itself, the fixed-function point-sprite coordinate — a second sprite mechanism
++     * beside PNT_SPRITE_ENA (glfeat point_smooth 2026-11-29: NUM_INTERP 1, PARAM_GEN 1, SPI_INTERP_CONTROL_0
++     * 0x2490 = PNT_SPRITE_ENA 0, INPUT_CNTL_1 0xfe unassigned, no VS export behind it; the AA point's PS
++     * samples the 256x256x4 FMT_8 disc mask at (KC0[0].x * param.z, KC0[0].y * param.w, 1/8), so the
++     * generated value carries (s, t) in .z/.w.  The old route read it as the positional export 1 = zeros,
++     * the KILL on the sampled mask dropped every fragment and the point vanished).  .x/.y: no guest program
++     * has read them yet (open); s, t as in egx_pcoord, t not TOP_1-flipped. */
++    uint32_t gen = (CTX(0x286cc) >> 15) & 0xf, nint = CTX(0x286cc) & 0x3f;
++    if (gen && i >= nint && i < nint + gen) {
++        return 0x2000 | (2u << 1) | (3u << 4) | (2u << 7) | (3u << 10);   /* (s, t, s, t) */
++    }
+     for (int j = 0; j < EGX_MAX_PARAM && j < 40; j++) {
+         if (((CTX(0x2861c + 4 * (j / 4)) >> (8 * (j % 4))) & 0xff) == sem) {
+             return j;
+@@ -4089,7 +4101,7 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+     key = eg_fnv(fs, sizeof(fs), eg_fnv(ps, sizeof(ps), eg_fnv(vs, sizeof(vs), 0xcbf29ce484222325ull)));
+     key = eg_fnv((const uint8_t *)&lch, sizeof(lch), key);
+     if (md.rop) {   /* the translation depends on the logic-op code: same program bytes, distinct variants */
+-        uint32_t rc = md.rop - 1;
++        uint32_t rc = md.rop;
+         key = eg_fnv((const uint8_t *)&rc, sizeof(rc), key);
+     }
+     if (flat) {     /* and on the flat parameter slots: same program bytes, distinct [[flat]] attributes */
+@@ -4101,7 +4113,7 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         pg->key = key;
+         pg->psb.flat = flat;    /* the mask the MSL declares flat; EgxBind.flat, ati-evergreen-shader.h */
+         pg->msl = egx_translate_lc(vs, sizeof(vs), fsa ? fs : NULL, fsa ? sizeof(fs) : 0, ps, sizeof(ps),
+-                                   &pg->vsb, &pg->psb, md.rop ? md.rop - 1 : 0, vlc, plc,
++                                   &pg->vsb, &pg->psb, md.rop, vlc, plc,
+                                    pg->why, sizeof(pg->why));
+         g_hash_table_insert(s->progs, &pg->key, pg);
+         if (s->scene_max && pg->msl && s->scenes < s->scene_max && !s->scene_wait) {
+@@ -4769,9 +4781,12 @@ have_programs:
+         /* point sprites: SPI_PS_INPUT_CNTL_i PT_SPRITE_TEX [17] with SPI_INTERP_CONTROL_0 (0x286d4) PNT_SPRITE_ENA
+          * [1]: the input is the point coordinate, components from PNT_SPRITE_OVRD_X/Y/Z/W [4:2][7:5][10:8][13:11]
+          * (0 zero, 1 one, 2 s, 3 t; Mesa sets 2, 3, 0, 1) and PNT_SPRITE_TOP_1 [14] (t from the bottom).
+-         * pmap: 0x200 | OVRD fields << 1 | TOP_1 (the shader's egx_pcoord) */
++         * pmap: 0x2000 | OVRD fields << 1 | TOP_1 (the shader's egx_pcoord).  The flag moved off bit 9
++         * (2026-11-29): 0x200 used to OR into the Z selector's top bit, so an OVRD_Z of s or t read as 6/7
++         * and egx_pcoord gave 0 — invisible while Apple's gl_PointCoord path sets OVRD_Z 0, fatal for the
++         * PARAM_GEN sprite whose .z is s. */
+         if (((cntl >> 17) & 1) && ((CTX(0x286d4) >> 1) & 1)) {
+-            *pm = 0x200 | (((CTX(0x286d4) >> 2) & 0xfff) << 1) | ((CTX(0x286d4) >> 14) & 1);
++            *pm = 0x2000 | (((CTX(0x286d4) >> 2) & 0xfff) << 1) | ((CTX(0x286d4) >> 14) & 1);
+         }
+     }
+     md.vb = vb;
