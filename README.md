@@ -296,6 +296,28 @@ if they are missing or the md5 differs.
 
 </details>
 
+## Credits
+
+<details>
+<summary><b>Projects VMqemu3d builds on</b></summary>
+
+- [QEMU](https://www.qemu.org), as [UTM](https://github.com/utmapp/UTM)'s QEMU 10.0.12 tree and UTM 5.0.8's patch,
+  with this repository's patches on top (`patches/series`, `scripts/prepare-qemu.sh`).
+- [Ptolemy](https://github.com/dadanobel/ptolemy): its Optics draw library (`src/optics`, commit `fd196a0`) is the
+  draw decoder and Metal executor of both emulated cards (`r5xx/optics/NOTICE.md` lists what changed), and VMqemu3d
+  Tools is a port of its Tools agent (`guest/agent/`, patch 0018).
+- [AppleOvmfPkg](https://github.com/startergo/AppleOvmfPkg), built on edk2's OVMF and OpenCorePkg: the firmware
+  (`firmware/`).
+- ANGLE (the display, OpenGL ES on Metal), libepoxy and virglrenderer, built by the release workflow and bundled.
+- Register meanings for the emulated Radeons: Mesa (`r300_reg.h`, the r300/r600/evergreen drivers), Linux
+  `radeon_reg.h`, and AMD's R3xx register reference and Evergreen ISA, cited where they are used.
+- The sound codec's widget graph comes from an Apple ALC889A dump in
+  [hda-emu](https://github.com/cmatsuoka/hda-emu)'s codec collection (`codecs/alc889a-macbook-pro-41`, patch 0059).
+- Libraries bundled with the engine, from Homebrew: GLib, pixman, libslirp, libusb, libssh, OpenSSL, libgcrypt and
+  libgpg-error, Capstone, gettext's libintl and PCRE2.
+
+</details>
+
 ## License
 
 GPL-2.0-or-later, as QEMU: see [LICENSE](LICENSE). The firmware is edk2/OpenCorePkg code (BSD). The HD 5870 PC video
