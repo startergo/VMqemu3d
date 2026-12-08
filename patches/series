@@ -101,3 +101,5 @@
 0059-qemu-hda-alc885.patch
 # 0060 2026-12-08: QEMU 88dcabaf0: e1000 re-raises an LSC the guest cleared while LSC was masked — Mavericks' AppleIntel8254XEthernet comes up linked after boot — applies after 0059
 0060-qemu-e1000-lsc-reraise.patch
+# 0061 2026-12-08: QEMU ad9420b57: ati-evergreen-stub routes MM_INDEX/MM_DATA through the MMIO BAR as well as the I/O BAR — Mavericks' AMDRadeonX3000 starts — applies after 0060
+0061-qemu-evergreen-mmio-index-window.patch
