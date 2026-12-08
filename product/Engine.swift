@@ -607,11 +607,13 @@ enum Engine {
     }
 
     /// NAT through QEMU's user network (slirp); SSH reaches the guest's Remote Login through a port on 127.0.0.1.
+    /// The NIC is an 82545EM (8086:100f): 10.9's AppleIntel8254XEthernet matches only 1096/100f/105e, not QEMU's
+    /// default e1000 (82540EM, 100e); 10.6's matches any Intel device.
     static func networkArguments(_ m: Machine) -> [String] {
         guard m.config.network == .nat else { return ["-nic", "none"] }
         var netdev = "user,id=n0"
         if m.config.ssh { netdev += ",hostfwd=tcp:127.0.0.1:\(m.config.sshPort)-:22" }
-        return ["-netdev", netdev, "-device", "e1000,netdev=n0,mac=\(m.config.mac)"]
+        return ["-netdev", netdev, "-device", "e1000-82545em,netdev=n0,mac=\(m.config.mac)"]
     }
 
     /// The Tools disk as a read-only USB drive: Mac OS X mounts it on the desktop.
