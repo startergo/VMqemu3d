@@ -99,3 +99,5 @@
 0058-qemu-evergreen-compressed-cube.patch
 # 0059 2026-12-07: QEMU 9ee7c92bf: hda-alc885 codec model (Realtek ALC885/ALC889A, Apple pin defaults), intel-hda writable SDnFIFOS, acpi-name and layout-id properties — stock AppleHDA plays on 10.6.8 — applies after 0058
 0059-qemu-hda-alc885.patch
+# 0060 2026-12-08: QEMU 88dcabaf0: e1000 re-raises an LSC the guest cleared while LSC was masked — Mavericks' AppleIntel8254XEthernet comes up linked after boot — applies after 0059
+0060-qemu-e1000-lsc-reraise.patch
