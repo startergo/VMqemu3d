@@ -105,3 +105,5 @@
 0061-qemu-evergreen-mmio-index-window.patch
 # 0062 2026-12-08: QEMU b77d1445e: ati-evergreen dual-source blending (SRC1 factors, PS export 1 as Metal index 1; undefined SRC1 = 1.0) — byte-equal to the real HD 5770 on tests/dualsrc — applies after 0061
 0062-qemu-evergreen-dual-source-blend.patch
+# 0063 2026-12-08: QEMU 8a6ac5cb8: ati-evergreen geometry shaders (ES / GS passes + copy-shader raster), INTERP_LOAD_P0, VS export bursts — Mavericks piglit core 4016/4130 equal to the real HD 5770 — applies after 0062
+0063-qemu-evergreen-geometry-shaders.patch
