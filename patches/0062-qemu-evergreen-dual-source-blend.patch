@@ -1,0 +1,207 @@
+From b77d1445e3532c47b21340a87b7529b4e42369de Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 14:07:47 -0500
+Subject: [PATCH] ati-evergreen: dual-source blending (SRC1 blend factors)
+
+CB_BLEND0_CONTROL factors 15..18 (SRC1_COLOR, INV_SRC1_COLOR, SRC1_ALPHA,
+INV_SRC1_ALPHA) were refused. Mac OS X 10.9's 4.1 core profile exposes
+ARB_blend_func_extended, so a draw can use them. The host now sets
+EgxBind.dual when target 0 blends with a SRC1 factor (part of the program
+key); the translator then writes the PS's export 1 to [[color(0), index(1)]],
+or 1.0 when the shader exports no second colour (the real HD 5770 blends an
+undefined SRC1 as 1.0), and the Metal pipeline maps the factors to
+MTLBlendFactorSource1*. Other targets still refuse SRC1 factors (GL
+MAX_DUAL_SOURCE_DRAW_BUFFERS is 1).
+---
+ hw/display/ati-evergreen-metal.m  | 15 ++++++++++-----
+ hw/display/ati-evergreen-shader.c | 20 ++++++++++++++++----
+ hw/display/ati-evergreen-shader.h |  6 ++++++
+ hw/display/ati-evergreen-stub.c   | 20 +++++++++++++++++++-
+ 4 files changed, 51 insertions(+), 10 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 6bc8c1b93..d32776c1f 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -366,8 +366,13 @@ static MTLBlendFactor bf(uint32_t v)
+     case 12: return MTLBlendFactorOneMinusSourceAlpha;    /* BOTH_ONE_MINUS_SRC_ALPHA */
+     case 13: return MTLBlendFactorBlendColor;             /* CONST_COLOR */
+     case 14: return MTLBlendFactorOneMinusBlendColor;     /* ONE_MINUS_CONST_COLOR */
++    case 15: return MTLBlendFactorSource1Color;           /* SRC1_COLOR */
++    case 16: return MTLBlendFactorOneMinusSource1Color;   /* INV_SRC1_COLOR */
++    case 17: return MTLBlendFactorSource1Alpha;           /* SRC1_ALPHA */
++    case 18: return MTLBlendFactorOneMinusSource1Alpha;   /* INV_SRC1_ALPHA */
+     /* 15..18 (SRC1_COLOR / INV_SRC1_COLOR / SRC1_ALPHA / INV_SRC1_ALPHA, evergreend.h:849-852) are the
+-     * dual-source factors: refused in eg_mtl_blend — a second fragment colour is not exported.  (They were
++     * dual-source factors: the PS's export 1 is colour 0's second source (EgxBind.dual: [[color(0), index(1)]],
++     * 1.0 when the shader writes none).  Target 0 only — eg_mtl_blend refuses them elsewhere.  (They were
+      * mapped here to BlendAlpha / OneMinusBlendAlpha, i.e. the CONST_ALPHA pair of codes 19/20, which was
+      * wrong twice: a SRC1 draw silently blended with the constant alpha, and the real CONST_ALPHA codes
+      * were left unmodelled — the 1217-line refusal family of the 2026-11-26 piglit sweep, all from
+@@ -402,10 +407,10 @@ static bool eg_mtl_blend(MTLRenderPipelineColorAttachmentDescriptor *ca, uint32_
+                       sep ? (blend >> 16) & 0x1f : blend & 0x1f,
+                       sep ? (blend >> 24) & 0x1f : (blend >> 8) & 0x1f };
+     for (int i = 0; i < 4; i++) {
+-        /* 11 BOTH_*_SRC_ALPHA decodes per position (bf); 15..18 = the SRC1_* dual-source factors — the
+-         * shader side exports one colour, so a second blend source cannot exist (the guest's GL 2.1 stack
+-         * has no ARB_blend_func_extended, nothing emits them); 21..31 are undefined codes */
+-        if (fs[i] >= 15 && fs[i] <= 18) {
++        /* 11 BOTH_*_SRC_ALPHA decodes per position (bf); 15..18 = the SRC1_* dual-source factors, target 0
++         * only (GL MAX_DUAL_SOURCE_DRAW_BUFFERS 1; the host keys the PS's second output on CB_BLEND0_CONTROL);
++         * 21..31 are undefined codes */
++        if (fs[i] >= 15 && fs[i] <= 18 && n != 0) {
+             snprintf(why, len, "CB_BLEND%d_CONTROL %08x: blend factor %u (SRC1 dual-source) not modelled",
+                      n, blend, fs[i]);
+             return false;
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 50d11a204..94b3f57cb 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -1750,10 +1750,12 @@ char *egx_translate_lc(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     uint32_t flat = psb->flat;          /* an INPUT, not an output: the flat parameter slots (EgxBind.flat) */
+     uint32_t wind = vsb->wind;          /* and the polygon-mode winding gate (EgxBind.wind): both set by the host
+                                          * before the call and given back, not derived from the bytes */
++    uint32_t pdual = psb->dual;         /* and the dual-source output (EgxBind.dual), the same kind of input */
+ 
+     memset(vsb, 0, sizeof(*vsb));
+     memset(psb, 0, sizeof(*psb));
+     psb->flat = flat;
++    psb->dual = pdual;
+     vsb->wind = wind;
+     memset(&fsb, 0, sizeof(fsb));
+     why[0] = 0;
+@@ -1792,6 +1794,8 @@ char *egx_translate_lc(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+                                                               * wording, fbmisc 2026-11-28) */
+     }
+     int zexp = c.zexp, ncol = c.ncol > 1 ? c.ncol : 1;
++    int dual = psb->dual && !rop;   /* a logic op disables blending: no second source */
++    int fstruct = zexp || ncol > 1 || dual;
+     psb->ncolor = ncol;
+     if (c.err) {
+         free(vbody.s);
+@@ -2047,18 +2051,22 @@ char *egx_translate_lc(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         bp(&o, "#ifndef EG_SMGC%d\n#define EG_SMGC%d(t, s, c, d, f, r, h, v) egt_cmp(egt_g0(t, s, c, d, h, v, tx[%d]).x, r, tx[%d])\n#endif\n",
+            i, i, 2 * i + 1, 2 * i + 1);
+     }
+-    if (zexp || ncol > 1) {
++    if (dual) {     /* dual-source: the second source rides colour 0 (Metal index 1); no other target */
++        bp(&o, "struct EgFOut { EG_OUT c [[color(0), index(0)]]; EG_OUT c1 [[color(0), index(1)]];");
++    } else if (fstruct) {
+         bp(&o, "struct EgFOut { EG_OUT c [[color(0)]];");
+         for (int i = 1; i < ncol; i++) {
+             bp(&o, " float4 c%d [[color(%d)]];", i, i);
+         }
++    }
++    if (fstruct) {
+         bp(&o, "%s };\n", zexp ? " float d [[depth(any)]];" : "");
+     }
+     bp(&o, "fragment %s fmain(VO in [[stage_in]], float2 pcoord [[point_coord]], bool eg_ff [[front_facing]],"
+            " constant float4 *cf [[buffer(0)]],"
+            " constant float4 *kc [[buffer(1)]], constant uint4 *tsw [[buffer(2)]], constant uint4 &osw [[buffer(3)]],"
+            " constant uchar *vb [[buffer(4)]], constant EgxVArgs &va [[buffer(5)]], constant uint4 *tdim [[buffer(6)]],"
+-           " constant uint4 &at [[buffer(7)]], constant float4 *tx [[buffer(8)]]", zexp || ncol > 1 ? "EgFOut" : "EG_OUT");
++           " constant uint4 &at [[buffer(7)]], constant float4 *tx [[buffer(8)]]", fstruct ? "EgFOut" : "EG_OUT");
+     for (int i = 0; i < psb->ntex; i++) {
+         bp(&o, ", EG_TEX%d t%d [[texture(%d)]], sampler s%d [[sampler(%d)]]", i, i, i, i, i);
+     }
+@@ -2140,9 +2148,13 @@ char *egx_translate_lc(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+            pbody.s ? pbody.s : "", p_ar ? " (void)ar;" : "", fret);
+     } else {
+         char fret[512] = "  return EG_RET(tsw4(color, osw));\n";
+-        if (zexp || ncol > 1) {     /* the extra targets have target 0's format and swap (ati-evergreen-stub.c) */
++        if (fstruct) {     /* the extra targets have target 0's format and swap (ati-evergreen-stub.c) */
+             int k = snprintf(fret, sizeof(fret), "  EgFOut fo_; fo_.c = EG_RET(tsw4(color, osw));");
+-            for (int i = 1; i < ncol; i++) {
++            if (dual) {     /* export 1, else 1.0 (the real card's undefined SRC1) */
++                k += snprintf(fret + k, sizeof(fret) - k, " fo_.c1 = EG_RET(tsw4(%s, osw));",
++                              ncol > 1 ? "color1" : "float4(1.0f)");
++            }
++            for (int i = 1; i < ncol && !dual; i++) {
+                 k += snprintf(fret + k, sizeof(fret) - k, " fo_.c%d = tsw4(color%d, osw);", i, i);
+             }
+             snprintf(fret + k, sizeof(fret) - k, "%s return fo_;\n", zexp ? " fo_.d = saturate(fdepth);" : "");
+diff --git a/hw/display/ati-evergreen-shader.h b/hw/display/ati-evergreen-shader.h
+index 34f369ff2..ec48b3734 100644
+--- a/hw/display/ati-evergreen-shader.h
++++ b/hw/display/ati-evergreen-shader.h
+@@ -52,6 +52,12 @@ typedef struct EgxBind {
+                                      * face from their post-transform winding (the gate reads per-draw
+                                      * parameters from vertex buffer 9).  Same program bytes + the gate = a
+                                      * different MSL, so the program key carries it (the rop pattern) */
++    uint32_t dual;                  /* PS only, an INPUT set by the host before egx_translate: CB_BLEND0_CONTROL
++                                     * blends with a SRC1 factor (15..18, dual-source).  Export 1 of the burst
++                                     * becomes colour 0's second source ([[color(0), index(1)]]); with no second
++                                     * export the source is 1.0 (the real HD 5770 under 10.9.5 blends an
++                                     * undefined SRC1 as 1.0, piglitcore 2026-11-27).  Same program bytes + the
++                                     * flag = a different MSL, so the program key carries it (the rop pattern) */
+     int nso;                        /* VS only: CF MEM_STREAM writes (0 = no streamout in this program) */
+     struct { uint8_t buf, gpr, mask; uint16_t base; } so[EGX_MAX_SO];
+                                     /* write i: stream-0 buffer `buf`, dword `base + k` of the record gets
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index d4149d344..b9f16b1cd 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -1592,6 +1592,7 @@ typedef struct EgProgAt {
+     uint32_t lch;                   /* hash of the two stages' loop constants it was translated with */
+     uint32_t flat;                  /* and its flat-mask variant (EgxBIND.flat, the SPI FLAT_SHADE slots) */
+     uint32_t wind;                  /* and its polygon-mode winding-gate variant (EgxBIND.wind) */
++    uint32_t dual;                  /* and its dual-source variant (EgxBind.dual) */
+     uint32_t n[3];
+     uint8_t *b[3];
+     EgProg *pg;
+@@ -4188,6 +4189,18 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+      * that Metal cannot cull) — it rides the key and the pattern entry like flat does, and EgxBind.wind
+      * turns it into a distinct MSL.  Computed from the same state the polygon-mode split below reads. */
+     uint32_t pwind = eg_pwind(CTX(0x28814), prim, md.lines, flat);
++    /* dual-source blending: CB_BLEND0_CONTROL (0x28780) enabled with a SRC1 factor (15..18, evergreend.h) makes
++     * the PS's export 1 colour 0's second source — EgxBind.dual, carried by the key like flat */
++    uint32_t pdual = 0;
++    {
++        uint32_t b0 = CTX(0x28780);
++        if (b0 & (1u << 30)) {
++            const uint32_t f[4] = { b0 & 0x1f, (b0 >> 8) & 0x1f, (b0 >> 16) & 0x1f, (b0 >> 24) & 0x1f };
++            for (int k = 0; k < ((b0 >> 29) & 1 ? 4 : 2); k++) {
++                pdual |= f[k] >= 15 && f[k] <= 18;
++            }
++        }
++    }
+     {
+         uint64_t h = (vsa * 0x9e3779b97f4a7c15ull) ^ (psa * 0xc2b2ae3d27d4eb4full) ^ (fsa * 0x165667b19e3779f9ull);
+         if (!s->pat) {
+@@ -4196,7 +4209,7 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         pa = &s->pat[(h >> 32) % EG_PAT_N];
+     }
+     pg = NULL;
+-    if (pa->pg && pa->rop == (uint32_t)md.rop && pa->lch == lch && pa->flat == flat && pa->wind == pwind &&
++    if (pa->pg && pa->rop == (uint32_t)md.rop && pa->lch == lch && pa->flat == flat && pa->wind == pwind && pa->dual == pdual &&
+         pa->vsa == vsa && pa->psa == psa && pa->fsa == fsa) {
+         const uint64_t at[3] = { vsa, fsa, psa };
+         uint8_t *cur[3] = { vs, fs, ps };
+@@ -4235,12 +4248,16 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+     if (pwind) {    /* and on the polygon-mode winding gate: same program bytes, a distinct vertex function */
+         key = eg_fnv((const uint8_t *)&pwind, sizeof(pwind), key);
+     }
++    if (pdual) {    /* and on dual-source blending: same program bytes, a distinct fragment output */
++        key = eg_fnv((const uint8_t *)"dual", 4, key);
++    }
+     pg = g_hash_table_lookup(s->progs, &key);
+     if (!pg) {
+         pg = g_new0(EgProg, 1);
+         pg->key = key;
+         pg->psb.flat = flat;    /* the mask the MSL declares flat; EgxBind.flat, ati-evergreen-shader.h */
+         pg->vsb.wind = pwind;   /* and the winding gate's MSL; EgxBind.wind */
++        pg->psb.dual = pdual;   /* and the dual-source output; EgxBind.dual */
+         pg->msl = egx_translate_lc(vs, sizeof(vs), fsa ? fs : NULL, fsa ? sizeof(fs) : 0, ps, sizeof(ps),
+                                    &pg->vsb, &pg->psb, md.rop, vlc, plc,
+                                    pg->why, sizeof(pg->why));
+@@ -4298,6 +4315,7 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         pa->lch = lch;
+         pa->flat = flat;
+         pa->wind = pwind;
++        pa->dual = pdual;
+         pa->pg = pg;
+     }
+ have_programs:
+-- 
+2.54.0
+
