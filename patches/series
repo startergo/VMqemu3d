@@ -97,3 +97,5 @@
 0057-qemu-evergreen-installer-display.patch
 # 0058 2026-12-06: QEMU 2cf414ff6: ati-evergreen-stub decodes compressed (BC1-5) cube maps face by face — piglit texturing/copyteximage passes — applies after 0057
 0058-qemu-evergreen-compressed-cube.patch
+# 0059 2026-12-07: QEMU 9ee7c92bf: hda-alc885 codec model (Realtek ALC885/ALC889A, Apple pin defaults), intel-hda writable SDnFIFOS, acpi-name and layout-id properties — stock AppleHDA plays on 10.6.8 — applies after 0058
+0059-qemu-hda-alc885.patch

@@ -576,6 +576,11 @@ enum Engine {
         ]
         a += networkArguments(m)
         a += [
+            // sound: an ICH9 HD Audio controller named HDEF with layout-id 12 (what a Mac Pro's firmware provides) and
+            // a Realtek ALC885 codec, so Mac OS X's own AppleHDA drives it (QEMU patch 0059)
+            "-audiodev", "coreaudio,id=snd0",
+            "-device", "ich9-intel-hda,id=hda,addr=0x1b,acpi-name=HDEF,layout-id=12",
+            "-device", "hda-alc885,bus=hda.0,audiodev=snd0",
             "-usb", "-device", "usb-ehci,id=ehci", "-device", "usb-kbd,bus=ehci.0", "-device", "usb-tablet,bus=ehci.0",
             "-serial", "file:\(m.serial.path)", "-parallel", "none",
             // the VMqemu3d agent's host side: clipboard both ways, files dropped on the window, Get File from Guest

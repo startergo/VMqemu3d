@@ -164,11 +164,13 @@ required), *Use Built-in* goes back.
   OpenGL 2.1 ("ATI Radeon HD 5870 OpenGL Engine"). The project's OpenGL feature suite passes 88 of 88 cases.
 - glmark2 for Mac OS X runs its scenes on the card, for example terrain at about 300 frames per second and
   jellyfish at about 2200–2500 on an M4 Pro.
+- Sound plays through your Mac's speakers with Mac OS X's own AppleHDA driver, nothing installed in the guest:
+  the machine has an Intel HD Audio controller and an emulated Realtek ALC885, the codec of a Mac Pro.
 
 <details>
 <summary><b>Known limits</b></summary>
 
-One display; no sound device for Mac OS X yet; files move by drag-and-drop and Get File, not through
+One display; sound is output only (no microphone or line-in yet); files move by drag-and-drop and Get File, not through
 a shared folder; explicit-gradient texture LOD is approximated for speed. The
 project's other OpenGL test failures fail the same way on a real Mac Pro: they are the 10.6 driver's.
 Installing from a DVD is new: a 10.6.0 DVD installs to the desktop, without the card's driver until Software Update brings it to 10.6.8 (above);
@@ -207,6 +209,18 @@ stands in for the SMC.
 <summary><b>The display: ANGLE in QEMU's Cocoa window</b></summary>
 
 The display reaches the Mac through ANGLE (OpenGL ES on Metal) in QEMU's Cocoa window.
+
+</details>
+
+<details>
+<summary><b>Sound: an emulated Realtek ALC885 for Apple's AppleHDA</b></summary>
+
+Mac OS X 10.6's AppleHDA only plays through codecs it has a class for; QEMU's generic HD Audio codecs get a
+device with no output formats. The machine therefore has `hda-alc885`, a QEMU model of the Realtek ALC885/ALC889A
+in Mac Pros (its widget graph taken from an Apple ALC889A, its jack settings from AppleHDA's own Mac
+configuration), on an ICH9 HD Audio controller that the DSDT names `HDEF` and that reports `layout-id` 12, as a
+Mac Pro's firmware does. AppleHDA then uses its stock Mac Pro layout. Output goes to macOS through CoreAudio.
+QEMU patch 0059.
 
 </details>
 
