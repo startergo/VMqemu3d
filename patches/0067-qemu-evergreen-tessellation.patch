@@ -1,0 +1,676 @@
+From 6b1ebea8980c87be84a1026a6aacc0e81acf516e Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 10:08:53 -0500
+Subject: [PATCH] ati-evergreen: tessellation (LS / HS passes, Metal
+ tessellator, DS)
+
+Apple's driver draws tessellated patches as DI_PT_PATCH with
+VGT_SHADER_STAGES_EN 0x45 (LS, HS, the DS in the VS slot). Following
+MGL's design, the stages before the tessellator run as passes and the
+DS becomes Metal's post-tessellation vertex function:
+- translator: LDS_IDX_OP WRITE / WRITE_REL / READ_RET on a device LDS
+  buffer (one SQ_LDS_ALLOC block per VGT_LS_HS_CONFIG patch group), the
+  LDS return queue, the GDS clause's TF_WRITE into a
+  MTL*TessellationFactorsHalf buffer, the stages' slot-145 layout
+  buffer; egls, eghs and a [[patch(quad|triangle)]] vmain.
+- Metal: the LS and HS passes before the raster pass; the pipeline's
+  partition mode and winding from VGT_TF_PARAM; drawPatches.
+- Isolines, point / line output, instances, DS streamout and polygon
+  mode with tessellation refuse.
+
+Mavericks piglit core list on MAV R: 4129 of 4130 rows equal to the
+real HD 5770 (was 4101); 28 fail -> pass, 0 pass -> fail.
+---
+ hw/display/ati-evergreen-metal.h  |   9 ++
+ hw/display/ati-evergreen-metal.m  | 142 ++++++++++++++++++++++-
+ hw/display/ati-evergreen-shader.c | 181 ++++++++++++++++++++++++++++--
+ hw/display/ati-evergreen-shader.h |   3 +
+ hw/display/ati-evergreen-stub.c   |  67 ++++++++++-
+ 5 files changed, 384 insertions(+), 18 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index 1314830d5..165a4383b 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -235,6 +235,15 @@ typedef struct EgMetalDraw {
+      * MSL's constant uint4 gsa[2] (ati-evergreen-shader.h) */
+     int gs;
+     uint32_t gs_count;
++    /* a tessellation draw (DI_PT_PATCH, EgxGsIn.tess): the LS pass over ts_count draw vertices and the HS pass over
++     * ta[4] x ta[2] (patch, output CP) run before the raster pass, which draws ta[4] Metal patches with the DS as
++     * vmain.  ta is the MSL's constant uint4 ta[2]; hb the stages' slot-145 layout buffer (20 dwords); tfp
++     * VGT_TF_PARAM (TYPE [1:0], PARTITIONING [4:2], TOPOLOGY [7:5]) */
++    int ts;
++    uint32_t ts_count;
++    uint32_t ta[8];
++    uint32_t hb[20];
++    uint32_t tfp;
+     const void *kcg;                /* the GS's constant-buffer banks, 256 float4 each (buffer 1 of the GS pass) */
+     size_t kcg_len;
+     uint32_t gsa[8];
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 73908b58a..c640609a3 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -1914,6 +1914,111 @@ static int gs_pre(EgMetal *m, const EgMetalDraw *d, id<MTLLibrary> lib, NSString
+     return 0;
+ }
+ 
++/* a tessellation draw's passes before the tessellator (MGL's design, ../MGL MGLRenderer+Tessellation.m: the stages
++ * before Metal's tessellator run first and fill the factor buffer): the LS over the draw's vertices into the LDS
++ * buffer (one SQ_LDS_ALLOC block per group of ta[0] patches), then the HS over (patch, output CP), which reads the
++ * LDS and writes its outputs there and its factors into the MTL*TessellationFactorsHalf buffer (egx_tfw) */
++static int ts_pre(EgMetal *m, const EgMetalDraw *d, id<MTLLibrary> lib, NSString *lk, id<MTLBuffer> *lds_out,
++                  id<MTLBuffer> *tf_out, char *why, size_t why_len)
++{
++    NSError *err = nil;
++    id<MTLRenderPipelineState> pp[2];
++    static NSString *const fn[2] = { @"egls", @"eghs" };
++    for (int i = 0; i < 2; i++) {
++        NSString *pk = [lk stringByAppendingString:i ? @"/hs" : @"/ls"];
++        pp[i] = [m->pipes objectForKey:pk];
++        if (!pp[i]) {
++            MTLRenderPipelineDescriptor *pd = [[[MTLRenderPipelineDescriptor alloc] init] autorelease];
++            id<MTLFunction> f = [[lib newFunctionWithName:fn[i]] autorelease];
++            if (!f) {
++                snprintf(why, why_len, "tessellation pass: no function %s", [fn[i] UTF8String]);
++                return -1;
++            }
++            pd.vertexFunction = f;
++            pd.fragmentFunction = nil;
++            pd.rasterizationEnabled = NO;
++            pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
++            pp[i] = [m->dev newRenderPipelineStateWithDescriptor:pd error:&err];
++            if (!pp[i]) {
++                snprintf(why, why_len, "tessellation pass pipeline %s: %s", [fn[i] UTF8String],
++                         [[err localizedDescription] UTF8String]);
++                return -1;
++            }
++            [m->pipes setObject:pp[i] forKey:pk];
++            [pp[i] release];
++        }
++    }
++    if (!m->sotex) {
++        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
++                                                                                  width:1 height:1 mipmapped:NO];
++        td.usage = MTLTextureUsageRenderTarget;
++        m->sotex = [m->dev newTextureWithDescriptor:td];
++    }
++    uint32_t np = MAX(d->ta[0], 1), npt = d->ta[4], ngr = (npt + np - 1) / np;
++    size_t ll = MAX((size_t)ngr * d->ta[5] * 4, 16), lt = MAX((size_t)npt * d->ta[1] * 2, 16);
++    id<MTLBuffer> lds = [[m->dev newBufferWithLength:ll options:MTLResourceStorageModePrivate] autorelease];
++    id<MTLBuffer> tf = [[m->dev newBufferWithLength:lt options:MTLResourceStorageModePrivate] autorelease];
++    if (!lds || !tf) {
++        snprintf(why, why_len, "tessellation buffers of %zu / %zu bytes", ll, lt);
++        return -1;
++    }
++    static const float zero[4] = { 0 };
++    const uint32_t ta[8] = { d->ta[0], d->ta[1], d->ta[2], d->ta[3], d->ta[4], d->ta[5], 0, 0 };
++    id<MTLCommandBuffer> cb = cb_begin(m);      /* (ends any open pass) */
++    {
++        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];     /* unwritten factors read 0: the patch culls */
++        [bl fillBuffer:lds range:NSMakeRange(0, ll) value:0];
++        [bl fillBuffer:tf range:NSMakeRange(0, lt) value:0];
++        [bl endEncoding];
++    }
++    for (int i = 0; i < 2; i++) {
++        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++        rp.colorAttachments[0].texture = m->sotex;
++        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
++        enc.label = i ? @"tessellation HS" : @"tessellation LS";
++        if (!atomic_load(&m->no_fence)) [enc waitForFence:m->fence[m->nenc & 1] beforeStages:MTLRenderStageVertex];
++        [enc setRenderPipelineState:pp[i]];
++        [enc setVertexBytes:d->cf length:512 * 16 atIndex:0];
++        [enc setVertexBytes:zero length:16 atIndex:1];      /* (an LS / HS reading constants refuses) */
++        [enc setVertexBytes:&d->va length:sizeof(d->va) atIndex:3];
++        [enc setVertexBuffer:lds offset:0 atIndex:7];
++        [enc setVertexBytes:ta length:sizeof(ta) atIndex:8];
++        [enc setVertexBytes:d->hb length:sizeof(d->hb) atIndex:9];
++        if (i == 0) {
++            if (d->vb_buf) {
++                [enc setVertexBuffer:(id<MTLBuffer>)d->vb_buf offset:0 atIndex:2];
++            } else if (d->vb_vram) {
++                [enc setVertexBuffer:m->vram offset:0 atIndex:2];
++            } else if (d->vb_len > 4096) {
++                [enc setVertexBuffer:[[m->dev newBufferWithBytes:d->vb length:d->vb_len
++                                                          options:MTLResourceStorageModeShared] autorelease]
++                              offset:0 atIndex:2];
++            } else {
++                [enc setVertexBytes:d->vb_len ? d->vb : zero length:d->vb_len ? d->vb_len : 16 atIndex:2];
++            }
++            if (d->ix_buf) {
++                [enc setVertexBuffer:(id<MTLBuffer>)d->ix_buf offset:0 atIndex:4];
++            } else if (d->ix_vram) {
++                [enc setVertexBuffer:m->vram offset:0 atIndex:4];
++            } else if (d->ix_len > 4096) {
++                [enc setVertexBuffer:[[m->dev newBufferWithBytes:d->ix length:d->ix_len
++                                                          options:MTLResourceStorageModeShared] autorelease]
++                              offset:0 atIndex:4];
++            } else {
++                [enc setVertexBytes:d->ix_len ? d->ix : zero length:d->ix_len ? d->ix_len : 16 atIndex:4];
++            }
++            [enc drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:d->ts_count];
++        } else {
++            [enc setVertexBuffer:tf offset:0 atIndex:10];
++            [enc drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:npt * MAX(d->ta[2], 1)];
++        }
++        [enc endEncoding];
++    }
++    *lds_out = lds;
++    *tf_out = tf;
++    return 0;
++}
++
+ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, uint64_t *gpu_us, int *compiled)
+ {
+     int ret = -1;
+@@ -2119,6 +2224,21 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             pd.vertexFunction = vf;
+             pd.fragmentFunction = ff;
+             pd.rasterSampleCount = samples;
++            if (d->ts) {
++                /* VGT_TF_PARAM PARTITIONING (Mesa evergreend.h V_028B6C_PART_*: 0 integer, 1 pow2, 2 fractional
++                 * odd, 3 fractional even) and TOPOLOGY (2 triangle cw, 3 ccw); the program key carries both */
++                static const MTLTessellationPartitionMode pm[4] = {
++                    MTLTessellationPartitionModeInteger, MTLTessellationPartitionModePow2,
++                    MTLTessellationPartitionModeFractionalOdd, MTLTessellationPartitionModeFractionalEven,
++                };
++                pd.maxTessellationFactor = 64;
++                pd.tessellationFactorFormat = MTLTessellationFactorFormatHalf;
++                pd.tessellationFactorStepFunction = MTLTessellationFactorStepFunctionPerPatch;
++                pd.tessellationControlPointIndexType = MTLTessellationControlPointIndexTypeNone;
++                pd.tessellationPartitionMode = pm[(d->tfp >> 2) & 3];
++                pd.tessellationOutputWindingOrder = ((d->tfp >> 5) & 7) == 3 ? MTLWindingCounterClockwise
++                                                                               : MTLWindingClockwise;
++            }
+             if (d->label[0]) {
+                 pd.label = pk;
+             }
+@@ -2362,7 +2482,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+          * opens anew and needs its descriptor — built under `join` it was nil, and AGX faulted at 0x2b in
+          * renderCommandEncoderWithDescriptor (piglit glsl-1.50 gs-max-output, twice; Metal API validation:
+          * "renderPassDescriptor must not be nil") */
+-        if (d->gs) {
++        if (d->gs || d->ts) {
+             join = false;
+         }
+         MTLRenderPassDescriptor *rp = join ? nil : [MTLRenderPassDescriptor renderPassDescriptor];
+@@ -2449,7 +2569,13 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                 [zs release];
+             }
+         }
+-        id<MTLBuffer> gsvsb = nil, gsxb = nil;
++        id<MTLBuffer> gsvsb = nil, gsxb = nil, tlds = nil, ttf = nil;
++        if (d->ts) {        /* the LS and HS passes first, like a geometry draw's ES / GS */
++            if (ts_pre(m, d, lib, lk, &tlds, &ttf, why, why_len) < 0) {
++                goto out;
++            }
++            join = false;
++        }
+         if (d->gs) {        /* the ES and GS passes first; the raster pass then opens anew */
+             if (gs_pre(m, d, lib, lk, &gsvsb, &gsxb, vtex, vsmp, why, why_len) < 0) {
+                 goto out;
+@@ -2537,6 +2663,13 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             [enc setVertexBuffer:gsvsb offset:0 atIndex:10];
+             [enc setVertexBuffer:gsxb offset:0 atIndex:11];
+         }
++        if (d->ts) {        /* the DS: the HS's LDS, the layout words and buffer, the factors */
++            const uint32_t ta[8] = { d->ta[0], d->ta[1], d->ta[2], d->ta[3], d->ta[4], d->ta[5], 0, 0 };
++            [enc setVertexBuffer:tlds offset:0 atIndex:7];
++            [enc setVertexBytes:ta length:sizeof(ta) atIndex:8];
++            [enc setVertexBytes:d->hb length:sizeof(d->hb) atIndex:9];
++            [enc setTessellationFactorBuffer:ttf offset:0 instanceStride:0];
++        }
+         [enc setFragmentBytes:d->cf length:512 * 16 atIndex:0];
+         [enc setFragmentBytes:d->kcp_len ? d->kcp : zero length:d->kcp_len ? d->kcp_len : 16 atIndex:1];
+         [enc setFragmentBytes:d->tsw length:sizeof(d->tsw) atIndex:2];
+@@ -2574,7 +2707,10 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             m->vis_n++;
+         }
+         [enc setTriangleFillMode:d->plines ? MTLTriangleFillModeLines : MTLTriangleFillModeFill];
+-        if (!d->xshift) {
++        if (d->ts) {
++            [enc drawPatches:0 patchStart:0 patchCount:d->ta[4] patchIndexBuffer:nil patchIndexBufferOffset:0
++                 instanceCount:1 baseInstance:0];
++        } else if (!d->xshift) {
+             [enc drawPrimitives:d->lines == 2 ? MTLPrimitiveTypePoint : d->lines ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle vertexStart:0
+                     vertexCount:d->nverts instanceCount:MAX(d->ninst, 1)];
+         } else {
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 723de2e7c..d8cc5220d 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -64,7 +64,9 @@ typedef struct Ctx {
+                                      * array uint4 scr[scr], declared ahead of its body (scr_wrap) */
+     int ring;                       /* geometry-shader draws (VGT_GS_MODE): 1 the ES (the user's VS, writes the ESGS
+                                      * ring), 2 the GS (reads ESGS, writes GSVS, emits), 3 the copy shader in the VS
+-                                     * slot (reads GSVS); 0 otherwise.  ES / GS / copy all decode as stage 0 */
++                                     * slot (reads GSVS); 0 otherwise.  ES / GS / copy all decode as stage 0.
++                                     * Tessellation draws: 4 the LS, 5 the HS, 6 the DS in the VS slot — the
++                                     * three that reach the LDS (device buffer lds at dword base lb) */
+     const uint32_t *loopc;          /* the stage's 32 SQ_LOOP_CONST dwords, or NULL (LOOP_START_NO_AL refuses) */
+     EgxBind *bind;
+     EgxBind *vbind;                 /* VS: the fetch buffers' table, shared with the fetch shader (one slot space) */
+@@ -159,8 +161,13 @@ static const Op OPS[] = {
+     { "MUL_LIT", 1, 0x1f, 3, K_S },
+ };
+ 
++static const Op LDS_IDX = { "LDS_IDX_OP", 1, 0x11, 3, K_V };
++
+ static const Op *find_op(int op3, int code)
+ {
++    if (op3 && code == 0x11) {
++        return &LDS_IDX;    /* the LDS sub-op is in word 1 [26:21] (lds_op below) */
++    }
+     for (size_t i = 0; i < sizeof(OPS) / sizeof(OPS[0]); i++) {
+         if (OPS[i].op3 == op3 && OPS[i].code == code) {
+             return &OPS[i];
+@@ -214,6 +221,10 @@ static void src_expr(Ctx *c, char *out, size_t n, int sel, int chan, int neg, in
+         snprintf(e, sizeof(e), "0.5f");
+     } else if (sel == 253) {
+         snprintf(e, sizeof(e), "as_type<float>(0x%08xu)", lit[chan]);
++    } else if (sel >= 219 && sel <= 222 && c->ring >= 4) {
++        /* LDS_OQ_A / _B (peek), LDS_OQ_A_POP / _B_POP: the LDS return queues an LDS_*_RET filled (r600_isa.c);
++         * one queue serves both names (Apple's HS / DS read through A) */
++        snprintf(e, sizeof(e), sel >= 221 ? "as_type<float>(oqa[(oqh++) & 15u])" : "as_type<float>(oqa[oqh & 15u])");
+     } else if (sel == 254) {
+         snprintf(e, sizeof(e), "pv.%c", CH[chan]);
+     } else if (sel == 255) {
+@@ -469,6 +480,45 @@ static void alu_clause(Ctx *c, uint32_t addr, uint32_t count, const int kb[2], c
+             } else {
+                 d[0] = 0;
+             }
++            if (op == &LDS_IDX) {
++                /* LDS_IDX_OP (Mesa eg_sq.h ALU_WORD1_LDS_IDX_OP): LDS_OP [26:21], IDX_OFFSET bits 0..5 in word 1
++                 * [27] [12] [28] [31], word 0 [12] [25]; addresses in bytes.  WRITE_REL writes src1 at A and
++                 * src2 at A + 4 x offset (the LS's two pairs at R0.y << 4 and + 8 with offset 1, capture
++                 * 2026-12-09 artifacts/tess2); READ_RET pushes LDS[A] on the return queue (LDS_OQ_A_POP) */
++                int lop = (g1[i] >> 21) & 0x3f;
++                int off = ((g1[i] >> 27) & 1) | ((g1[i] >> 12) & 1) << 1 | ((g1[i] >> 28) & 1) << 2 |
++                          ((g1[i] >> 31) & 1) << 3 | ((g0[i] >> 12) & 1) << 4 | ((g0[i] >> 25) & 1) << 5;
++                char a2[128], b2[128], d2[128];
++                src_expr(c, a2, sizeof(a2), g0[i] & 0x1ff, (g0[i] >> 10) & 3, 0, 0, (g0[i] >> 9) & 1, lit, kb, ka);
++                src_expr(c, b2, sizeof(b2), (g0[i] >> 13) & 0x1ff, (g0[i] >> 23) & 3, 0, 0, (g0[i] >> 22) & 1, lit,
++                         kb, ka);
++                src_expr(c, d2, sizeof(d2), g1[i] & 0x1ff, (g1[i] >> 10) & 3, 0, 0, (g1[i] >> 9) & 1, lit, kb, ka);
++                if (c->ring < 4) {
++                    fail(c, "LDS access outside a tessellation stage");
++                    return;
++                }
++                if (c->ring == 6 && lop != 0x32) {
++                    fail(c, "LDS op %#x in the DS", lop);   /* its LDS is the HS's output, read-only here */
++                    return;
++                }
++                switch (lop) {
++                case 0x0d:  /* LDS_WRITE */
++                    bp(c->o, "      if (%s(st == 0u)) { lds[lb + (as_type<uint>(%s) >> 2)] = as_type<uint>(%s); }\n",
++                       pgate[i], a2, b2);
++                    break;
++                case 0x0e:  /* LDS_WRITE_REL */
++                    bp(c->o, "      if (%s(st == 0u)) { uint la = lb + (as_type<uint>(%s) >> 2); lds[la] = as_type<uint>(%s);"
++                       " lds[la + %du] = as_type<uint>(%s); }\n", pgate[i], a2, b2, off, d2);
++                    break;
++                case 0x32:  /* LDS_READ_RET */
++                    bp(c->o, "      oqa[(oqt++) & 15u] = lds[lb + (as_type<uint>(%s) >> 2)];\n", a2);
++                    break;
++                default:
++                    fail(c, "LDS op %#x not translated", lop);
++                    return;
++                }
++                continue;
++            }
+             if (!strncmp(op->name, "INTERP_", 7) && sl < 4) {
+                 /* the instruction names the parameter's .x; each slot returns its own component (the XY pair
+                  * in slots x/y, ZW in z/w), as the compositing shaders' INTERP_XY / INTERP_ZW groups show */
+@@ -532,6 +582,9 @@ static void alu_clause(Ctx *c, uint32_t addr, uint32_t count, const int kb[2], c
+         /* writes */
+         for (int i = 0; i < ng; i++) {
+             const Op *op = ops[i];
++            if (op == &LDS_IDX) {
++                continue;   /* no GPR result: READ_RET returns through the queue */
++            }
+             int sl = slot_of[i], wm = op->op3 ? 1 : (g1[i] >> 4) & 1, omod = op->op3 ? 0 : (g1[i] >> 5) & 3;
+             int dst = (g1[i] >> 21) & 0x7f, dch = (g1[i] >> 29) & 3, clamp = g1[i] >> 31;
+             int drel = (g1[i] >> 28) & 1;
+@@ -694,6 +747,17 @@ static void vfetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         bp(c->o, "    }\n");
+         return;
+     }
++    if (c->ring >= 4 && buf == 145) {
++        /* a tessellation stage's driver buffer (fetch slot 145 of the LS / HS / VS stage, 80 bytes: the patch
++         * layout 0x10 0x10 0x10 0 0x30 0 0x60 0x300 for 16 patches of 3 input / 4 output CPs, capture 2026-12-09
++         * artifacts/tess2): the host passes its dwords as hb; stride 16 bytes (resource word 2 [18:8] 0x10) */
++        bp(c->o, "    { uint a_ = " FU("R[%d].%c") " * 4u + %du;\n"
++               "      float4 f = as_type<float4>(uint4(hb[a_], hb[a_ + 1u], hb[a_ + 2u], hb[a_ + 3u]));\n",
++           src, CH[sch], off / 4);
++        dst_swizzle(c, dst, sel, "f");
++        bp(c->o, "    }\n");
++        return;
++    }
+     if (c->ring == 2) {
+         fail(c, "GS vertex fetch from buffer %d", buf);
+         return;
+@@ -1338,6 +1402,28 @@ static void program(Ctx *c, const uint8_t *fs, size_t fs_len, EgxBind *fsb)
+         switch (inst) {
+         case 0x00:                                                  /* NOP */
+             break;
++        case 0x03: {                                                /* GDS */
++            /* the HS's tessellation factors: MEM_GDS words (Mesa eg_sq.h) with MEM_INST 2, MEM_OP 5 = TF_WRITE
++             * (r600_isa.c 0x020502), src.x the factor's byte address in the TF ring, src.y its value (capture
++             * 2026-12-09 artifacts/tess2: six per quad patch).  egx_tfw files it in the Metal factor buffer */
++            uint32_t addr = w0 & 0xffffff, cnt = ((w1 >> 10) & 0x3f) + 1;
++            if (c->ring != 5) {
++                fail(c, "GDS clause outside the HS");
++                break;
++            }
++            for (uint32_t k = 0; k < cnt && !c->err; k++) {
++                size_t q = (size_t)(addr + 2 * k) * 8;
++                uint32_t m0 = w32(c, q);
++                int sg = (m0 >> 11) & 0x7f, sx = (m0 >> 20) & 7, sy = (m0 >> 23) & 7;
++                if ((m0 & 0x1f) != 2 || ((m0 >> 8) & 7) != 5 || sx > 3 || sy > 3 || ((m0 >> 18) & 3)) {
++                    fail(c, "GDS instruction %08x (only TF_WRITE)", m0);
++                    break;
++                }
++                bp(c->o, "    if (st == 0u) egx_tfw(tfo, ta, tgb, as_type<uint>(R[%d].%c), R[%d].%c);\n", sg, CH[sx],
++                   sg, CH[sy]);
++            }
++            break;
++        }
+         case 0x01: case 0x02:                                       /* TEX, VTX */
+             if (inst == 0x01) {
+                 /* A run of byte-identical TEX clauses (piglit fp-indirections2 chains up to 1024 SAMPLEs
+@@ -2013,13 +2099,13 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         memset(&esb, 0, sizeof(esb));
+         memset(&gsb, 0, sizeof(gsb));
+         memset(&c, 0, sizeof(c));
+-        c.o = &ebody; c.p = g->es; c.len = g->es_len; c.stage = 0; c.ring = 1; c.bind = &esb; c.vbind = &fsb;
++        c.o = &ebody; c.p = g->es; c.len = g->es_len; c.stage = 0; c.ring = g->tess ? 4 : 1; c.bind = &esb; c.vbind = &fsb;
+         c.why = why; c.why_len = why_len; c.ar_used = &e_ar;
+         program(&c, fs, fs_len, &fsb);
+         scr_wrap(&ebody, c.scr);
+         if (!c.err) {
+             memset(&c, 0, sizeof(c));
+-            c.o = &gbody; c.p = g->gs; c.len = g->gs_len; c.stage = 0; c.ring = 2; c.bind = &gsb; c.vbind = NULL;
++            c.o = &gbody; c.p = g->gs; c.len = g->gs_len; c.stage = 0; c.ring = g->tess ? 5 : 2; c.bind = &gsb; c.vbind = NULL;
+             c.loopc = g->gs_lc;
+             c.why = why; c.why_len = why_len; c.ar_used = &g_ar;
+             program(&c, NULL, 0, NULL);
+@@ -2046,12 +2132,17 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     }
+     memset(&c, 0, sizeof(c));
+     c.o = &vbody; c.p = vs; c.len = vs_len; c.stage = 0; c.bind = vsb; c.vbind = &fsb; c.why = why; c.why_len = why_len;
+-    c.ring = g ? 3 : 0;
++    c.ring = g ? (g->tess ? 6 : 3) : 0;
+     c.loopc = vs_lc;
+     c.ar_used = &v_ar;
+     program(&c, g ? NULL : fs, g ? 0 : fs_len, &fsb);
+     scr_wrap(&vbody, c.scr);
+-    if (g && !c.err) {
++    if (g && g->tess && !c.err && (e_nkc || vsb->gs_nkc || g_ntex)) {
++        /* the LS's and HS's own constant caches (SQ_ALU_CONST_CACHE_LS_n / _HS_n) and textures are not gathered
++         * yet: the DS (the VS slot) keeps the VS ones */
++        fail(&c, "an LS / HS that reads constants or textures");
++    }
++    if (g && !g->tess && !c.err) {
+         /* the ES's constant banks: "VS constants can be in VS/ES (same space)" (Mesa evergreen_state.c:2240) — the
+          * ES reads SQ_ALU_CONST_CACHE_VS_n (0x28980), which the host gathers for the VS's bank list; the copy
+          * shader reads no constants, so the ES's list takes its place */
+@@ -2266,7 +2357,11 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     bp(&vp, ", uint iid_, constant uint4 *vtsw, constant uint4 *vtdim");
+     bp(&va_, ", iid_, vtsw, vtdim");
+     bp(&ve, ", constant uint4 *vtsw [[buffer(5)]], constant uint4 *vtdim [[buffer(6)]]");
+-    if (g) {        /* the copy shader reads the GSVS ring */
++    if (g && g->tess) {     /* the DS: its R0 (the domain point), and the HS's output in the LDS */
++        bp(&vp, ", float4 tr0, device const uint *lds, uint lb, constant uint *hb");
++        bp(&va_, ", tr0, lds, lb, hb");
++        bp(&ve, ", device const uint *lds [[buffer(7)]], constant uint4 *ta [[buffer(8)]], constant uint *hb [[buffer(9)]]");
++    } else if (g) {        /* the copy shader reads the GSVS ring */
+         bp(&vp, ", device const uint *gsvs");
+         bp(&va_, ", gsvs");
+         bp(&ve, ", device const uint *gsvs [[buffer(10)]]");
+@@ -2281,10 +2376,14 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+            "  VO o = {}; float4 R[128]; float4 pv = 0.0f; float ps = 0.0f;\n"
+            "  uint st = 0u; bool pred = false; uint stk[32]; int sp = 0;%s\n"
+            "  for (int i = 0; i < 128; i++) R[i] = 0.0f;\n"
+-           "  R[0] = as_type<float4>(uint4(vid, iid_ / max(va.istep[0], 1u), iid_ / max(va.istep[1], 1u), iid_));\n"
++           "  %s\n"
+            "  {\n%s  }\n  (void)pv; (void)ps; (void)vb; (void)kc; (void)cf; (void)va; (void)pred; (void)stk; (void)sp;%s"
+            " (void)vtsw; (void)vtdim;\n  return o;\n}\n",
+-       vp.s, v_ar ? " int ar = 0;" : "", vbody.s ? vbody.s : "", v_ar ? " (void)ar;" : "");
++       vp.s, v_ar ? " int ar = 0;" : "",
++       g && g->tess ? "R[0] = tr0; uint oqa[16]; uint oqh = 0u, oqt = 0u; (void)oqa; (void)oqh; (void)oqt; (void)lds;"
++                      " (void)lb; (void)hb; (void)vid; (void)iid_;"
++                    : "R[0] = as_type<float4>(uint4(vid, iid_ / max(va.istep[0], 1u), iid_ / max(va.istep[1], 1u), iid_));",
++       vbody.s ? vbody.s : "", v_ar ? " (void)ar;" : "");
+     if (vsb->nso) {
+         /* the streamout pass: the vertex stage once per GUEST vertex (draw order, one record each), writing the
+          * captured dwords into buffer 7 (the staged streamout buffer; sop = x the record-0 dword offset, y the
+@@ -2341,7 +2440,54 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+            v_ar ? " (void)ar;" : "");
+         free(sw.s);
+     }
+-    if (g) {
++    if (g && g->tess) {
++        /* a tessellation draw (MGL's design: the stages before the tessellator as passes, the DS as Metal's
++         * post-tessellation vertex function).  ta[0] = (patches per group, factors per patch, output CPs,
++         * input CPs), ta[1] = (patches, LDS dwords per group): VGT_LS_HS_CONFIG and SQ_LDS_ALLOC, one group's
++         * LDS per lb.  The LS: one invocation per draw vertex n, R0 = (vertex, relative vertex in its group). */
++        bp(&o, "static void egx_tfw(device half *tfo, constant uint4 *ta, uint tgb, uint a, float v) {\n"
++               "  /* factor k of relative patch p at byte 4 x (p + k x patches per group): the HS's TF_WRITE addresses\n"
++               "   * R0.w + 4 R0.y + 4 x 16 x k with 16 patches a group (capture 2026-12-09, inference); k = outer\n"
++               "   * edges then inner, Metal's MTL*TessellationFactorsHalf order */\n"
++               "  uint d = a >> 2u, k = d / ta[0].x, p = d %% ta[0].x;\n"
++               "  if (k < ta[0].y && tgb + p < ta[1].x) tfo[(tgb + p) * ta[0].y + k] = half(min(v, 64.0f));\n"
++               "}\n");
++        bp(&o, "vertex void egls(uint n [[vertex_id]], constant float4 *cf [[buffer(0)]],"
++               " constant float4 *kc [[buffer(1)]], constant uchar *vb [[buffer(2)]],"
++               " constant EgxVArgs &va [[buffer(3)]], constant uchar *ix [[buffer(4)]],"
++               " device uint *lds [[buffer(7)]], constant uint4 *ta [[buffer(8)]], constant uint *hb [[buffer(9)]]) {\n"
++               "  float4 R[128]; float4 pv = 0.0f; float ps = 0.0f; (void)hb;\n"
++               "  uint st = 0u; bool pred = false; uint stk[32]; int sp = 0;%s\n"
++               "  for (int i = 0; i < 128; i++) R[i] = 0.0f;\n"
++               "  uint gv = ta[0].x * ta[0].w, lb = (n / gv) * ta[1].y;\n"
++               "  uint oqa[16]; uint oqh = 0u, oqt = 0u;\n"
++               "  R[0] = as_type<float4>(uint4(eg_ix(n, ix, va), n %% gv, 0u, 0u));\n"
++               "  {\n%s  }\n"
++               "  (void)pv; (void)ps; (void)vb; (void)kc; (void)cf; (void)va; (void)pred; (void)stk; (void)sp;"
++               " (void)oqa; (void)oqh; (void)oqt;%s\n}\n",
++           e_ar ? " int ar = 0;" : "", ebody.s ? ebody.s : "", e_ar ? " (void)ar;" : "");
++        /* the HS: one invocation per (patch, output CP); R0 = (patch, relative patch, CP, TF base 0) — R0.y
++         * and R0.w as the captured HS reads them, R0.x / R0.z an inference (Mesa's TCS keeps the patch id in
++         * R0.x) */
++        bp(&o, "vertex void eghs(uint t [[vertex_id]], constant float4 *cf [[buffer(0)]],"
++               " constant float4 *kc [[buffer(1)]], constant EgxVArgs &va [[buffer(3)]],"
++               " device uint *lds [[buffer(7)]], constant uint4 *ta [[buffer(8)]], constant uint *hb [[buffer(9)]],"
++               " device half *tfo [[buffer(10)]]) {\n"
++               "  float4 R[128]; float4 pv = 0.0f; float ps = 0.0f; (void)hb;\n"
++               "  uint st = 0u; bool pred = false; uint stk[32]; int sp = 0;%s\n"
++               "  for (int i = 0; i < 128; i++) R[i] = 0.0f;\n"
++               "  uint pt = t / max(ta[0].z, 1u), cp = t %% max(ta[0].z, 1u);\n"
++               "  if (pt >= ta[1].x) return;\n"
++               "  uint rp = pt %% ta[0].x, tgb = pt - rp, lb = (pt / ta[0].x) * ta[1].y;\n"
++               "  uint oqa[16]; uint oqh = 0u, oqt = 0u;\n"
++               "  R[0] = as_type<float4>(uint4(pt, rp, cp, 0u));\n"
++               "  {\n%s  }\n"
++               "  (void)pv; (void)ps; (void)kc; (void)cf; (void)va; (void)pred; (void)stk; (void)sp;"
++               " (void)oqa; (void)oqh; (void)oqt; (void)tgb; (void)tfo;%s\n}\n",
++           g_ar ? " int ar = 0;" : "", gbody.s ? gbody.s : "", g_ar ? " (void)ar;" : "");
++        free(ebody.s);
++        free(gbody.s);
++    } else if (g) {
+         Buf gve = { 0 };    /* the GS's textures: the vertex-texture slots (see tex_fetch) */
+         bp(&gve, ", constant uint4 *vtsw [[buffer(5)]], constant uint4 *vtdim [[buffer(6)]]");
+         for (int i = 0; i < vsb->ntex; i++) {
+@@ -2429,11 +2575,26 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         free(ebody.s);
+         free(gbody.s);
+     }
++    if (g && g->tess) {
++        /* the DS as the post-tessellation vertex function: R0 = (u, v, relative patch, patch) — u, v as the
++         * captured DS reads them (R0.xy x 2 - 1 the position), R0.zw an inference */
++        bp(&o, "[[patch(%s)]] vertex VOC vmain(float%d pip [[position_in_patch]], uint pid [[patch_id]],"
++               " constant float4 *cf [[buffer(0)]], constant float4 *kc [[buffer(1)]], constant uchar *vb [[buffer(2)]],"
++               " constant EgxVArgs &va [[buffer(3)]], constant uchar *ix [[buffer(4)]]%s) {\n"
++               "  uint vid = 0u, iid_ = 0u; (void)ix;\n"
++               "  uint lb = (pid / ta[0].x) * ta[1].y;\n"
++               "  float4 tr0 = as_type<float4>(uint4(as_type<uint>(pip.x), as_type<uint>(pip.y), pid %% ta[0].x, pid));\n"
++               "  uint prim = 0u, corner = 0u, base = 0u; (void)prim; (void)corner; (void)base;\n"
++               "  VO o = egvs(0u, cf, kc, vb, va%s);\n",
++           g->tess == 2 ? "quad" : "triangle", g->tess == 2 ? 2 : 3, ve.s, va_.s);
++    } else {
+     bp(&o, "vertex VOC vmain(uint vid [[vertex_id]], uint iid_ [[instance_id]], constant float4 *cf [[buffer(0)]],"
+            " constant float4 *kc [[buffer(1)]], constant uchar *vb [[buffer(2)]],"
+            " constant EgxVArgs &va [[buffer(3)]], constant uchar *ix [[buffer(4)]]%s%s%s) {\n",
+            vsb->wind ? ", constant uint4 &pw [[buffer(9)]]" : "", ve.s, g ? ", device const uint *gsx [[buffer(11)]]" : "");
+-    if (g) {
++    }
++    if (g && g->tess) {
++    } else if (g) {
+         /* the raster list of a geometry-shader draw: each entry is an emitted vertex's GSVS offset (the copy
+          * shader's R0.x), written by eggs with the provoking vertex first; ~0 marks an unused slot, sent outside
+          * the frustum (a primitive whose corners all lie beyond x = w is culled) */
+diff --git a/hw/display/ati-evergreen-shader.h b/hw/display/ati-evergreen-shader.h
+index 8a17196a9..27255dd2c 100644
+--- a/hw/display/ati-evergreen-shader.h
++++ b/hw/display/ati-evergreen-shader.h
+@@ -110,6 +110,9 @@ typedef struct EgxGsIn {
+     const uint8_t *es, *gs;
+     size_t es_len, gs_len;
+     const uint32_t *gs_lc;          /* the GS's 32 loop constants (SQ_LOOP_CONST 64..95), or NULL */
++    int tess;                       /* a tessellation draw instead (DI_PT_PATCH, VGT_SHADER_STAGES_EN LS / HS):
++                                     * es / gs hold the LS / HS, the VS slot the DS; 1 triangles, 2 quads
++                                     * (VGT_TF_PARAM TYPE + ... : the Metal patch type of vmain) */
+ } EgxGsIn;
+ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size_t fs_len,
+                        const uint8_t *ps, size_t ps_len, EgxBind *vsb, EgxBind *psb, uint32_t rop,
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index d797fa5b7..0cdf25ef7 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -4203,6 +4203,14 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         memcpy(md.va.map, listmap, sizeof(listmap));
+         md.nverts = count >= 3 ? (count - 2) * 3 : 0;
+         break;
++    case 0x09:
++        /* PATCH (DI_PT_PATCH) with VGT_SHADER_STAGES_EN 0x28b54 LS_EN [1:0] = 1, HS_EN [2], VS_EN [7:6] = 1 (the
++         * DS in the VS slot), no ES / GS (capture 2026-12-09: 0x45): a tessellation draw, sized below */
++        if ((CTX(0x28b54) & 0xff) == 0x45 && (CTX(0x28a40) & 3) != 3) {
++            md.nverts = count;
++            break;
++        }
++        /* fall through */
+     case 0x0a: case 0x0b: case 0x0c: case 0x0d:
+         /* LINELIST_ADJ / LINESTRIP_ADJ / TRILIST_ADJ / TRISTRIP_ADJ (DI_PT_*, Mesa r600d.h): a geometry shader's
+          * input only —
+@@ -4226,6 +4234,40 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+      * strip) and VGT_GS_MAX_VERT_OUT (0x28b38).  Ring item sizes in dwords: SQ_ESGS_RING_ITEMSIZE 0x28900,
+      * SQ_GSVS_RING_ITEMSIZE 0x28904, SQ_GS_VERT_ITEMSIZE 0x2891c (capture 2026-12-08 draw #74: 4 / 0xc / 4). */
+     bool gsd = (CTX(0x28a40) & 3) == 3;
++    /* a tessellation draw: VGT_LS_HS_CONFIG 0x28b58 NUM_PATCHES [7:0] (patches per group), HS_NUM_INPUT_CP [13:8],
++     * HS_NUM_OUTPUT_CP [19:14]; SQ_LDS_ALLOC 0x288e8 SIZE [12:0] the dwords of one group's LDS; VGT_TF_PARAM
++     * 0x28b6c TYPE [1:0] (0 isoline, 1 triangle, 2 quad), PARTITIONING [4:2], TOPOLOGY [7:5] (0 point, 1 line, 2 / 3
++     * triangle cw / ccw) — Mesa evergreend.h.  Capture 2026-12-09: 0x10310, 0x4240, 0x242 */
++    bool tsd = prim == 0x09;
++    if (tsd) {
++        uint32_t lhc = CTX(0x28b58), tfp = CTX(0x28b6c), np = lhc & 0xff, nin = (lhc >> 8) & 0x3f;
++        uint32_t nout = (lhc >> 14) & 0x3f, ldw = CTX(0x288e8) & 0x1fff, ty = tfp & 3, topo = (tfp >> 5) & 7;
++        if (ty == 0 || topo < 2 || !np || !nin || !nout || !ldw) {
++            /* Metal's tessellator has no isolines and no point / line output (MGL tessellates those in a compute
++             * pass: a follow-up) */
++            snprintf(why, sizeof(why), "tessellation: VGT_TF_PARAM %#x VGT_LS_HS_CONFIG %#x SQ_LDS_ALLOC %#x", tfp, lhc,
++                     CTX(0x288e8));
++            eg_refuse(s, why);
++            return;
++        }
++        uint32_t npt = count / nin;
++        if (!npt) {
++            return;
++        }
++        md.ts = 1;
++        md.ts_count = npt * nin;
++        md.tfp = tfp;
++        const uint32_t ta[8] = { np, ty == 2 ? 6 : 4, nout, nin, npt, ldw, 0, 0 };
++        memcpy(md.ta, ta, sizeof(ta));
++        /* the stages' slot-145 layout buffer (fetch resource 496 + 145 of the HS stage, Mesa
++         * EG_FETCH_CONSTANTS_OFFSET_HS; the LS's and VS's held the same 80 bytes in the capture) */
++        const uint32_t *w = &s->st[4][(496 + 145) * 8];
++        uint64_t hba = w[0] | (uint64_t)(w[2] & 0xff) << 32;
++        memset(md.hb, 0, sizeof(md.hb));
++        if (hba && (w[7] >> 30) == 3) {
++            eg_mem_rw(s, hba, (uint8_t *)md.hb, MIN((size_t)w[1] + 1, sizeof(md.hb)), false);
++        }
++    }
+     if (gsd) {
+         uint32_t inkind, nprim, ok = CTX(0x28a6c), mv = CTX(0x28b38);
+         switch (prim) {
+@@ -4379,7 +4421,7 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         pa = &s->pat[(h >> 32) % EG_PAT_N];
+     }
+     pg = NULL;
+-    if (!gsd && pa->pg && pa->rop == (uint32_t)md.rop && pa->lch == lch && pa->flat == flat && pa->wind == pwind && pa->dual == pdual &&
++    if (!gsd && !tsd && pa->pg && pa->rop == (uint32_t)md.rop && pa->lch == lch && pa->flat == flat && pa->wind == pwind && pa->dual == pdual &&
+         pa->vsa == vsa && pa->psa == psa && pa->fsa == fsa) {
+         const uint64_t at[3] = { vsa, fsa, psa };
+         uint8_t *cur[3] = { vs, fs, ps };
+@@ -4423,6 +4465,14 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+     }
+     uint64_t esa = 0, gsa = 0;
+     uint32_t glc[32] = { 0 };
++    if (tsd) {      /* and on the LS / HS programs (SQ_PGM_START_LS 0x288d0, _HS 0x288b8) and the tessellator mode */
++        esa = (uint64_t)CTX(0x288d0) << 8;
++        gsa = (uint64_t)CTX(0x288b8) << 8;
++        eg_mem_rw(s, esa, es, sizeof(es), false);
++        eg_mem_rw(s, gsa, gs, sizeof(gs), false);
++        key = eg_fnv(gs, sizeof(gs), eg_fnv(es, sizeof(es), eg_fnv((const uint8_t *)"ts", 2, key)));
++        key = eg_fnv((const uint8_t *)&md.tfp, sizeof(md.tfp), key);
++    }
+     if (gsd) {      /* and on the ES / GS programs (SQ_PGM_START_ES 0x2888c, _GS 0x28874) */
+         esa = (uint64_t)CTX(0x2888c) << 8;
+         gsa = (uint64_t)CTX(0x28874) << 8;
+@@ -4443,9 +4493,9 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         pg->psb.flat = flat;    /* the mask the MSL declares flat; EgxBind.flat, ati-evergreen-shader.h */
+         pg->vsb.wind = pwind;   /* and the winding gate's MSL; EgxBind.wind */
+         pg->psb.dual = pdual;   /* and the dual-source output; EgxBind.dual */
+-        const EgxGsIn gin = { es, gs, sizeof(es), sizeof(gs), glc };
++        const EgxGsIn gin = { es, gs, sizeof(es), sizeof(gs), tsd ? NULL : glc, tsd ? ((md.tfp & 3) == 2 ? 2 : 1) : 0 };
+         pg->msl = egx_translate_gs(vs, sizeof(vs), fsa ? fs : NULL, fsa ? sizeof(fs) : 0, ps, sizeof(ps),
+-                                   &pg->vsb, &pg->psb, md.rop, vlc, plc, gsd ? &gin : NULL,
++                                   &pg->vsb, &pg->psb, md.rop, vlc, plc, gsd || tsd ? &gin : NULL,
+                                    pg->why, sizeof(pg->why));
+         g_hash_table_insert(s->progs, &pg->key, pg);
+         if (s->scene_max && pg->msl && s->scenes < s->scene_max && !s->scene_wait) {
+@@ -4461,7 +4511,7 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         if ((!pg->msl || s->prog_dump) && s->log_path) {
+             /* the refused programs, for the translator test harness (tools/eg-shader/test/egxgen) */
+             static const char *nm[5] = { "vs", "fs", "ps", "es", "gs" };
+-            const uint8_t *pp[5] = { vs, fsa ? fs : NULL, ps, gsd ? es : NULL, gsd ? gs : NULL };
++            const uint8_t *pp[5] = { vs, fsa ? fs : NULL, ps, gsd || tsd ? es : NULL, gsd || tsd ? gs : NULL };
+             for (int k = 0; k < 5; k++) {
+                 if (pp[k]) {
+                     g_autofree char *fn = g_strdup_printf("%s.%s-%016" PRIx64 "-%s.bin", s->log_path,
+@@ -4483,7 +4533,7 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+             }
+         }
+     }
+-    if (!gsd) {
++    if (!gsd && !tsd) {
+         /* remember what the translation read at these addresses (a refused one too: same bytes, same refusal);
+          * a geometry-shader draw is not remembered: the entry has no ES / GS bytes to compare */
+         const uint32_t n[3] = { MIN(pg->vsb.used, (uint32_t)sizeof(vs)),
+@@ -5317,6 +5367,13 @@ have_programs:
+         eg_refuse(s, why);
+         return;
+     }
++    if (md.ts && (md.ninst > 1 || pg->vsb.nso || ((CTX(0x28814) >> 3) & 3) != 0)) {
++        /* not yet: instanced patches, streamout of the DS, polygon mode (PA_SU_SC_MODE_CNTL POLY_MODE) */
++        snprintf(why, sizeof(why), "tessellation with %s", md.ninst > 1 ? "instances" : pg->vsb.nso ? "streamout" :
++                 "polygon mode");
++        eg_refuse(s, why);
++        return;
++    }
+     EgPolySub psub[2], psv;
+     int np = 0;
+     {
+-- 
+2.54.0
+
