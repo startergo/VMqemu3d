@@ -109,3 +109,5 @@
 0063-qemu-evergreen-geometry-shaders.patch
 # 0064 2026-12-09: QEMU 9177121b6: ati-evergreen 32 parameters (routed interface), scratch arrays, GS textureSize / texelFetch / loop constants, DRAW_INDEX_OFFSET_2, flat lines, GS raster-pass crash fix — Mavericks piglit core 4055/4130 equal to the real HD 5770 — applies after 0063
 0064-qemu-evergreen-params-scratch-gs-textures-basevertex.patch
+# 0065 2026-12-09: QEMU 3fc53a877: ati-evergreen instancing, D/S clear bookkeeping, GS transform feedback, GS adjacency / line-loop input, layered clears — Mavericks piglit core 4080/4130 equal to the real HD 5770 — applies after 0064
+0065-qemu-evergreen-instancing-gs-xfb-layered-clears.patch
