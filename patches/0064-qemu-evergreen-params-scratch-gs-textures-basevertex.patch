@@ -1,0 +1,776 @@
+From 9177121b636f2a2d7046a66d515cb3299328cbfb Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 00:51:07 -0500
+Subject: [PATCH] ati-evergreen: 32 parameters, scratch, GS textures, base
+ vertex, GS pass fix
+
+Translator:
+- MEM_SCRATCH / READ_SCRATCH as a per-thread array; WAIT_ACK a no-op.
+- Up to 32 VS parameter exports. Past 24, vmain routes the exports into
+  the pixel shader's inputs and only the inputs it reads cross the stage
+  interface (Metal allows 124 user varying scalars on Apple GPUs: 30
+  vec4 plus stipple distance, or 31 without it and without point_coord).
+- GS loop constants, ES constants from the VS banks, KILL in a GS,
+  texelFetch (LD) on vertex / GS textures, GET_TEXTURE_RESINFO with the
+  level operand and with the resource's own dimensions for slots that
+  are only queried.
+- Flat line draws: each segment is drawn from its provoking end.
+
+Stub / Metal:
+- DRAW_INDEX_OFFSET_2 with INDEX_BASE (glDrawElementsBaseVertex).
+- The PS input routing is copied into the vertex arguments.
+- A GS draw never joins the open pass: it reopened the raster pass with
+  a nil descriptor and AGX faulted (piglit gs-max-output).
+- Render-target views carry RenderTarget usage.
+
+Mavericks piglit core list on MAV R: 4055 of 4130 rows equal to the real
+HD 5770 (was 4016); 39 fail -> pass, 0 pass -> fail.
+---
+ hw/display/ati-evergreen-metal.m  |  14 +-
+ hw/display/ati-evergreen-shader.c | 303 +++++++++++++++++++++++++++---
+ hw/display/ati-evergreen-shader.h |  11 +-
+ hw/display/ati-evergreen-stub.c   |  63 ++++++-
+ 4 files changed, 354 insertions(+), 37 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 2ddfb8b2c..8e509f3df 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -2149,7 +2149,10 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             }
+             rt = [mt retain];            /* +1 like view(): released at out */
+         } else {
+-            id<MTLTexture> pv = view(m, &rs, MTLTextureUsageShaderRead, why, why_len);   /* the VRAM face */
++            /* (RenderTarget usage: pv is the pass's attachment itself when no private texture stands in — Metal API
++             * validation, MTL_DEBUG_LAYER=1: "Texture at colorAttachment[0] has usage (0x01) which doesn't specify
++             * MTLTextureUsageRenderTarget (0x04)") */
++            id<MTLTexture> pv = view(m, &rs, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget, why, why_len);
+             if (!pv) {
+                 goto out;
+             }
+@@ -2242,6 +2245,13 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             smp[i] = [m->dev newSamplerStateWithDescriptor:sd];
+         }
+ 
++        /* a geometry-shader draw never joins: its ES / GS passes end the open pass (gs_pre), so the raster pass
++         * opens anew and needs its descriptor — built under `join` it was nil, and AGX faulted at 0x2b in
++         * renderCommandEncoderWithDescriptor (piglit glsl-1.50 gs-max-output, twice; Metal API validation:
++         * "renderPassDescriptor must not be nil") */
++        if (d->gs) {
++            join = false;
++        }
+         MTLRenderPassDescriptor *rp = join ? nil : [MTLRenderPassDescriptor renderPassDescriptor];
+         rp.colorAttachments[0].texture = rt;
+         rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+@@ -2253,7 +2263,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             }
+             EgMetalSurface r = d->mrt[i];
+             r.host = NULL;
+-            mrtv[i - 1] = view(m, &r, MTLTextureUsageShaderRead, why, why_len);
++            mrtv[i - 1] = view(m, &r, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget, why, why_len);
+             if (!mrtv[i - 1]) {
+                 goto out;
+             }
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 94f8df2fd..52fa73aed 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -60,6 +60,8 @@ typedef struct Ctx {
+     const uint8_t *p;
+     size_t len;
+     int stage;                      /* 0 VS, 1 FS (inlined into VS), 2 PS */
++    int scr;                        /* scratch elements used (MEM_SCRATCH / READ_SCRATCH): the program's thread
++                                     * array uint4 scr[scr], declared ahead of its body (scr_wrap) */
+     int ring;                       /* geometry-shader draws (VGT_GS_MODE): 1 the ES (the user's VS, writes the ESGS
+                                      * ring), 2 the GS (reads ESGS, writes GSVS, emits), 3 the copy shader in the VS
+                                      * slot (reads GSVS); 0 otherwise.  ES / GS / copy all decode as stage 0 */
+@@ -223,6 +225,7 @@ static void src_expr(Ctx *c, char *out, size_t n, int sel, int chan, int neg, in
+         if (sel - 448 + 1 > c->bind->nparam) {
+             c->bind->nparam = sel - 448 + 1;
+         }
++        c->bind->pread |= 1u << (sel - 448);
+         snprintf(e, sizeof(e), "par[%d].%c", sel - 448, CH[chan]);
+     } else if (sel >= 256 && sel < 448) {
+         snprintf(e, sizeof(e), "cf[%d].%c", (c->stage == 2 ? 0 : 256) + sel - 256, CH[chan]);
+@@ -492,6 +495,10 @@ static void alu_clause(Ctx *c, uint32_t addr, uint32_t count, const int kb[2], c
+                 const char *cmp = !strncmp(k, "E", 1) ? "==" : !strncmp(k, "GT", 2) ? ">" :
+                                   !strncmp(k, "GE", 2) ? ">=" : "!=";
+                 const char *cast = strstr(k, "_UINT") ? "as_type<uint>" : strstr(k, "_INT") ? "as_type<int>" : "";
++                if (c->ring == 2) {     /* a GS invocation killed: it emits nothing more (eggs returns) */
++                    bp(c->o, "      if (%s%s(%s) %s %s(%s)) return;\n", pgate[i], cast, a, cmp, cast, b);
++                    continue;
++                }
+                 if (c->stage != 2) {
+                     fail(c, "KILL outside a pixel shader");
+                 }
+@@ -737,6 +744,12 @@ static void vfetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+     bp(c->o, "    }\n");
+ }
+ 
++static void scratch_read(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2);
++static int egx_max(int a, int b)
++{
++    return a > b ? a : b;
++}
++
+ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+ {
+     int op = w0 & 0x1f, res = (w0 >> 8) & 0xff, src = (w0 >> 16) & 0x7f, dst = w1 & 0x7f, samp = (w2 >> 15) & 0x1f;
+@@ -748,6 +761,10 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         vfetch(c, w0, w1, w2);
+         return;
+     }
++    if (op == 2) {
++        scratch_read(c, w0, w1, w2);
++        return;
++    }
+     if (c->ring == 1) {
+         fail(c, "texture fetch in the ES");     /* its resources are not gathered */
+         return;
+@@ -761,9 +778,46 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+     /* the vertex shader's textures are vt<k> / vsm<k> with vtsw / vtdim (float formats only: see the host) */
+     const char *tp = c->stage == 0 ? "vt" : "t", *sp_ = c->stage == 0 ? "vsm" : "s";
+     const char *dp = c->stage == 0 ? "vtdim" : "tdim", *wp = c->stage == 0 ? "vtsw" : "tsw";
++    if (op == 0x03 && c->stage == 0) {
++        /* LD (texelFetch, Mesa sfn: integer texel coordinates in the selected x / y, the level in w) on a vertex /
++         * GS texture (a texture2d<float> slot): read the texel, 0 outside the level */
++        char cs[4][40];
++        for (int q = 0; q < 4; q++) {
++            snprintf(cs[q], sizeof(cs[q]), ssel[q] < 4 ? "as_type<int>(R[%d].%c)" : ssel[q] == 5 ? "1" : "0",
++                     src, CH[ssel[q] & 3]);
++        }
++        k = tex_slot(c, res, samp, unnorm, 0);
++        c->bind->tex_rd |= 1u << k;
++        bp(c->o, "    { int2 tc_ = int2(%s, %s); int lv_ = %s;\n"
++               "      bool in_ = lv_ >= 0 && uint(lv_) < %s%d.get_num_mip_levels() && tc_.x >= 0 && tc_.y >= 0 &&"
++               " uint(tc_.x) < %s%d.get_width(uint(lv_)) && uint(tc_.y) < %s%d.get_height(uint(lv_));\n"
++               "      float4 t = tsw4(in_ ? %s%d.read(uint2(tc_), uint(lv_)) : float4(0.0f), %s[%d]);\n",
++           cs[0], cs[1], cs[3], tp, k, tp, k, tp, k, tp, k, wp, k);
++        dst_swizzle(c, dst, sel, "t");
++        bp(c->o, "    }\n");
++        return;
++    }
+     if (op == 0x04) {   /* GET_TEXTURE_RESINFO: width, height, depth, levels as integers (Mesa TXQ) */
+         k = tex_slot(c, res, samp, unnorm, 0);
+-        bp(c->o, "    { float4 t = as_type<float4>(uint4(%s[%d].x, %s[%d].y, 1u, 1u));\n", dp, k, dp, k);
++        /* the level is the selected X of the source (Mesa TXQ: the LOD in src.x): the size of that level,
++         * floored at 1 (piglit textureSize lod 0..5 in a GS: level 0's size at every level before) */
++        if (c->stage == 0) {
++            char lq[40];
++            snprintf(lq, sizeof(lq), ssel[0] < 4 ? "as_type<uint>(R[%d].%c)" : ssel[0] == 5 ? "1u" : "0u",
++                     src, CH[ssel[0] & 3]);
++            /* a slot only RESINFO reads (EgxBind.tex_rd) carries the resource's own dimensions: vtdim = width,
++             * height, depth / layers, 0x80000000 | SQ_TEX_RESOURCE_WORD0 DIM (the host, vertex-texture loop);
++             * a sampled slot is a 2D texture (w, h).  The answer is the hardware's: 1D_ARRAY layers in y, 2D_ARRAY
++             * (and MSAA array) layers in z unscaled by the level, 3D depth scaled */
++            bp(c->o, "    { uint lq_ = min(%s, 31u); uint4 d_ = %s[%d];"
++                   " uint dm_ = (d_.w & 0x80000000u) != 0u ? (d_.w & 7u) : 1u;\n"
++                   "      uint z_ = dm_ == 2u ? max(d_.z >> lq_, 1u) : (dm_ == 5u || dm_ == 7u) ? d_.z : 1u;\n"
++                   "      float4 t = as_type<float4>(uint4(max(d_.x >> lq_, 1u), dm_ == 4u ? d_.z : max(d_.y >> lq_, 1u),"
++                   " z_, 1u));\n",
++               lq, dp, k);
++        } else {
++            bp(c->o, "    { float4 t = as_type<float4>(uint4(%s[%d].x, %s[%d].y, 1u, 1u));\n", dp, k, dp, k);
++        }
+         dst_swizzle(c, dst, sel, "t");
+         bp(c->o, "    }\n");
+         return;
+@@ -840,6 +894,7 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         }
+     }
+     k = tex_slot(c, res, samp, unnorm, c->stage == 2 && (op == 0x18 || op == 0x1a || op == 0x1c));
++    c->bind->tex_rd |= 1u << k;
+     /* the level of detail (r600_isa.c opcodes): SAMPLE implicit (pixel shader; derivatives), SAMPLE_L the level in
+      * the coordinate's W select, SAMPLE_LB implicit plus a bias in W, SAMPLE_LZ level 0, SAMPLE_C_LB implicit plus
+      * the W-select bias beside its Z-select reference (r600d.h:3756); a vertex shader has no derivatives, so
+@@ -1055,6 +1110,81 @@ static void export(Ctx *c, uint32_t w0, uint32_t w1)
+  * 1 / 3 (Mesa sfn_shader_gs.cpp:174-205 advances that register by the output count per EmitVertex); COMP_MASK
+  * bit k writes dword k of the element.  The ring here is per invocation: the ES vertex's record at eb (n x
+  * SQ_ESGS_RING_ITEMSIZE), the GS primitive's at gb (p x SQ_GSVS_RING_ITEMSIZE), bounded by the item size. */
++/* MEM_SCRATCH (CF 0x50, r600_isa.c:468): the per-thread scratch array an indexed temporary array spills to (Mesa
++ * sfn_assembler.cpp:593-628: ELEM_SIZE 3 = one vec4 per element, types 0 / 2 at ARRAY_BASE, 1 / 3 at ARRAY_BASE +
++ * INDEX_GPR.x, BUF_ARRAY_SIZE = elements - 1, COMP_MASK per dword).  Here a thread array; READ_SCRATCH (fetch op 2,
++ * scratch_read) reads it back.  Writes and reads past the array are dropped / read 0. */
++#define EGX_MAX_SCR 256
++static void scratch_write(Ctx *c, uint32_t w0, uint32_t w1)
++{
++    int base = w0 & 0x1fff, type = (w0 >> 13) & 3, gpr = (w0 >> 15) & 0x7f, rw_rel = (w0 >> 22) & 1;
++    int index_gpr = (w0 >> 23) & 0x7f, es = (w0 >> 30) & 3;
++    int asz = (w1 & 0xfff) + 1, mask = (w1 >> 12) & 0xf, burst = ((w1 >> 16) & 0xf) + 1;
++
++    if (rw_rel || es != 3) {
++        fail(c, "MEM_SCRATCH rw_rel %d elem_size %d", rw_rel, es);
++        return;
++    }
++    if (asz > EGX_MAX_SCR || base + burst > EGX_MAX_SCR) {
++        fail(c, "MEM_SCRATCH of %d elements (base %d)", asz, base);
++        return;
++    }
++    c->scr = egx_max(c->scr, egx_max(asz, base + burst));
++    for (int i = 0; i < burst; i++) {
++        bp(c->o, "    if (st == 0u) { uint e_ = %du", base + i);
++        if (type & 1) {
++            bp(c->o, " + " FU("R[%d].x"), index_gpr);
++        }
++        bp(c->o, ";\n      if (e_ < scr_n) {");
++        for (int k = 0; k < 4; k++) {
++            if (mask & (1 << k)) {
++                bp(c->o, " scr[e_].%c = " FU("R[%d].%c") ";", CH[k], gpr + i, CH[k]);
++            }
++        }
++        bp(c->o, " }\n    }\n");
++    }
++}
++
++/* READ_SCRATCH (fetch op 2 in a TEX/VTX clause; Mesa's MEM_RD words: word0 ELEM_SIZE [6:5], INDEXED [12], SRC_GPR
++ * [22:16], SRC_SEL_X [25:24]; word1 DST_GPR / DST_SEL as a fetch; word2 ARRAY_BASE [12:0], ARRAY_SIZE [31:20]).
++ * Captured (piglit gs-output-array-vec2-index-wr GS): 00000862 08df900f 01f8000n — element n, not indexed. */
++static void scratch_read(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
++{
++    int indexed = (w0 >> 12) & 1, src = (w0 >> 16) & 0x7f, sch = (w0 >> 24) & 3, es = (w0 >> 5) & 3;
++    int dst = w1 & 0x7f, base = w2 & 0x1fff, asz = ((w2 >> 20) & 0xfff) + 1;
++    int sel[4] = { (w1 >> 9) & 7, (w1 >> 12) & 7, (w1 >> 15) & 7, (w1 >> 18) & 7 };
++
++    if (es != 3 || ((w1 >> 7) & 1) || ((w0 >> 23) & 1)) {
++        fail(c, "READ_SCRATCH elem_size %d / relative", es);
++        return;
++    }
++    if (asz > EGX_MAX_SCR || base >= EGX_MAX_SCR) {
++        fail(c, "READ_SCRATCH of %d elements (base %d)", asz, base);
++        return;
++    }
++    c->scr = egx_max(c->scr, egx_max(asz, base + 1));
++    bp(c->o, "    { uint e_ = %du", base);
++    if (indexed) {
++        bp(c->o, " + " FU("R[%d].%c"), src, CH[sch]);
++    }
++    bp(c->o, ";\n      float4 f = as_type<float4>(e_ < scr_n ? scr[e_] : uint4(0u));\n");
++    dst_swizzle(c, dst, sel, "f");
++    bp(c->o, "    }\n");
++}
++
++/* the scratch array ahead of a body that uses it */
++static void scr_wrap(Buf *b, int n)
++{
++    if (n <= 0) {
++        return;
++    }
++    Buf w = { 0 };
++    bp(&w, "    const uint scr_n = %du; uint4 scr[%d]; for (uint i_ = 0u; i_ < scr_n; i_++) scr[i_] = uint4(0u);\n%s",
++       n, n, b->s ? b->s : "");
++    free(b->s);
++    *b = w;
++}
++
+ static void ring_write(Ctx *c, uint32_t w0, uint32_t w1)
+ {
+     int base = w0 & 0x1fff, type = (w0 >> 13) & 3, gpr = (w0 >> 15) & 0x7f, rw_rel = (w0 >> 22) & 1;
+@@ -1159,12 +1289,6 @@ static void program(Ctx *c, const uint8_t *fs, size_t fs_len, EgxBind *fsb)
+                 fail(c, "CF ALU instruction %d", inst);
+                 return;
+             }
+-            if (c->ring == 1 && (km[0] || km[1])) {
+-                /* the ES's constant banks: its SQ_ALU_CONST_CACHE register block is not identified (Mesa
+-                 * evergreend.h names PS 0x28940, VS 0x28980, GS 0x289c0, HS 0x28f00, LS 0x28f40 — no ES) */
+-                fail(c, "ES constant buffer (kcache)");
+-                return;
+-            }
+             if (km[0] > 2 || km[1] > 2) {
+                 /* the CF words join the reason: they disambiguate padding from a program word.  An
+                  * ffffffff pair is padding inside a garbage program buffer (misc74's "kcache mode 3/3" x5
+@@ -1340,6 +1464,11 @@ static void program(Ctx *c, const uint8_t *fs, size_t fs_len, EgxBind *fsb)
+         case 0x53: case 0x54:                                       /* EXPORT, EXPORT_DONE */
+             export(c, w0, w1);
+             break;
++        case 0x50:                                                  /* MEM_SCRATCH */
++            scratch_write(c, w0, w1);
++            break;
++        case 0x1a:                                                  /* WAIT_ACK: writes are in order here */
++            break;
+         case 0x52:                                                  /* MEM_RING (stream 0) */
+             ring_write(c, w0, w1);
+             break;
+@@ -1853,6 +1982,8 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+ {
+     Buf o = { 0 }, vbody = { 0 }, pbody = { 0 }, ebody = { 0 }, gbody = { 0 };
+     int e_ar = 0, g_ar = 0;
++    int e_nkc = 0, e_kc_bank[EGX_MAX_KC];
++    uint32_t g_tex_rd = 0;
+     int g_ntex = 0, g_tex_res[EGX_MAX_TEX], g_tex_samp[EGX_MAX_TEX], g_tex_unnorm[EGX_MAX_TEX], g_tex_cmp[EGX_MAX_TEX];
+     EgxBind fsb;
+     Ctx c;
+@@ -1880,11 +2011,14 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         c.o = &ebody; c.p = g->es; c.len = g->es_len; c.stage = 0; c.ring = 1; c.bind = &esb; c.vbind = &fsb;
+         c.why = why; c.why_len = why_len; c.ar_used = &e_ar;
+         program(&c, fs, fs_len, &fsb);
++        scr_wrap(&ebody, c.scr);
+         if (!c.err) {
+             memset(&c, 0, sizeof(c));
+             c.o = &gbody; c.p = g->gs; c.len = g->gs_len; c.stage = 0; c.ring = 2; c.bind = &gsb; c.vbind = NULL;
++            c.loopc = g->gs_lc;
+             c.why = why; c.why_len = why_len; c.ar_used = &g_ar;
+             program(&c, NULL, 0, NULL);
++            scr_wrap(&gbody, c.scr);
+         }
+         if (c.err) {
+             free(ebody.s);
+@@ -1892,10 +2026,13 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+             return NULL;
+         }
+         vsb->es_used = esb.used;
++        e_nkc = esb.nkc;
++        memcpy(e_kc_bank, esb.kc_bank, sizeof(e_kc_bank));
+         vsb->gs_used = gsb.used;
+         vsb->gs_nkc = gsb.nkc;
+         memcpy(vsb->gs_kc_bank, gsb.kc_bank, sizeof(gsb.kc_bank));
+         g_ntex = gsb.ntex;
++        g_tex_rd = gsb.tex_rd;
+         memcpy(g_tex_res, gsb.tex_res, sizeof(g_tex_res));
+         memcpy(g_tex_samp, gsb.tex_samp, sizeof(g_tex_samp));
+         memcpy(g_tex_unnorm, gsb.tex_unnorm, sizeof(g_tex_unnorm));
+@@ -1907,11 +2044,22 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     c.loopc = vs_lc;
+     c.ar_used = &v_ar;
+     program(&c, g ? NULL : fs, g ? 0 : fs_len, &fsb);
++    scr_wrap(&vbody, c.scr);
+     if (g && !c.err) {
++        /* the ES's constant banks: "VS constants can be in VS/ES (same space)" (Mesa evergreen_state.c:2240) — the
++         * ES reads SQ_ALU_CONST_CACHE_VS_n (0x28980), which the host gathers for the VS's bank list; the copy
++         * shader reads no constants, so the ES's list takes its place */
++        if (vsb->nkc) {
++            fail(&c, "a copy shader that reads constants");
++        } else {
++            vsb->nkc = e_nkc;
++            memcpy(vsb->kc_bank, e_kc_bank, sizeof(e_kc_bank));
++        }
+         if (vsb->ntex) {
+             fail(&c, "a copy shader that samples");
+         } else {           /* the GS's textures take the vertex-texture slots (above) */
+             vsb->ntex = g_ntex;
++            vsb->tex_rd = g_tex_rd;
+             memcpy(vsb->tex_res, g_tex_res, sizeof(g_tex_res));
+             memcpy(vsb->tex_samp, g_tex_samp, sizeof(g_tex_samp));
+             memcpy(vsb->tex_unnorm, g_tex_unnorm, sizeof(g_tex_unnorm));
+@@ -1935,6 +2083,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     c.loopc = ps_lc;
+     c.ar_used = &p_ar;
+     program(&c, NULL, 0, NULL);
++    scr_wrap(&pbody, c.scr);
+     /* a depth-only pixel shader exports no colour: Apple's depth/stencil texture upload writes Z (and stencil, .y)
+      * from two samples with "EXPORT_DONE PIXEL 61, R1.xy__" alone (glfeat depth_tex_read, shadow_compare) */
+     if (!c.err && c.nexp != 1 && !(c.nexp == 0 && c.zexp)) {
+@@ -1960,6 +2109,36 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+      * byte-for-byte; refusals for anything past EGX_MAX_PARAM happen in export() / src_expr()) */
+     int np = vsb->nparam > psb->nparam ? vsb->nparam : psb->nparam;
+     np = np > 8 ? np : 8;
++    /* more than 16 VS parameter exports (Evergreen has 32; a GS's copy shader writes up to 25): the Metal stage
++     * interface cannot carry them (position + 16 + stipple + point size is the attribute ceiling, see
++     * EGX_MAX_INTERFACE), so the selection SPI_PS_INPUT_CNTL makes moves to the vertex side — vmain routes the
++     * exports into the PS's inputs (VI.q_i = export pmap[i]) and the interface carries only those.  The same
++     * routing the fragment side does otherwise (vin[pmap[i]]), so programs that fit keep their MSL. */
++    int remap = vsb->nparam > EGX_MAX_INTERFACE || psb->nparam > EGX_MAX_INTERFACE;
++    int npi = np;
++    int nolsd = 0;      /* the routed interface leaves the line-stipple distance behind (31 inputs read) */
++    if (remap) {
++        /* the routed interface's ceiling: 124 scalar user components on the M4 Pro (measured, tests/vlim:
++         * 30 float4 + lsd + vpsz + clip_distance[6] build a pipeline; 31 float4 + lsd + vpsz kill the compiler
++         * service with XPC_ERROR_CONNECTION_INTERRUPTED; 31 float4 without lsd/vpsz build).  vpsz never crosses
++         * a routed interface (the fragment stage does not read it); past EGX_MAX_ROUTED the line-stipple distance
++         * lsd stays behind too, so such a pair draws stipple-enabled lines unstippled */
++        if (__builtin_popcount(psb->pread) > EGX_MAX_ROUTED + 1) {
++            snprintf(why, why_len, "pixel shader reads %d parameters", __builtin_popcount(psb->pread));
++            free(vbody.s);
++            free(pbody.s);
++            return NULL;
++        }
++        if (psb->flat) {        /* the flat mask is per VS export slot; the routed interface would need it per input */
++            snprintf(why, why_len, "flat inputs with %d vertex parameters", vsb->nparam);
++            free(vbody.s);
++            free(pbody.s);
++            return NULL;
++        }
++        npi = psb->nparam > 1 ? psb->nparam : 1;    /* the inputs up to the last one read; only the read ones (pread) cross */
++        nolsd = __builtin_popcount(psb->pread) > EGX_MAX_ROUTED;
++        psb->nopc = nolsd;
++    }
+     bp(&o, "%s", PRELUDE);
+     /* the MSL mirror of the C EgxVArgs (ati-evergreen-shader.h): pmap is FIXED at [8] because the C struct
+      * has pmap[8] followed by idx/pos/ucp/.../lstip — an MSL pmap[np] would shift those fields and every
+@@ -1973,6 +2152,26 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+            " uint vbs[8]; uint vbf[8]; uint pmap[8]; uint idx[4]; uint pos[4]; float4 ucp[6]; uint4 ucpena;"
+            " float4 psize; uint4 lstip; uint pvfirst;%s };\n", ptail);
+     bp(&o, "%s", PRELUDE2);
++    if (remap) {        /* VO is egvs's own result; VI is the fragment stage's input */
++        bp(&o, "struct VO { float4 pos;");
++        for (int i = 0; i < np; i++) {
++            bp(&o, " float4 p%d;", i);
++        }
++        bp(&o, " float lsd; float vpsz;");
++        for (int i = 0; i < 3; i++) {
++            if (ccd & (1 << i)) {
++                bp(&o, " float4 c6%d;", i + 1);
++            }
++        }
++        bp(&o, " };\n");
++        bp(&o, "struct VI { float4 pos [[position]];");
++        for (int i = 0; i < npi; i++) {
++            if ((psb->pread >> i) & 1) {
++                bp(&o, " float4 q%d [[user(p%d)]];", i, i);
++            }
++        }
++        bp(&o, "%s };\n", nolsd ? "" : " float lsd [[user(lsd), center_no_perspective]];");
++    } else {
+     bp(&o, "struct VO { float4 pos [[position]];");
+     for (int i = 0; i < np; i++) {
+         /* SPI_PS_INPUT_CNTL FLAT_SHADE: the attribute interpolates flat.  Metal takes a [[flat]] input from the
+@@ -1989,16 +2188,26 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         }
+     }
+     bp(&o, " };\n");
++    }
+     /* line stipple (PA_SC_LINE_STIPPLE): lsd is the distance along the line's major axis in pixels from the
+      * segment's first vertex; pattern bit (lsd / repeat) mod 16, first bit the lowest */
+-    bp(&o, "#define EG_LINE_STIPPLE(i, v) do { if ((v).lstip.x != 0u) { uint b_ = uint((i).lsd / float((v).lstip.z)) & 15u;"
+-           " if ((((v).lstip.y >> b_) & 1u) == 0u) discard_fragment(); } } while (0)\n");
++    if (nolsd) {
++        bp(&o, "#define EG_LINE_STIPPLE(i, v) do { } while (0)\n");
++    } else {
++        bp(&o, "#define EG_LINE_STIPPLE(i, v) do { if ((v).lstip.x != 0u) { uint b_ = uint((i).lsd / float((v).lstip.z)) & 15u;"
++               " if ((((v).lstip.y >> b_) & 1u) == 0u) discard_fragment(); } } while (0)\n");
++    }
+     /* vmain's output: VO plus the user clip distances (a clip_distance array is not allowed in a stage_in struct) */
+     bp(&o, "struct VOC { float4 pos [[position]];");
+-    for (int i = 0; i < np; i++) {
+-        bp(&o, " float4 p%d [[user(p%d)]];", i, i);
++    for (int i = 0; i < (remap ? npi : np); i++) {
++        if (!remap || ((psb->pread >> i) & 1)) {
++            bp(&o, remap ? " float4 q%d [[user(p%d)]];" : " float4 p%d [[user(p%d)]];", i, i);
++        }
+     }
+-    bp(&o, " float lsd [[user(lsd)]]; float vpsz [[user(vpsz)]]; float cd [[clip_distance]] [6]; float psz [[point_size]]; };\n");
++    bp(&o, "%s float cd [[clip_distance]] [6]; float psz [[point_size]]; };\n",
++       !remap ? " float lsd [[user(lsd)]]; float vpsz [[user(vpsz)]];" : nolsd ? "" : " float lsd [[user(lsd)]];");
++    /* where vmain puts the line-stipple distance: VOC.lsd, or a local the routed 31-input interface drops */
++    const char *lsdv = nolsd ? "lsd_" : "r.lsd";
+     /* vertex-shader textures: parameters of egvs, arguments of vmain (texture/sampler i, buffers 5 vtsw, 6 vtdim) */
+     Buf vp = { 0 }, va_ = { 0 }, ve = { 0 };
+     bp(&vp, ", constant uint4 *vtsw, constant uint4 *vtdim");
+@@ -2176,12 +2385,15 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+                "   * TriFanVertsFirstPV marks 1 and 2), a strip's odd sub-triangle at vertex t, a POLYGON (kind 5)\n"
+                "   * and lists at corner 0 */\n"
+                "  if (va.prim.z >= 3u) { k = k / 3u * 3u + (k %% 3u + pvr) %% 3u; }\n"
++               "  /* a flat line: GL's provoking end is the segment's second vertex by default, so the segment is drawn\n"
++               "   * from that end (Metal's [[flat]] reads its first); a point has one vertex */\n"
++               "  if (va.prim.z == 2u && va.pvfirst == 0u) { k ^= 1u; }\n"
+                "  uint corner = va.map[k], base = prim * va.prim.x;\n"
+                "  if (va.prim.w == 1u || va.prim.w == 5u) { base = 0u; corner = k == 0u ? 0u : prim + k; }   /* fan */\n"
+                "  if (va.prim.w == 2u) { base = 0u;   /* strip */\n"
+                "    corner = prim + ((prim & 1u) && k < 2u ? 1u - k : k); }   /* odd triangles keep the winding */\n"
+-               "  if (va.prim.w == 3u) { base = 0u; corner = prim + vid %% 2u; }                       /* line strip */\n"
+-               "  if (va.prim.w == 4u) { base = 0u; corner = (prim + vid %% 2u) %% va.prim.x; }  /* line loop */\n");
++               "  if (va.prim.w == 3u) { base = 0u; corner = prim + k; }                       /* line strip */\n"
++               "  if (va.prim.w == 4u) { base = 0u; corner = (prim + k) %% va.prim.x; }  /* line loop */\n");
+     } else {
+         bp(&o, "  uint prim = vid / va.prim.z, corner = va.map[vid %% va.prim.z], base = prim * va.prim.x;\n"
+                "  if (va.prim.w == 1u || va.prim.w == 5u) { base = 0u; corner = (vid %% 3u) == 0u ? 0u : prim + vid %% 3u; }   /* fan */\n"
+@@ -2223,7 +2435,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     }
+     bp(&o, "  /* user clip planes (PA_CL_CLIP_CNTL UCP_ENA_n) on the clip-space position */\n"
+            "  VOC r;\n"
+-           "  r.lsd = 0.0f;\n"
++           "  %s%s = 0.0f;\n"
+            "  if (va.lstip.x != 0u && va.prim.w >= 3u) {   /* line stipple over a strip / loop: the counter continues over the segments (GL 2.1, the real card, piglit linestipple), not reset per segment */\n"
+            "    uint t = vid >> 1u;                      /* the segment runs from vertex t to t + 1 (a loop's last back to 0) */\n"
+            "    float acc = 0.0f;                        /* the major-axis lengths of the segments before this one, capped at 15 */\n"
+@@ -2236,16 +2448,17 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+            "    uint s1 = va.prim.w == 4u ? (t + 1u) %% va.prim.x : t + 1u;\n"
+            "    VO e0 = egvs(eg_ix(t, ix, va), cf, kc, vb, va%s), e1 = egvs(eg_ix(s1, ix, va), cf, kc, vb, va%s);\n"
+            "    float2 w0 = e0.pos.xy / e0.pos.w * va.vscale.xy, w1 = e1.pos.xy / e1.pos.w * va.vscale.xy;\n"
+-           "    r.lsd = acc + ((vid & 1u) != 0u ? max(fabs(w1.x - w0.x), fabs(w1.y - w0.y)) : 0.0f);\n"
++           "    %s = acc + ((vid & 1u) != 0u ? max(fabs(w1.x - w0.x), fabs(w1.y - w0.y)) : 0.0f);\n"
+            "  } else if (va.lstip.x != 0u && (vid & 1u) != 0u) {   /* line stipple: the segment's two ends in window pixels */\n"
+            "    uint k = vid %% va.prim.z, c0 = va.map[k & ~1u], c1 = va.map[k | 1u];\n"
+            "    uint i0 = va.prim.w >= 3u ? prim : base + c0;\n"
+            "    uint i1 = va.prim.w == 3u ? prim + 1u : va.prim.w == 4u ? (prim + 1u) %% va.prim.x : base + c1;\n"
+            "    VO e0 = egvs(eg_ix(i0, ix, va), cf, kc, vb, va%s), e1 = egvs(eg_ix(i1, ix, va), cf, kc, vb, va%s);\n"
+            "    float2 w0 = e0.pos.xy / e0.pos.w * va.vscale.xy, w1 = e1.pos.xy / e1.pos.w * va.vscale.xy;\n"
+-           "    r.lsd = max(fabs(w1.x - w0.x), fabs(w1.y - w0.y));\n"
+-           "  }\n",
+-           va_.s, va_.s, va_.s, va_.s, va_.s, va_.s, va_.s);
++           "    %s = max(fabs(w1.x - w0.x), fabs(w1.y - w0.y));\n"
++           "  }\n%s",
++           nolsd ? "float lsd_; " : "", lsdv, va_.s, va_.s, va_.s, va_.s, lsdv, va_.s, va_.s, lsdv,
++           nolsd ? "  (void)lsd_;\n" : "");
+     if (ccd) {
+         /* VS-computed clip distances (gl_ClipVertex / gl_ClipDistance lowered by the guest driver into DOT4
+          * exports): PA_CL_VS_OUT_CNTL CLIP_DIST_ENA_n [7:0] picks the live planes (ucpena.y), one plane per
+@@ -2272,11 +2485,32 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+            "  float3 win = o.pos.xyz / w * va.vscale.xyz + va.voff.xyz;\n"
+            "  o.pos = float4(((win.x - va.vprect.x) * 2.0f / va.vprect.z - 1.0f) * w,"
+            " (1.0f - (win.y - va.vprect.y) * 2.0f / va.vprect.w) * w, win.z * w, w);\n"
+-           "  r.pos = o.pos;\n  r.psz = va.psize.y != 0.0f ? clamp(o.vpsz, 1.0f, 511.0f) : va.psize.x;\n  r.vpsz = 0.0f;\n",
+-           va_.s, va_.s, va_.s, va_.s, va_.s, va_.s, va_.s);
++           "  r.pos = o.pos;\n  r.psz = va.psize.y != 0.0f ? clamp(o.vpsz, 1.0f, 511.0f) : va.psize.x;\n%s",
++           remap ? "" : "  r.vpsz = 0.0f;\n");
++    if (remap) {
++        bp(&o, "  float4 vo_[%d] = {", np);
++        for (int i = 0; i < np; i++) {
++            bp(&o, "%so.p%d", i ? ", " : " ", i);
++        }
++        bp(&o, " };\n");
++        for (int i = 0; i < npi; i++) {
++            if (!((psb->pread >> i) & 1)) {
++                continue;
++            }
++            /* a point-sprite input (0x2000) is made on the fragment side (point_coord); a default (0x100 | DEFAULT_VAL)
++             * as the fragment side made it */
++            char me[24];
++            snprintf(me, sizeof me, i < 8 ? "va.pmap[%d]" : "va.pmap2[%d]", i < 8 ? i : i - 8);
++            bp(&o, "  { uint m = %s;\n"
++                   "    r.q%d = (m & 0x2000u) != 0u ? float4(0.0f) : m < %du ? vo_[m] :"
++                   " float4((m & 2u) ? 1.0f : 0.0f, (m & 2u) ? 1.0f : 0.0f, (m & 2u) ? 1.0f : 0.0f, (m & 1u) ? 1.0f : 0.0f); }\n",
++               me, i, np);
++        }
++    } else {
+     for (int i = 0; i < np; i++) {
+         bp(&o, "  r.p%d = o.p%d;\n", i, i);
+     }
++    }
+     bp(&o, "  return r;\n}\n");
+     free(vp.s); free(va_.s); free(ve.s);
+     for (int i = 0; i < psb->ntex; i++) {
+@@ -2303,11 +2537,16 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     if (fstruct) {
+         bp(&o, "%s };\n", zexp ? " float d [[depth(any)]];" : "");
+     }
+-    bp(&o, "fragment %s fmain(VO in [[stage_in]], float2 pcoord [[point_coord]], bool eg_ff [[front_facing]],"
++    /* (one signature for both interfaces: the stage_in struct is VI when routed, VO otherwise) */
++    /* (the 31-input routed interface has no room for [[point_coord]] either — 2 of Metal's 124 varying
++     * components, measured: "Number of varying components(126) exceeds the limit (124)" — so pcoord is 0 there
++     * and the host refuses a point-sprite input on such a pair, EgxBind.nopc) */
++    bp(&o, "fragment %s fmain(%s in [[stage_in]],%s bool eg_ff [[front_facing]],"
+            " constant float4 *cf [[buffer(0)]],"
+            " constant float4 *kc [[buffer(1)]], constant uint4 *tsw [[buffer(2)]], constant uint4 &osw [[buffer(3)]],"
+            " constant uchar *vb [[buffer(4)]], constant EgxVArgs &va [[buffer(5)]], constant uint4 *tdim [[buffer(6)]],"
+-           " constant uint4 &at [[buffer(7)]], constant float4 *tx [[buffer(8)]]", fstruct ? "EgFOut" : "EG_OUT");
++           " constant uint4 &at [[buffer(7)]], constant float4 *tx [[buffer(8)]]", fstruct ? "EgFOut" : "EG_OUT",
++           remap ? "VI" : "VO", nolsd ? "" : " float2 pcoord [[point_coord]],");
+     for (int i = 0; i < psb->ntex; i++) {
+         bp(&o, ", EG_TEX%d t%d [[texture(%d)]], sampler s%d [[sampler(%d)]]", i, i, i, i, i);
+     }
+@@ -2332,9 +2571,14 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     "   * fragcoord_w: w = 2.0 in the VS wants 0.5 out; glsl-fs-fragcoord-zw-perspective's colour probes) */\n"
+            "  if ((eg_ffinfo & 0x8000u) != 0u) { R[(eg_ffinfo >> 8) & 0x7fu][(eg_ffinfo >> 4) & 3u] ="
+            " eg_ff ? 1.0f : -1.0f; }   /* SPI_PS_IN_CONTROL_1.FRONT_FACE_ENA: +1.0 front / -1.0 back */\n"
+-           "  float4 vin[%d] = {", cols.s ? cols.s : "", p_ar ? " int ar = 0;" : "", np);
+-    for (int i = 0; i < np; i++) {
+-        bp(&o, "%sin.p%d", i ? ", " : " ", i);
++           "  float4 vin[%d] = {", cols.s ? cols.s : "", nolsd ? (p_ar ? " int ar = 0; float2 pcoord = 0.0f;" : " float2 pcoord = 0.0f;")
++           : p_ar ? " int ar = 0;" : "", remap ? npi : np);
++    for (int i = 0; i < (remap ? npi : np); i++) {
++        if (remap && !((psb->pread >> i) & 1)) {
++            bp(&o, "%sfloat4(0.0f)", i ? ", " : " ");
++        } else {
++            bp(&o, remap ? "%sin.q%d" : "%sin.p%d", i ? ", " : " ", i);
++        }
+     }
+     /* SPI_PS_INPUT_CNTL_n.SEMANTIC picks the VS output (SPI_VS_OUT_ID) feeding PS input n; DEFAULT_VAL when
+      * none; the inputs past 7 live in pmap2. There is NO two-sided substitution: with GL_VERTEX_PROGRAM_
+@@ -2342,6 +2586,13 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+      * selects with the face value (draws #103/#107 of the 2026-11-22 capture); disabled, gl_Color is the
+      * front colour always (piglit vertex-program-two-side 'front back front2', GL 2.1 §2.14.6) — the
+      * substitution of boot 3 was wrong and is removed. */
++    if (remap) {        /* vmain routed the inputs already (VI.q_i = input i) */
++        bp(&o, " };\n  float4 par[%d];\n"
++               "  for (uint i = 0; i < %du; i++) {\n"
++               "    uint m = %s;\n"
++               "    par[i] = (m & 0x2000u) != 0u ? egx_pcoord(m, pcoord) : vin[i];\n"
++               "  }\n", np, npi, npi > 8 ? "i < 8u ? va.pmap[i] : va.pmap2[i - 8u]" : "va.pmap[i]");
++    } else
+     bp(&o, " };\n  float4 par[%d];\n"
+            "  for (uint i = 0; i < %du; i++) {\n"
+            "    uint m = %s;\n"
+diff --git a/hw/display/ati-evergreen-shader.h b/hw/display/ati-evergreen-shader.h
+index 007bac1b0..410211566 100644
+--- a/hw/display/ati-evergreen-shader.h
++++ b/hw/display/ati-evergreen-shader.h
+@@ -24,7 +24,12 @@
+  * stage-in (position + p0..p15 + line stipple + point size = 19 attributes) stays inside the pipeline's
+  * attribute limit.  Evergreen itself counts 32 exports (SPI_VS_OUT_CONFIG.VS_EXPORT_COUNT, evergreend.h:1112)
+  * and 32 PS inputs; every program the 2026-11-21 piglit sweeps refused needed 16 or fewer (AGENT_LEDGER). */
+-#define EGX_MAX_PARAM   16
++#define EGX_MAX_PARAM   32
++/* (raised from 16 on 2026-12-08: a GS's copy shader exports up to 25.)  The Metal stage interface keeps the 16
++ * ceiling above: a VS with more exports than this has vmain route them into the PS's inputs (egx_translate) */
++#define EGX_MAX_INTERFACE 24
++/* PS inputs a routed (remap) interface carries: 30 float4 + lsd + vpsz fill Metal's 124 user scalars */
++#define EGX_MAX_ROUTED 30
+ 
+ /* what a translated stage needs bound */
+ typedef struct EgxBind {
+@@ -32,6 +37,7 @@ typedef struct EgxBind {
+     int tex_res[EGX_MAX_TEX];       /* resource id (stage relative) bound at texture(i) */
+     int tex_samp[EGX_MAX_TEX];      /* sampler id bound at sampler(i) */
+     int tex_unnorm[EGX_MAX_TEX];    /* the instruction uses unnormalised coordinates */
++    uint32_t tex_rd;                /* slots a SAMPLE / LD reads; the rest only answer GET_TEXTURE_RESINFO */
+     int tex_cmp[EGX_MAX_TEX];       /* the slot is sampled by SAMPLE_C (a depth compare; PS only: one Metal
+                                      * slot is one texture + one sampler, so a slot cannot mix the two) */
+     int nkc;
+@@ -39,6 +45,7 @@ typedef struct EgxBind {
+     int nvb;
+     int vb_id[EGX_MAX_VB];          /* fetch-shader buffer ids used (resource 992 + id) */
+     int nparam;                     /* VS: parameters exported; PS: parameters read */
++    uint32_t pread;                 /* PS: bit i = input i read (the routed interface carries only these) */
+     uint32_t flat;                  /* PS only, an INPUT set by the host before egx_translate: bit j = parameter
+                                      * slot j interpolated flat (SPI_PS_INPUT_CNTL_n FLAT_SHADE [10] gated by
+                                      * SPI_INTERP_CONTROL_0 FLAT_SHADE_ENA [0] — both needed, Mesa
+@@ -71,6 +78,7 @@ typedef struct EgxBind {
+                                      * buffer 1 of the GS pass, SQ_ALU_CONST_CACHE_GS_n 0x289c0) */
+     int gs_kc_bank[EGX_MAX_KC];
+     int ncolor;                     /* PS only: colour targets written (1, or the export burst: draw buffers) */
++    int nopc;                       /* the pixel shader has no point coordinate (a 31-input routed pair) */
+ } EgxBind;
+ 
+ /*
+@@ -94,6 +102,7 @@ char *egx_translate_lc(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+ typedef struct EgxGsIn {
+     const uint8_t *es, *gs;
+     size_t es_len, gs_len;
++    const uint32_t *gs_lc;          /* the GS's 32 loop constants (SQ_LOOP_CONST 64..95), or NULL */
+ } EgxGsIn;
+ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size_t fs_len,
+                        const uint8_t *ps, size_t ps_len, EgxBind *vsb, EgxBind *psb, uint32_t rop,
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index e1b5ac636..0c9b44224 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -231,6 +231,7 @@ struct AtiEgStub {
+                                  * sampler, ctl), taken from the LOAD_* packets */
+     uint32_t cc_shadow;         /* CONTEXT_CONTROL SHADOW_CONTROL: [31] enable, [t] shadow SET_* of type t */
+     uint32_t index_type;        /* INDEX_TYPE: [1:0] 0 16-bit, 1 32-bit indices, [3:2] swap */
++    uint64_t index_base;        /* INDEX_BASE (0x26): the index buffer DRAW_INDEX_OFFSET_2 offsets into */
+     /* VRAM ranges written by draws that are queued on Metal and not yet waited for (eg_sync) */
+     /* VRAM ranges written by queued draws, with the GPU sequence number that finishes each; finished ones are
+      * dropped (eg_prune).  pend_all_seq: the list overflowed, so any VRAM access waits for that sequence number */
+@@ -4017,6 +4018,12 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+     } else if (op == 0x27 && ndw >= 6) {
+         ixa = d[2] | (uint64_t)(d[3] & 0xff) << 32;
+         count = d[4];
++    } else if (op == 0x35 && ndw >= 5) {
++        /* DRAW_INDEX_OFFSET_2 (sid.h 0x35): max size, index offset (in indices) from INDEX_BASE, count, initiator —
++         * Apple's glDrawElementsBaseVertex (piglit arb_draw_elements_base_vertex-*: refused before, nothing drawn);
++         * the base vertex itself is VGT_INDX_OFFSET, as for DRAW_INDEX */
++        ixa = s->index_base + (uint64_t)d[2] * ((s->index_type & 3) == 1 ? 4 : 2);
++        count = d[3];
+     } else {
+         snprintf(why, sizeof(why), "draw packet %#x (%u dwords)", op, ndw);
+         eg_refuse(s, why);
+@@ -4152,13 +4159,10 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         md.va.prim[1] = 0;      /* (vmain's GS branch reads none of the plain draw's corner maps) */
+     }
+     md.va.pvfirst = pvfirst;
+-    if (flat && md.lines) {
+-        /* a flat line or point draw (md.lines: 1 lines, 2 points; polygon mode line): the Metal rotation of
+-         * the flat translation is per-triangle, so lines/points would need their own; nothing here draws one */
+-        snprintf(why, sizeof(why), "flat shading on a line or point draw");
+-        eg_refuse(s, why);
+-        return;
+-    }
++    /* (a geometry-shader draw's list is written provoking vertex first for lines too, and a point has one vertex:
++     * Metal's [[flat]] already reads the GL provoking vertex there, eggs / egx_emit) */
++    /* (a flat line draw: vmain draws each segment from its provoking end, ati-evergreen-shader.c; a point has
++     * one vertex — piglit arb-provoking-vertex-render's GL_LINES / LINE_STRIP / LINE_LOOP rows were refused) */
+ 
+     /* a depth and/or stencil clear (DB_RENDER_CONTROL DEPTH_CLEAR_ENABLE [0] / STENCIL_CLEAR_ENABLE [1], values
+      * DB_DEPTH_CLEAR / DB_STENCIL_CLEAR): Apple's clear draws carry no usable shaders (VS/PS addresses 0), so this is
+@@ -4291,12 +4295,19 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         key = eg_fnv((const uint8_t *)"dual", 4, key);
+     }
+     uint64_t esa = 0, gsa = 0;
++    uint32_t glc[32] = { 0 };
+     if (gsd) {      /* and on the ES / GS programs (SQ_PGM_START_ES 0x2888c, _GS 0x28874) */
+         esa = (uint64_t)CTX(0x2888c) << 8;
+         gsa = (uint64_t)CTX(0x28874) << 8;
+         eg_mem_rw(s, esa, es, sizeof(es), false);
+         eg_mem_rw(s, gsa, gs, sizeof(gs), false);
+         key = eg_fnv(gs, sizeof(gs), eg_fnv(es, sizeof(es), eg_fnv((const uint8_t *)"gs", 2, key)));
++        /* the GS's loop constants: SQ_LOOP_CONST dwords 64..95 (the third 32-dword window after PS 0, VS 32 —
++         * Mesa evergreen_state.c:2955-2959 initialises the windows at 0 / 32 / 64 / 96 / 128) */
++        for (int i = 0; i < 32; i++) {
++            glc[i] = s->st[3][64 + i];
++        }
++        key = eg_fnv((const uint8_t *)glc, sizeof(glc), key);
+     }
+     pg = g_hash_table_lookup(s->progs, &key);
+     if (!pg) {
+@@ -4305,7 +4316,7 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         pg->psb.flat = flat;    /* the mask the MSL declares flat; EgxBind.flat, ati-evergreen-shader.h */
+         pg->vsb.wind = pwind;   /* and the winding gate's MSL; EgxBind.wind */
+         pg->psb.dual = pdual;   /* and the dual-source output; EgxBind.dual */
+-        const EgxGsIn gin = { es, gs, sizeof(es), sizeof(gs) };
++        const EgxGsIn gin = { es, gs, sizeof(es), sizeof(gs), glc };
+         pg->msl = egx_translate_gs(vs, sizeof(vs), fsa ? fs : NULL, fsa ? sizeof(fs) : 0, ps, sizeof(ps),
+                                    &pg->vsb, &pg->psb, md.rop, vlc, plc, gsd ? &gin : NULL,
+                                    pg->why, sizeof(pg->why));
+@@ -5060,8 +5071,18 @@ have_programs:
+          * PARAM_GEN sprite whose .z is s. */
+         if (((cntl >> 17) & 1) && ((CTX(0x286d4) >> 1) & 1)) {
+             *pm = 0x2000 | (((CTX(0x286d4) >> 2) & 0xfff) << 1) | ((CTX(0x286d4) >> 14) & 1);
++            if (pg->psb.nopc && ((pg->psb.pread >> i) & 1)) {
++                /* a 31-input routed pair has no [[point_coord]] (Metal's 124 varying components; EgxBind.nopc) */
++                eg_refuse(s, "point-sprite input with 31 pixel-shader inputs");
++                return;
++            }
+         }
+     }
++    /* a routed pair (more than EGX_MAX_INTERFACE parameters) selects the PS inputs on the VERTEX side: vmain
++     * reads the same routing from its own arguments (VI.q_i = export pmap[i], egx_translate) — measured
++     * without this copy: shader_runner VS -> FS with 26 / 30 / 31 vec4 varyings red, 20 green */
++    memcpy(md.va.pmap, md.pva.pmap, sizeof(md.va.pmap));
++    memcpy(md.va.pmap2, md.pva.pmap2, sizeof(md.va.pmap2));
+     md.vb = vb;
+     md.pvb = pvb;
+ 
+@@ -6036,6 +6057,27 @@ have_programs:
+         const uint32_t *w = &s->st[4][res * 8];
+         uint32_t tb;
+         int tf = eg_tex_fmt(w[7] & 0x3f, (w[4] >> 8) & 3, &tb);
++        if (!((pg->vsb.tex_rd >> i) & 1)) {
++            /* a slot only GET_TEXTURE_RESINFO reads (textureSize; EgxBind.tex_rd): no texel is fetched, so any
++             * dimension / format binds — the slot holds a 1x1 RGBA8 view of VRAM 0 and vtdim carries the
++             * resource's own size (WORD0 TEX_WIDTH [31:18], WORD1 TEX_HEIGHT [13:0], TEX_DEPTH [26:14] — the layer
++             * count of an array) with 0x80000000 | DIM, which the translated RESINFO answers from */
++            memset(&md.vtex[i], 0, sizeof(md.vtex[i]));
++            md.vtex[i].fmt = EGM_RGBA8;
++            md.vtex[i].pitch = 256;
++            md.vtex[i].w = md.vtex[i].h = 1;
++            md.vtex[i].off = 0;
++            md.vsamp[i] = s->st[5][(vsamp_base + pg->vsb.tex_samp[i]) * 3];
++            md.vunnorm[i] = pg->vsb.tex_unnorm[i];
++            for (int k = 0; k < 4; k++) {
++                md.vtsw[i][k] = k;
++            }
++            md.vtdim[i][0] = ((w[0] >> 18) & 0x3fff) + 1;
++            md.vtdim[i][1] = (w[1] & 0x3fff) + 1;
++            md.vtdim[i][2] = ((w[1] >> 14) & 0x1fff) + 1;
++            md.vtdim[i][3] = 0x80000000u | (w[0] & 7);
++            continue;
++        }
+         if ((w[7] >> 30) != 2 || (w[0] & 7) > 1 || tf < 0 || egm_is_int(tf)) {     /* DIM 0 1D, 1 2D */
+             snprintf(why, sizeof(why), "vertex texture res %d: words %08x %08x %08x %08x %08x %08x %08x %08x", res,
+                      w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+@@ -6572,6 +6614,11 @@ static void eg_cp_type3(AtiEgStub *s, const uint32_t *d, uint32_t cnt, int depth
+             s->index_type = b[0];
+         }
+         break;
++    case 0x26:  /* INDEX_BASE: address lo, hi [7:0] (Mesa r600d.h EG_PKT3_INDEX_BASE; sid.h PKT3_INDEX_BASE) */
++        if (cnt >= 2) {
++            s->index_base = b[0] | (uint64_t)(b[1] & 0xff) << 32;
++        }
++        break;
+     case 0x28:  /* CONTEXT_CONTROL: LOAD_CONTROL, SHADOW_CONTROL.  Apple's driver runs its own clears and blits with
+                  * 80000000 (no type shadowed) and the application's state with 800000fb, then restores the latter
+                  * with LOAD_*: SETs of the clear must not reach the shadow */
+-- 
+2.54.0
+
