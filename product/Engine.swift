@@ -581,13 +581,27 @@ enum Engine {
             "-audiodev", "coreaudio,id=snd0",
             "-device", "ich9-intel-hda,id=hda,addr=0x1b,acpi-name=HDEF,layout-id=12",
             "-device", "hda-alc885,bus=hda.0,audiodev=snd0",
-            "-usb", "-device", "usb-ehci,id=ehci", "-device", "usb-kbd,bus=ehci.0", "-device", "usb-tablet,bus=ehci.0",
+            // USB as on a Mac Pro 5,1: ICH10 EHC1 (1D.7) with UHC1-3 (1D.0-2) and EHC2 (1A.7) with UHC4-6 (1A.0-2),
+            // device IDs 3a34-3a39 / 3a3a / 3a3c, subsystem 8086:7270, the DSDT's _PRW / _PSW / _DSM (QEMU hcd-uhci.c,
+            // hcd-ehci-pci.c).  Not q35's `-usb`: its ICH9 UHCI (2934-36) are not in IOUSBFamily's ICH errata list, so
+            // Mac OS X cannot keep them across sleep and S3 stalls in their setPowerState.  Keyboard and tablet on EHC1
+            // (QEMU's EHCI runs these full-speed devices itself; they enumerate under EHC1, not its UHCI companions),
+            // the Tools drive on EHC2
+            "-device", "ich10-usb-ehci1,id=ehci1,addr=1d.7,multifunction=on",
+            "-device", "ich10-usb-uhci1,masterbus=ehci1.0,firstport=0,addr=1d.0,multifunction=on",
+            "-device", "ich10-usb-uhci2,masterbus=ehci1.0,firstport=2,addr=1d.1,multifunction=on",
+            "-device", "ich10-usb-uhci3,masterbus=ehci1.0,firstport=4,addr=1d.2,multifunction=on",
+            "-device", "ich10-usb-ehci2,id=ehci2,addr=1a.7,multifunction=on",
+            "-device", "ich10-usb-uhci4,masterbus=ehci2.0,firstport=0,addr=1a.0,multifunction=on",
+            "-device", "ich10-usb-uhci5,masterbus=ehci2.0,firstport=2,addr=1a.1,multifunction=on",
+            "-device", "ich10-usb-uhci6,masterbus=ehci2.0,firstport=4,addr=1a.2,multifunction=on",
+            "-device", "usb-kbd,bus=ehci1.0", "-device", "usb-tablet,bus=ehci1.0",
             "-serial", "file:\(m.serial.path)", "-parallel", "none",
             // the VMqemu3d agent's host side: clipboard both ways, files dropped on the window, Get File from Guest
             "-object", "pt-agent,id=agent0",
             "-qmp", "unix:\(m.qmp.path),server=on,wait=off",
         ]
-        a += toolsArguments(m)   // after usb-ehci: the Tools drive sits on its bus
+        a += toolsArguments(m)   // after the USB controllers: the Tools drive sits on EHC2
         return a
     }
 
@@ -620,7 +634,7 @@ enum Engine {
     static func toolsArguments(_ m: Machine) -> [String] {
         guard m.config.toolsDisk, FileManager.default.fileExists(atPath: bundle.toolsDisk.path) else { return [] }
         return ["-drive", "if=none,id=tools,format=raw,readonly=on,file=\(bundle.toolsDisk.path)",
-                "-device", "usb-storage,bus=ehci.0,drive=tools,removable=on"]
+                "-device", "usb-storage,bus=ehci2.0,drive=tools,removable=on"]
     }
 
     /// Several vCPUs: a vCPU preempted while holding QEMU's global lock must get a core back first, or Mac OS X

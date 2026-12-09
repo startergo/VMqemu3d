@@ -1,0 +1,518 @@
+From 5022d22b9a0f9066e7e49d8f977af5e779f721d7 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 18:19:41 -0500
+Subject: [PATCH] S3 sleep for Mac OS X guests: ICH10 USB as on a Mac Pro, wake
+ by input, state kept across the wake reset
+
+- ich10-usb-uhci1-6 (8086:3a34-3a39) and ich10-usb-ehci1/2 (3a3a/3a3c),
+  revision 0, subsystem 8086:7270, ACPI names UHC1-6 / EHC1-2 (new
+  "acpi-name" property on both controller types). Mac OS X's
+  IOUSBFamily lists these IDs in its ICH errata table, so with
+  "built-in" the UHCI controllers sleep; q35's ICH9 UHCI (2934-36) are
+  not listed, and their setPowerState never returned (S3 stalled).
+- ACPI per the Mac Pro 5,1 DSDT: UHCI _PRW (GPE 0x03 0x04 0x0C 0x0E
+  0x05 0x20, S3) and _PSW on USB_RES (config 0xC4, writable on the
+  ICH10 models); EHCI _PRW (0x0D, S3), _PSW on the port wake
+  capability (config 0x62), and the _DSM with AAPL,current-available
+  1500, AAPL,current-extra 1200, AAPL,current-in-sleep 2500.
+- EHCI PCI power management at 0x50 with PME from D0, D3hot and D3cold:
+  Mac OS X keeps a built-in EHCI across sleep only with it.
+- Wake: USB HID keyboard and pointer events request a system wakeup.
+- RESET_TYPE_WAKEUP keeps the ICH9 LPC PIRQ routing (OVMF does not
+  replay it and Mac OS X does not re-run the links' _SRS: the AHCI
+  disk lost its interrupt after wake) and the EHCI and UHCI state (the
+  suspended keyboard, tablet and drive stay attached).
+
+MAV R (Mavericks 10.9.5): pmset sleepnow -> ACPI S3; a key or a mouse
+move wakes it; disk, keyboard, tablet and Tools drive keep working,
+with the same USB device registry entries before and after the sleep.
+---
+ hw/input/hid.c        |   7 +++
+ hw/isa/lpc_ich9.c     |  29 ++++++----
+ hw/usb/hcd-ehci-pci.c | 130 ++++++++++++++++++++++++++++++++++++++++--
+ hw/usb/hcd-ehci.h     |   1 +
+ hw/usb/hcd-uhci.c     |  75 +++++++++++++++++++++++-
+ hw/usb/hcd-uhci.h     |   8 +++
+ 6 files changed, 234 insertions(+), 16 deletions(-)
+
+diff --git a/hw/input/hid.c b/hw/input/hid.c
+index 46fe74495..6c4f41ad9 100644
+--- a/hw/input/hid.c
++++ b/hw/input/hid.c
+@@ -29,6 +29,7 @@
+ #include "hw/input/hid.h"
+ #include "migration/vmstate.h"
+ #include "trace.h"
++#include "system/runstate.h"
+ 
+ #define HID_USAGE_ERROR_ROLLOVER        0x01
+ #define HID_USAGE_POSTFAIL              0x02
+@@ -122,6 +123,10 @@ static void hid_pointer_event(DeviceState *dev, QemuConsole *src,
+     InputMoveEvent *move;
+     InputBtnEvent *btn;
+ 
++    /* a suspended (ACPI S3) guest wakes on the pointer, as ps2.c does for its devices: on a Mac the USB mouse's
++     * remote wakeup does this.  A no-op unless the VM is suspended (qemu_system_wakeup_request) */
++    qemu_system_wakeup_request(QEMU_WAKEUP_REASON_OTHER, NULL);
++
+     assert(hs->n < QUEUE_LENGTH);
+     e = &hs->ptr.queue[(hs->head + hs->n) & QUEUE_MASK];
+ 
+@@ -233,6 +238,8 @@ static void hid_keyboard_event(DeviceState *dev, QemuConsole *src,
+     int slot;
+     InputKeyEvent *key = evt->u.key.data;
+ 
++    qemu_system_wakeup_request(QEMU_WAKEUP_REASON_OTHER, NULL);    /* (as the pointer, above) */
++
+     count = qemu_input_key_value_to_scancode(key->key,
+                                              key->down,
+                                              scancodes);
+diff --git a/hw/isa/lpc_ich9.c b/hw/isa/lpc_ich9.c
+index dcb0ac284..d77d4c810 100644
+--- a/hw/isa/lpc_ich9.c
++++ b/hw/isa/lpc_ich9.c
+@@ -584,20 +584,29 @@ static void ich9_lpc_config_write(PCIDevice *d,
+     }
+ }
+ 
+-static void ich9_lpc_reset(DeviceState *qdev)
++static void ich9_lpc_reset_hold(Object *obj, ResetType type)
+ {
+-    PCIDevice *d = PCI_DEVICE(qdev);
++    PCIDevice *d = PCI_DEVICE(obj);
+     ICH9LPCState *lpc = ICH9_LPC_DEVICE(d);
+     uint32_t rcba_old = pci_get_long(d->config + ICH9_LPC_RCBA);
+     int i;
+ 
+-    for (i = 0; i < 4; i++) {
+-        pci_set_byte(d->config + ICH9_LPC_PIRQA_ROUT + i,
+-                     ICH9_LPC_PIRQ_ROUT_DEFAULT);
+-    }
+-    for (i = 0; i < 4; i++) {
+-        pci_set_byte(d->config + ICH9_LPC_PIRQE_ROUT + i,
+-                     ICH9_LPC_PIRQ_ROUT_DEFAULT);
++    /*
++     * S3 resume (RESET_TYPE_WAKEUP): keep the PIRQ routing.  A real ICH
++     * loses these core-well registers in S3 and its firmware replays them
++     * from the S3 boot script; OVMF does not, and Mac OS X does not re-run
++     * the link devices' _SRS on wake, so every PIRQ-routed device (AHCI,
++     * SMBus) would come back with its interrupt on an unrouted pin.
++     */
++    if (type != RESET_TYPE_WAKEUP) {
++        for (i = 0; i < 4; i++) {
++            pci_set_byte(d->config + ICH9_LPC_PIRQA_ROUT + i,
++                         ICH9_LPC_PIRQ_ROUT_DEFAULT);
++        }
++        for (i = 0; i < 4; i++) {
++            pci_set_byte(d->config + ICH9_LPC_PIRQE_ROUT + i,
++                         ICH9_LPC_PIRQ_ROUT_DEFAULT);
++        }
+     }
+     pci_set_byte(d->config + ICH9_LPC_ACPI_CTRL, ICH9_LPC_ACPI_CTRL_DEFAULT);
+ 
+@@ -884,7 +893,7 @@ static void ich9_lpc_class_init(ObjectClass *klass, void *data)
+     AcpiDevAmlIfClass *amldevc = ACPI_DEV_AML_IF_CLASS(klass);
+ 
+     set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
+-    device_class_set_legacy_reset(dc, ich9_lpc_reset);
++    RESETTABLE_CLASS(klass)->phases.hold = ich9_lpc_reset_hold;
+     k->realize = ich9_lpc_realize;
+     dc->vmsd = &vmstate_ich9_lpc;
+     device_class_set_props(dc, ich9_lpc_properties);
+diff --git a/hw/usb/hcd-ehci-pci.c b/hw/usb/hcd-ehci-pci.c
+index e00316721..2286f4efe 100644
+--- a/hw/usb/hcd-ehci-pci.c
++++ b/hw/usb/hcd-ehci-pci.c
+@@ -21,6 +21,9 @@
+ #include "migration/vmstate.h"
+ #include "qemu/module.h"
+ #include "qemu/range.h"
++#include "qapi/error.h"
++#include "hw/acpi/acpi_aml_interface.h"
++#include "hw/acpi/aml-build.h"
+ 
+ typedef struct EHCIPCIInfo {
+     const char *name;
+@@ -28,8 +31,68 @@ typedef struct EHCIPCIInfo {
+     uint16_t device_id;
+     uint8_t  revision;
+     bool companion;
++    uint16_t subsystem_vendor_id;
++    uint16_t subsystem_id;
+ } EHCIPCIInfo;
+ 
++
++/* ACPI for the controller's Sxx node (AcpiDevAmlIf, build_append_pci_bus_devices): the wake information a Mac's
++ * USB controllers carry — Mac Pro 5,1 DSDT (10.9.5, AppleOvmfPkg out/macpro51-usb-acpi.txt): EHC1/EHC2 _PRW (0x0D, 3),
++ * _PSW, and a _DSM giving AAPL,current-available 1500, AAPL,current-extra 1200, AAPL,current-in-sleep 2500 (Apple's
++ * DTGP convention: UUID A0B5B7C6-..., function 0 answers the supported-functions buffer 0x03).  The UHCI side:
++ * uhci_build_aml (hcd-uhci.c).  The node is named by "acpi-name" (ICH10 models: EHC1 / EHC2), else Sxx */
++static void usb_hc_build_wake_aml(Aml *scope, int gpe, bool apple_dsm)
++{
++    Aml *pkg = aml_package(2);
++    aml_append(pkg, aml_int(gpe));
++    aml_append(pkg, aml_int(3));            /* deepest state it wakes from: S3 */
++    aml_append(scope, aml_name_decl("_PRW", pkg));
++    {
++        /* _PSW as the Mac Pro's EHC1: URE2 (config 0x62, 9 bits; ICH10 port wake capability) = 0x1FF when wake is
++         * enabled, 0 when not */
++        Aml *field, *m, *if0, *if1;
++        aml_append(scope, aml_operation_region("USBR", AML_PCI_CONFIG, aml_int(0x62), 2));
++        field = aml_field("USBR", AML_ANY_ACC, AML_NOLOCK, AML_PRESERVE);
++        aml_append(field, aml_named_field("URE2", 9));
++        aml_append(scope, field);
++        m = aml_method("_PSW", 1, AML_NOTSERIALIZED);
++        if0 = aml_if(aml_equal(aml_arg(0), aml_int(0)));
++        aml_append(if0, aml_store(aml_int(0), aml_name("URE2")));
++        aml_append(m, if0);
++        if1 = aml_if(aml_equal(aml_arg(0), aml_int(1)));
++        aml_append(if1, aml_store(aml_int(0x1ff), aml_name("URE2")));
++        aml_append(m, if1);
++        aml_append(scope, m);
++    }
++    if (apple_dsm) {
++        static const char *const key[3] = {
++            "AAPL,current-available", "AAPL,current-extra", "AAPL,current-in-sleep",
++        };
++        static const int val[3] = { 1500, 1200, 2500 };
++        uint8_t fn0 = 0x03, none = 0x00;
++        Aml *m = aml_method("_DSM", 4, AML_SERIALIZED);
++        Aml *ifu = aml_if(aml_equal(aml_arg(0), aml_touuid("A0B5B7C6-1318-441C-B0C9-FE695EAF949B")));
++        Aml *if0 = aml_if(aml_equal(aml_arg(2), aml_int(0)));
++        aml_append(if0, aml_return(aml_buffer(1, &fn0)));
++        aml_append(ifu, if0);
++        Aml *p = aml_package(7);
++        for (int i = 0; i < 3; i++) {
++            aml_append(p, aml_string("%s", key[i]));
++            aml_append(p, aml_int(val[i]));
++        }
++        aml_append(p, aml_buffer(1, &none));    /* the Mac's package ends with Buffer (1) { 0 } */
++        aml_append(ifu, aml_return(p));
++        aml_append(m, ifu);
++        aml_append(m, aml_return(aml_buffer(1, &none)));
++        aml_append(scope, m);
++    }
++}
++
++static void ehci_pci_build_aml(AcpiDevAmlIf *adev, Aml *scope)
++{
++    usb_hc_build_wake_aml(scope, 0x0d, true);
++}
++
+ static void usb_ehci_pci_realize(PCIDevice *dev, Error **errp)
+ {
+     EHCIPCIState *i = PCI_EHCI(dev);
+@@ -40,7 +103,22 @@ static void usb_ehci_pci_realize(PCIDevice *dev, Error **errp)
+ 
+     /* capabilities pointer */
+     pci_set_byte(&pci_conf[PCI_CAPABILITY_LIST], 0x00);
+-    /* pci_set_byte(&pci_conf[PCI_CAPABILITY_LIST], 0x50); */
++    /* PCI power management at 0x50, where the Mac Pro 5,1's ICH10 EHCI has it (its DSDT reads PME_Status at config
++     * 0x54 bit 15): Mac OS X keeps a built-in USB controller across sleep only with it (IOUSBFamily
++     * CheckSleepCapability: PME from D3cold), putting it in D3 and waking it by PME — without it the controller is
++     * unloaded and rebuilt on wake (Mavericks: the tablet stayed lost after an S3 resume).  Write masks as e1000e;
++     * the ACPI wake information beside it: ehci_pci_build_aml */
++    {
++        int pm = pci_pm_init(dev, 0x50, errp);
++        if (pm < 0) {
++            return;
++        }
++        pci_set_word(pci_conf + pm + PCI_PM_PMC, PCI_PM_CAP_VER_1_1 | PCI_PM_CAP_PME_D0 | PCI_PM_CAP_PME_D3hot |
++                     PCI_PM_CAP_PME_D3cold);
++        pci_set_word(dev->wmask + pm + PCI_PM_CTRL, PCI_PM_CTRL_STATE_MASK | PCI_PM_CTRL_PME_ENABLE |
++                     PCI_PM_CTRL_DATA_SEL_MASK);
++        pci_set_word(dev->w1cmask + pm + PCI_PM_CTRL, PCI_PM_CTRL_PME_STATUS);
++    }
+ 
+     pci_set_byte(&pci_conf[PCI_INTERRUPT_PIN], 4); /* interrupt pin D */
+     pci_set_byte(&pci_conf[PCI_MIN_GNT], 0);
+@@ -51,6 +129,16 @@ static void usb_ehci_pci_realize(PCIDevice *dev, Error **errp)
+     pci_set_byte(&pci_conf[USB_SBRN], USB_RELEASE_2); /* release # (2.1.4) */
+     pci_set_byte(&pci_conf[0x61], 0x20);  /* frame length adjustment (2.1.5) */
+     pci_set_word(&pci_conf[0x62], 0x00);  /* port wake up capability (2.1.6) */
++    {
++        /* ICH10 (Mac Pro 5,1): EHC1 / EHC2 by default, and the port wake capability writable for the DSDT's _PSW */
++        uint16_t id = PCI_DEVICE_GET_CLASS(dev)->device_id;
++        if (id == 0x3a3a || id == 0x3a3c) {
++            if (!i->acpi_name) {
++                i->acpi_name = g_strdup(id == 0x3a3a ? "EHC1" : "EHC2");
++            }
++            pci_set_word(dev->wmask + 0x62, 0x1ff);
++        }
++    }
+ 
+     pci_conf[0x64] = 0x00;
+     pci_conf[0x65] = 0x00;
+@@ -111,12 +199,22 @@ static void usb_ehci_pci_exit(PCIDevice *dev)
+     s->irq = NULL;
+ }
+ 
+-static void usb_ehci_pci_reset(DeviceState *dev)
++static void usb_ehci_pci_reset_hold(Object *obj, ResetType type)
+ {
+-    PCIDevice *pci_dev = PCI_DEVICE(dev);
++    PCIDevice *pci_dev = PCI_DEVICE(obj);
+     EHCIPCIState *i = PCI_EHCI(pci_dev);
+     EHCIState *s = &i->ehci;
+ 
++    /*
++     * S3 resume (RESET_TYPE_WAKEUP): an EHCI with PME from D3cold keeps its
++     * suspend-well state through S3 -- CONFIGFLAG, PORTSC, and the suspended
++     * devices behind the ports.  Resetting it here detaches every device, and
++     * Mac OS X's EHCI driver, which resumes the ports it suspended, finds them
++     * empty: the keyboard and tablet never come back.
++     */
++    if (type == RESET_TYPE_WAKEUP) {
++        return;
++    }
+     ehci_reset(s);
+ }
+ 
+@@ -137,6 +235,7 @@ static void usb_ehci_pci_write_config(PCIDevice *dev, uint32_t addr,
+ 
+ static const Property ehci_pci_properties[] = {
+     DEFINE_PROP_UINT32("maxframes", EHCIPCIState, ehci.maxframes, 128),
++    DEFINE_PROP_STRING("acpi-name", EHCIPCIState, acpi_name),
+ };
+ 
+ static const VMStateDescription vmstate_ehci_pci = {
+@@ -154,14 +253,16 @@ static void ehci_class_init(ObjectClass *klass, void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++    AcpiDevAmlIfClass *adevc = ACPI_DEV_AML_IF_CLASS(klass);
+ 
++    adevc->build_dev_aml = ehci_pci_build_aml;
+     k->realize = usb_ehci_pci_realize;
+     k->exit = usb_ehci_pci_exit;
+     k->class_id = PCI_CLASS_SERIAL_USB;
+     k->config_write = usb_ehci_pci_write_config;
+     dc->vmsd = &vmstate_ehci_pci;
+     device_class_set_props(dc, ehci_pci_properties);
+-    device_class_set_legacy_reset(dc, usb_ehci_pci_reset);
++    RESETTABLE_CLASS(klass)->phases.hold = usb_ehci_pci_reset_hold;
+ }
+ 
+ static const TypeInfo ehci_pci_type_info = {
+@@ -174,6 +275,7 @@ static const TypeInfo ehci_pci_type_info = {
+     .class_init = ehci_class_init,
+     .interfaces = (InterfaceInfo[]) {
+         { INTERFACE_CONVENTIONAL_PCI_DEVICE },
++        { TYPE_ACPI_DEV_AML_IF },
+         { },
+     },
+ };
+@@ -187,6 +289,8 @@ static void ehci_data_class_init(ObjectClass *klass, void *data)
+     k->vendor_id = i->vendor_id;
+     k->device_id = i->device_id;
+     k->revision = i->revision;
++    k->subsystem_vendor_id = i->subsystem_vendor_id;
++    k->subsystem_id = i->subsystem_id;
+     set_bit(DEVICE_CATEGORY_USB, dc->categories);
+     if (i->companion) {
+         dc->hotpluggable = false;
+@@ -211,6 +315,24 @@ static struct EHCIPCIInfo ehci_pci_info[] = {
+         .device_id = PCI_DEVICE_ID_INTEL_82801I_EHCI2,
+         .revision  = 0x03,
+         .companion = true,
++    },{
++        /* ICH10 EHCI as in a Mac Pro 5,1 (ioreg: pci8086,3a3a EHC1@1D,7 / pci8086,3a3c EHC2@1A,7, revision 0,
++         * subsystem 8086:7270), companions ich10-usb-uhci1-3 / 4-6 */
++        .name      = "ich10-usb-ehci1", /* 00:1d.7 */
++        .vendor_id = PCI_VENDOR_ID_INTEL,
++        .device_id = 0x3a3a,
++        .revision  = 0x00,
++        .companion = true,
++        .subsystem_vendor_id = PCI_VENDOR_ID_INTEL,
++        .subsystem_id = 0x7270,
++    },{
++        .name      = "ich10-usb-ehci2", /* 00:1a.7 */
++        .vendor_id = PCI_VENDOR_ID_INTEL,
++        .device_id = 0x3a3c,
++        .revision  = 0x00,
++        .companion = true,
++        .subsystem_vendor_id = PCI_VENDOR_ID_INTEL,
++        .subsystem_id = 0x7270,
+     }
+ };
+ 
+diff --git a/hw/usb/hcd-ehci.h b/hw/usb/hcd-ehci.h
+index ffd6c5108..b9f1e9888 100644
+--- a/hw/usb/hcd-ehci.h
++++ b/hw/usb/hcd-ehci.h
+@@ -336,6 +336,7 @@ struct EHCIPCIState {
+     /*< public >*/
+ 
+     EHCIState ehci;
++    char *acpi_name;    /* ACPI device name (acpi-build: "acpi-name"); ICH10 default EHC1 / EHC2 */
+ };
+ 
+ 
+diff --git a/hw/usb/hcd-uhci.c b/hw/usb/hcd-uhci.c
+index 8f4d6a0f7..f1a3617ec 100644
+--- a/hw/usb/hcd-uhci.c
++++ b/hw/usb/hcd-uhci.c
+@@ -42,6 +42,8 @@
+ #include "qemu/module.h"
+ #include "qom/object.h"
+ #include "hcd-uhci.h"
++#include "hw/acpi/acpi_aml_interface.h"
++#include "hw/acpi/aml-build.h"
+ 
+ #define FRAME_TIMER_FREQ 1000
+ 
+@@ -1197,6 +1199,13 @@ void usb_uhci_common_realize(PCIDevice *dev, Error **errp)
+     pci_conf[USB_SBRN] = USB_RELEASE_1; /* release number */
+     pci_config_set_interrupt_pin(pci_conf, u->info.irq_pin + 1);
+     s->irq = pci_allocate_irq(dev);
++    if (!s->acpi_name && u->info.acpi_name) {
++        s->acpi_name = g_strdup(u->info.acpi_name);
++    }
++    if (u->info.usb_res) {
++        /* ICH10 USB_RES (resume enable, bits 1:0) at 0xC4: the DSDT's _PSW writes it */
++        pci_set_long(dev->wmask + 0xc4, 0x3);
++    }
+ 
+     if (s->masterbus) {
+         USBPort *ports[UHCI_PORTS];
+@@ -1260,20 +1269,62 @@ static const Property uhci_properties_companion[] = {
+     DEFINE_PROP_UINT32("firstport", UHCIState, firstport, 0),
+     DEFINE_PROP_UINT32("bandwidth", UHCIState, frame_bandwidth, 1280),
+     DEFINE_PROP_UINT32("maxframes", UHCIState, maxframes, 128),
++    DEFINE_PROP_STRING("acpi-name", UHCIState, acpi_name),
+ };
+ static const Property uhci_properties_standalone[] = {
+     DEFINE_PROP_UINT32("bandwidth", UHCIState, frame_bandwidth, 1280),
+     DEFINE_PROP_UINT32("maxframes", UHCIState, maxframes, 128),
++    DEFINE_PROP_STRING("acpi-name", UHCIState, acpi_name),
+ };
+ 
++/* ACPI wake information for the controller's node, as the Mac Pro 5,1 DSDT gives UHC1-6 (AppleOvmfPkg
++ * out/macpro51-usb-acpi.txt): _PRW (GPE, 3) — GPEs 0x03 0x04 0x0C 0x0E 0x05 0x20 for UHC1-6 — and a _PSW that sets
++ * USB_RES (config 0xC4, bits 1:0) to 3 when wake is enabled, 0 when not.  Other UHCI models: GPE 0x0E */
++static void uhci_build_aml(AcpiDevAmlIf *adev, Aml *scope)
++{
++    UHCIPCIDeviceClass *u = UHCI_GET_CLASS(OBJECT(adev));
++    Aml *pkg = aml_package(2), *field, *m, *ifa, *els;
++
++    aml_append(pkg, aml_int(u->info.gpe ? u->info.gpe : 0x0e));
++    aml_append(pkg, aml_int(3));            /* deepest state it wakes from: S3 */
++    aml_append(scope, aml_name_decl("_PRW", pkg));
++
++    aml_append(scope, aml_operation_region("USCS", AML_PCI_CONFIG, aml_int(0xc4), 4));
++    field = aml_field("USCS", AML_DWORD_ACC, AML_NOLOCK, AML_PRESERVE);
++    aml_append(field, aml_named_field("USEN", 2));
++    aml_append(scope, field);
++    m = aml_method("_PSW", 1, AML_NOTSERIALIZED);
++    ifa = aml_if(aml_arg(0));
++    aml_append(ifa, aml_store(aml_int(3), aml_name("USEN")));
++    aml_append(m, ifa);
++    els = aml_else();
++    aml_append(els, aml_store(aml_int(0), aml_name("USEN")));
++    aml_append(m, els);
++    aml_append(scope, m);
++}
++
++static void uhci_reset_hold(Object *obj, ResetType type)
++{
++    /*
++     * S3 resume (RESET_TYPE_WAKEUP): the ports and the suspended devices behind
++     * them stay, as on a real ICH whose USB ports sit in the suspend well; a
++     * reset here detaches every device (see usb_ehci_pci_reset_hold).
++     */
++    if (type == RESET_TYPE_WAKEUP) {
++        return;
++    }
++    uhci_reset(DEVICE(obj));
++}
++
+ static void uhci_class_init(ObjectClass *klass, void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+ 
+     k->class_id  = PCI_CLASS_SERIAL_USB;
++    ACPI_DEV_AML_IF_CLASS(klass)->build_dev_aml = uhci_build_aml;
+     dc->vmsd = &vmstate_uhci;
+-    device_class_set_legacy_reset(dc, uhci_reset);
++    RESETTABLE_CLASS(klass)->phases.hold = uhci_reset_hold;
+     set_bit(DEVICE_CATEGORY_USB, dc->categories);
+ }
+ 
+@@ -1286,6 +1337,7 @@ static const TypeInfo uhci_pci_type_info = {
+     .class_init = uhci_class_init,
+     .interfaces = (InterfaceInfo[]) {
+         { INTERFACE_CONVENTIONAL_PCI_DEVICE },
++        { TYPE_ACPI_DEV_AML_IF },
+         { },
+     },
+ };
+@@ -1302,6 +1354,8 @@ void uhci_data_class_init(ObjectClass *klass, void *data)
+     k->vendor_id = info->vendor_id;
+     k->device_id = info->device_id;
+     k->revision  = info->revision;
++    k->subsystem_vendor_id = info->subsystem_vendor_id;
++    k->subsystem_id = info->subsystem_id;
+     if (!info->unplug) {
+         /* uhci controllers in companion setups can't be hotplugged */
+         dc->hotpluggable = false;
+@@ -1372,7 +1426,24 @@ static UHCIInfo uhci_info[] = {
+         .revision  = 0x03,
+         .irq_pin   = 2,
+         .unplug    = false,
+-    }
++    },
++    /*
++     * ICH10 UHCI as in a Mac Pro 5,1 (ioreg: pci8086,3a34-3a39, revision 0, subsystem 8086:7270, UHC1-3 at
++     * 1D.0-2, UHC4-6 at 1A.0-2).  Same programming model as ICH9; Mac OS X's IOUSBFamily lists these IDs in its
++     * ICH errata table (kErrataICH6PowerSequencing), which with "built-in" lets the controller sleep.
++     */
++#define ICH10_UHCI(fn, id, pin, g) {                                    \
++        .name = TYPE_ICH10_USB_UHCI(fn), .vendor_id = PCI_VENDOR_ID_INTEL, \
++        .device_id = id, .revision = 0x00, .irq_pin = pin, .unplug = false, \
++        .subsystem_vendor_id = PCI_VENDOR_ID_INTEL, .subsystem_id = 0x7270, \
++        .acpi_name = "UHC" #fn, .gpe = g, .usb_res = true }
++    ICH10_UHCI(1, 0x3a34, 0, 0x03),     /* 00:1d.0 */
++    ICH10_UHCI(2, 0x3a35, 1, 0x04),     /* 00:1d.1 */
++    ICH10_UHCI(3, 0x3a36, 2, 0x0c),     /* 00:1d.2 */
++    ICH10_UHCI(4, 0x3a37, 0, 0x0e),     /* 00:1a.0 */
++    ICH10_UHCI(5, 0x3a38, 1, 0x05),     /* 00:1a.1 */
++    ICH10_UHCI(6, 0x3a39, 2, 0x20),     /* 00:1a.2 */
++#undef ICH10_UHCI
+ };
+ 
+ static void uhci_register_types(void)
+diff --git a/hw/usb/hcd-uhci.h b/hw/usb/hcd-uhci.h
+index 6d26b94e9..710662f88 100644
+--- a/hw/usb/hcd-uhci.h
++++ b/hw/usb/hcd-uhci.h
+@@ -72,6 +72,7 @@ typedef struct UHCIState {
+     char *masterbus;
+     uint32_t firstport;
+     uint32_t maxframes;
++    char *acpi_name;    /* ACPI device name (acpi-build: "acpi-name"); default from UHCIInfo */
+ } UHCIState;
+ 
+ #define TYPE_UHCI "pci-uhci-usb"
+@@ -86,11 +87,18 @@ typedef struct UHCIInfo {
+     void       (*realize)(PCIDevice *dev, Error **errp);
+     bool       unplug;
+     bool       notuser; /* disallow user_creatable */
++    /* ICH10 (Mac Pro 5,1) presentation: subsystem, ACPI name, the _PRW GPE, and the USB_RES register at 0xC4 */
++    uint16_t   subsystem_vendor_id;
++    uint16_t   subsystem_id;
++    const char *acpi_name;
++    uint8_t    gpe;     /* 0: QEMU default 0x0e */
++    bool       usb_res;
+ } UHCIInfo;
+ 
+ void uhci_data_class_init(ObjectClass *klass, void *data);
+ void usb_uhci_common_realize(PCIDevice *dev, Error **errp);
+ 
++#define TYPE_ICH10_USB_UHCI(fn) "ich10-usb-uhci" #fn
+ #define TYPE_PIIX3_USB_UHCI "piix3-usb-uhci"
+ #define TYPE_PIIX4_USB_UHCI "piix4-usb-uhci"
+ #define TYPE_ICH9_USB_UHCI(fn) "ich9-usb-uhci" #fn
+-- 
+2.54.0
+

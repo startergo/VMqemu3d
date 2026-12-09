@@ -1,0 +1,358 @@
+From 33ff86246ab022f465a5eafef822b0bcc92f6dd0 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 18:19:40 -0500
+Subject: [PATCH] ati-evergreen: viewer refresh of CPU stores, buffer
+ textureSize, GS invocations, flat routed inputs
+
+- Viewer: guest CPU stores into the scanout grow the refresh rectangle
+  by the rows they touched (the case: Recovery's software cursor in the
+  2D framebuffer, which left stale trails in the window; visual check
+  of the trails pending).
+- GET_BUFFER_RESINFO (fetch op 0x0e) answers the element count of a
+  buffer resource, (SIZE + 1) / STRIDE from SQ_VTX_CONSTANT words 1-2:
+  textureSize of a samplerBuffer is GL-correct (65 for piglit's buffer).
+- Geometry shader invocations (VGT_GS_INSTANCE_CNT ENABLE / CNT) and
+  instanced GS draws: one GS pass item per primitive, invocation and
+  instance; gl_InvocationID in R1.w, the primitive and instance offsets
+  in the input addressing.
+- Routed interfaces (more than 16 parameters): flat inputs carry their
+  own per-input mask, so a flat input past the direct range no longer
+  refuses the draw.
+
+Mavericks piglit core list on MAV R: 4123 of 4130 rows equal to the
+real HD 5770; 6 fail -> pass (gs/tes-texturesize *samplerbuffer, where
+the real card fails and the GL answer is chosen), 0 pass -> fail.
+---
+ hw/display/ati-evergreen-metal.h  |  2 +-
+ hw/display/ati-evergreen-shader.c | 62 +++++++++++++++++--------
+ hw/display/ati-evergreen-shader.h |  3 ++
+ hw/display/ati-evergreen-stub.c   | 75 ++++++++++++++++++++++++++++---
+ 4 files changed, 116 insertions(+), 26 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index 165a4383b..454f7613b 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -246,7 +246,7 @@ typedef struct EgMetalDraw {
+     uint32_t tfp;
+     const void *kcg;                /* the GS's constant-buffer banks, 256 float4 each (buffer 1 of the GS pass) */
+     size_t kcg_len;
+-    uint32_t gsa[8];
++    uint32_t gsa[12];               /* [8] GS invocations, [9] primitives, [10] instances (gsa[4] = their product) */
+     const uint32_t *gsl;            /* streamout of a GS draw: the records' GSVS offsets in GL order (eg_metal_gs_records) */
+     uint32_t gsl_n;
+     int lines;                      /* 1: Metal line list (LINESTRIP segments, polygon mode line); 2: Metal points */
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index d8cc5220d..976b7ca97 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -890,6 +890,16 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         bp(c->o, "    }\n");
+         return;
+     }
++    if (op == 0x0e && c->stage == 0) {
++        /* GET_BUFFER_RESINFO (r600_isa.c 0x0e, FF_VTX: textureSize of a samplerBuffer, Mesa TXQ on a buffer) in a
++         * vertex / GS / DS slot: the element count in x.  The host derives it from the buffer resource's words
++         * into vtdim.x (the hardware's arithmetic, stub.c), the slot otherwise a RESINFO-only one */
++        k = tex_slot(c, res, samp, unnorm, 0);
++        bp(c->o, "    { float4 t = as_type<float4>(uint4(%s[%d].x, 0u, 0u, 0u));\n", dp, k);
++        dst_swizzle(c, dst, sel, "t");
++        bp(c->o, "    }\n");
++        return;
++    }
+     if (op == 0x0b || op == 0x0c) {
+         /* SET_GRADIENTS_H / SET_GRADIENTS_V (r600d.h:3741-3742): no destination — the src register's selected
+          * components become the H / V gradient the SAMPLE_G (0x14) / SAMPLE_C_G (0x1c) of the SAME TEX clause
+@@ -2080,6 +2090,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     Ctx c;
+     int v_ar = 0, p_ar = 0;             /* MOVA_INT / relative operands seen: only then is ar declared */
+     uint32_t flat = psb->flat;          /* an INPUT, not an output: the flat parameter slots (EgxBind.flat) */
++    uint32_t flat_in = psb->flat_in;    /* and per PS input (EgxBind.flat_in) */
+     uint32_t wind = vsb->wind;          /* and the polygon-mode winding gate (EgxBind.wind): both set by the host
+                                          * before the call and given back, not derived from the bytes */
+     uint32_t pdual = psb->dual;         /* and the dual-source output (EgxBind.dual), the same kind of input */
+@@ -2087,6 +2098,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     memset(vsb, 0, sizeof(*vsb));
+     memset(psb, 0, sizeof(*psb));
+     psb->flat = flat;
++    psb->flat_in = flat_in;
+     psb->dual = pdual;
+     vsb->wind = wind;
+     memset(&fsb, 0, sizeof(fsb));
+@@ -2227,7 +2239,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+             free(pbody.s);
+             return NULL;
+         }
+-        if (psb->flat) {        /* the flat mask is per VS export slot; the routed interface would need it per input */
++        if (psb->flat && !psb->flat_in) {   /* the routed interface takes the per-input mask (EgxBind.flat_in) */
+             snprintf(why, why_len, "flat inputs with %d vertex parameters", vsb->nparam);
+             free(vbody.s);
+             free(pbody.s);
+@@ -2270,7 +2282,11 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         bp(&o, "struct VI { float4 pos [[position]];");
+         for (int i = 0; i < npi; i++) {
+             if ((psb->pread >> i) & 1) {
+-                bp(&o, " float4 q%d [[user(p%d) EG_NP%d]];", i, i, i);
++                if ((psb->flat_in >> i) & 1) {
++                    bp(&o, " float4 q%d [[user(p%d), flat]];", i, i);
++                } else {
++                    bp(&o, " float4 q%d [[user(p%d) EG_NP%d]];", i, i, i);
++                }
+             }
+         }
+         bp(&o, "%s };\n", nolsd ? "" : " float lsd [[user(lsd), center_no_perspective]];");
+@@ -2504,7 +2520,9 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+                "  for (int i = 0; i < 128; i++) R[i] = 0.0f;\n"
+                "  VO o = {};\n"
+                "  uint eb = n * gsa[0].x;\n"
+-               "  R[0] = as_type<float4>(uint4(eg_ix(n, ix, va), 0u, 0u, 0u));\n"
++               "  /* n = instance x the draw's vertices + vertex (gsa[1].w the draw's vertices, gsa[2].z instances) */\n"
++               "  uint ev_ = n %% max(gsa[1].w, 1u), ei_ = n / max(gsa[1].w, 1u);\n"
++               "  R[0] = as_type<float4>(uint4(eg_ix(ev_, ix, va), ei_ / max(va.istep[0], 1u), ei_ / max(va.istep[1], 1u), ei_));\n"
+                "  {\n%s  }\n"
+                "  (void)o; (void)pv; (void)ps; (void)vb; (void)kc; (void)cf; (void)va; (void)pred; (void)stk; (void)sp;%s\n}\n",
+            e_ar ? " int ar = 0;" : "", ebody.s ? ebody.s : "", e_ar ? " (void)ar;" : "");
+@@ -2539,34 +2557,40 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+                "  uint st = 0u; bool pred = false; uint stk[32]; int sp = 0;%s\n"
+                "  for (int i = 0; i < 128; i++) R[i] = 0.0f;\n"
+                "  if (p >= gsa[1].x) return;\n"
++               "  /* slot p = (instance x primitives + primitive) x invocations + invocation (gsa[2]: invocations,\n"
++               "   * primitives, instances; VGT_GS_INSTANCE_CNT), each with its own GSVS item and raster-list slots */\n"
++               "  uint ni_ = max(gsa[2].x, 1u), npr = max(gsa[2].y, 1u), inv = p %% ni_, pr = (p / ni_) %% npr;\n"
++               "  uint vb0 = (p / (ni_ * npr)) * gsa[1].w;   /* the instance's first ES record */\n"
+                "  uint mv = gsa[0].w, ns = gsa[1].z == 2u ? mv * 3u : gsa[1].z == 1u ? mv * 2u : mv;\n"
+                "  for (uint i = 0u; i < ns; i++) gsx[p * ns + i] = 0xffffffffu;\n"
+-               "  uint c0 = p, c1 = p, c2 = p, c3 = p, c4 = p, c5 = p;\n"
++               "  uint c0 = pr, c1 = pr, c2 = pr, c3 = pr, c4 = pr, c5 = pr;\n"
+                "  switch (gsa[1].y) {                    /* the input primitive's vertices (draw positions) */\n"
+-               "  case 1u: c0 = 2u * p; c1 = c0 + 1u; break;                         /* line list */\n"
+-               "  case 2u: c0 = p; c1 = p + 1u; break;                               /* line strip */\n"
+-               "  case 3u: c0 = 3u * p; c1 = c0 + 1u; c2 = c0 + 2u; break;           /* triangle list */\n"
+-               "  case 4u: c0 = (p & 1u) ? p + 1u : p; c1 = (p & 1u) ? p : p + 1u; c2 = p + 2u; break;   /* strip */\n"
+-               "  case 5u: c0 = 0u; c1 = p + 1u; c2 = p + 2u; break;                 /* fan */\n"
+-               "  case 6u: c0 = 4u * p; c1 = c0 + 1u; c2 = c0 + 2u; c3 = c0 + 3u; break;   /* lines with adjacency */\n"
+-               "  case 7u: c0 = p; c1 = p + 1u; c2 = p + 2u; c3 = p + 3u; break;     /* line strip with adjacency */\n"
+-               "  case 8u: c0 = 6u * p; c1 = c0 + 1u; c2 = c0 + 2u; c3 = c0 + 3u; c4 = c0 + 4u; c5 = c0 + 5u; break;"
++               "  case 1u: c0 = 2u * pr; c1 = c0 + 1u; break;                         /* line list */\n"
++               "  case 2u: c0 = pr; c1 = pr + 1u; break;                               /* line strip */\n"
++               "  case 3u: c0 = 3u * pr; c1 = c0 + 1u; c2 = c0 + 2u; break;           /* triangle list */\n"
++               "  case 4u: c0 = (pr & 1u) ? pr + 1u : pr; c1 = (pr & 1u) ? pr : pr + 1u; c2 = pr + 2u; break;   /* strip */\n"
++               "  case 5u: c0 = 0u; c1 = pr + 1u; c2 = pr + 2u; break;                 /* fan */\n"
++               "  case 6u: c0 = 4u * pr; c1 = c0 + 1u; c2 = c0 + 2u; c3 = c0 + 3u; break;   /* lines with adjacency */\n"
++               "  case 7u: c0 = pr; c1 = pr + 1u; c2 = pr + 2u; c3 = pr + 3u; break;     /* line strip with adjacency */\n"
++               "  case 8u: c0 = 6u * pr; c1 = c0 + 1u; c2 = c0 + 2u; c3 = c0 + 3u; c4 = c0 + 4u; c5 = c0 + 5u; break;"
+                "   /* triangles with adjacency */\n"
+-               "  case 10u: c0 = p; c1 = (p + 1u) %% gsa[1].w; break;                /* line loop */\n"
+-               "  case 9u: {   /* triangle strip with adjacency: triangle p of n, in the order piglit\n"
++               "  case 10u: c0 = pr; c1 = (pr + 1u) %% gsa[1].w; break;                /* line loop */\n"
++               "  case 9u: {   /* triangle strip with adjacency: triangle pr of n, in the order piglit\n"
+                "              * glsl-1.50-geometry-primitive-types expects (12 vertices: 0 1 2 6 4 3 / 4 0 2 5 6 8 /\n"
+                "              * 4 2 6 10 8 7 / 8 4 6 9 10 11) */\n"
+-               "    uint b = 2u * p; bool last = p + 1u == gsa[1].x;\n"
+-               "    if ((p & 1u) == 0u) { c0 = b; c1 = p == 0u ? 1u : b - 2u; c2 = b + 2u; c3 = last ? b + 5u : b + 6u;"
++               "    uint b = 2u * pr; bool last = pr + 1u == npr;\n"
++               "    if ((pr & 1u) == 0u) { c0 = b; c1 = pr == 0u ? 1u : b - 2u; c2 = b + 2u; c3 = last ? b + 5u : b + 6u;"
+                " c4 = b + 4u; c5 = b + 3u; }\n"
+                "    else { c0 = b + 2u; c1 = b - 2u; c2 = b; c3 = b + 3u; c4 = b + 4u; c5 = last ? b + 5u : b + 6u; }\n"
+                "    break; }\n"
+                "  default: break;                                                    /* points */\n"
+                "  }\n"
+                "  uint ei = gsa[0].x;\n"
+-               "  /* input vertices 0..5 at R0.x, R0.y, R0.w, R1.x, R1.y, R1.z (Mesa r600_shader.c:58-66) */\n"
+-               "  R[0] = as_type<float4>(uint4(c0 * ei, c1 * ei, p, c2 * ei));\n"
+-               "  R[1] = as_type<float4>(uint4(c3 * ei, c4 * ei, c5 * ei, 0u));\n"
++               "  c0 += vb0; c1 += vb0; c2 += vb0; c3 += vb0; c4 += vb0; c5 += vb0;\n"
++               "  /* input vertices 0..5 at R0.x, R0.y, R0.w, R1.x, R1.y, R1.z, the primitive id (per instance) R0.z\n"
++               "   * (Mesa r600_shader.c:58-66), gl_InvocationID R1.w (Mesa sfn_shader_gs.cpp:129) */\n"
++               "  R[0] = as_type<float4>(uint4(c0 * ei, c1 * ei, pr, c2 * ei));\n"
++               "  R[1] = as_type<float4>(uint4(c3 * ei, c4 * ei, c5 * ei, inv));\n"
+                "  uint gb = p * gsa[0].y, nv = 0u, sv = 0u, nt = 0u;\n"
+                "  {\n%s  }\n"
+                "  (void)pv; (void)ps; (void)kc; (void)cf; (void)va; (void)pred; (void)stk; (void)sp; (void)gb; (void)nt;%s\n}\n",
+diff --git a/hw/display/ati-evergreen-shader.h b/hw/display/ati-evergreen-shader.h
+index 27255dd2c..f76ac766e 100644
+--- a/hw/display/ati-evergreen-shader.h
++++ b/hw/display/ati-evergreen-shader.h
+@@ -53,6 +53,9 @@ typedef struct EgxBind {
+                                      * INTERP_ZW src0 that reads it (0: not interpolated through one); the host
+                                      * tells perspective from linear (SPI_BARYC_CNTL) and declares the linear ones
+                                      * center_no_perspective (EG_NPn, ati-evergreen-metal.m) */
++    uint32_t flat_in;               /* PS only, an INPUT: bit i = PS input i flat (SPI_PS_INPUT_CNTL_i FLAT_SHADE, the
++                                     * same gate as flat): the routed interface (past EGX_MAX_INTERFACE) declares
++                                     * its per-input slots q_i with it */
+     uint32_t flat;                  /* PS only, an INPUT set by the host before egx_translate: bit j = parameter
+                                      * slot j interpolated flat (SPI_PS_INPUT_CNTL_n FLAT_SHADE [10] gated by
+                                      * SPI_INTERP_CONTROL_0 FLAT_SHADE_ENA [0] — both needed, Mesa
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 0cdf25ef7..e22075bec 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -1595,6 +1595,7 @@ typedef struct EgProgAt {
+     uint32_t rop;                   /* the logic-op variant the cached EgProg was translated with */
+     uint32_t lch;                   /* hash of the two stages' loop constants it was translated with */
+     uint32_t flat;                  /* and its flat-mask variant (EgxBIND.flat, the SPI FLAT_SHADE slots) */
++    uint32_t flat_in;               /* and per PS input (EgxBind.flat_in) */
+     uint32_t wind;                  /* and its polygon-mode winding-gate variant (EgxBIND.wind) */
+     uint32_t dual;                  /* and its dual-source variant (EgxBind.dual) */
+     uint32_t n[3];
+@@ -1774,11 +1775,31 @@ struct eg_scan_ctx {
+     uint64_t run, run_end;      /* the open widened run (VRAM offsets); UINT64_MAX: none */
+ };
+ 
++/* the viewer's refresh rectangle grows by the scanout rows a CPU store run [lo, lo + len) of VRAM touched (full
++ * width): without it a CPU-drawn screen (Recovery HD: no accelerator kext in its BaseSystem) reached the window only
++ * at the 500 ms full refresh, and the pointer's restored save-under lagged behind it as a trail */
++static void eg_scan_mark_scanout(AtiEgStub *s, uint64_t lo, uint64_t len)
++{
++    uint64_t fb = s->fb_off, end = fb + (uint64_t)s->fb_pitch * s->fb_h;
++    if (!s->fb_w || !s->fb_pitch || lo + len <= fb || lo >= end) {
++        return;
++    }
++    int32_t y0 = lo > fb ? (int32_t)((lo - fb) / s->fb_pitch) : 0;
++    int32_t y1 = (int32_t)MIN((uint64_t)s->fb_h, (MIN(lo + len, end) - fb + s->fb_pitch - 1) / s->fb_pitch);
++    if (s->scan_dirty[2] <= s->scan_dirty[0]) {
++        s->scan_dirty[0] = 0; s->scan_dirty[1] = y0; s->scan_dirty[2] = (int32_t)s->fb_w; s->scan_dirty[3] = y1;
++    } else {
++        s->scan_dirty[0] = 0; s->scan_dirty[1] = MIN(s->scan_dirty[1], y0);
++        s->scan_dirty[2] = (int32_t)s->fb_w; s->scan_dirty[3] = MAX(s->scan_dirty[3], y1);
++    }
++}
++
+ static void eg_scan_page_run(void *op, ram_addr_t start, ram_addr_t len)
+ {
+     struct eg_scan_ctx *c = op;
+     uint64_t lo = start - c->base, rlo, rhi;
+ 
++    eg_scan_mark_scanout(c->s, lo, len);
+     if (eg_cpuw) {
+         eg_cpuw_set(lo, len, true);
+     }
+@@ -3803,6 +3824,22 @@ static uint32_t eg_pwind(uint32_t sc, uint32_t prim, uint32_t lines, uint32_t fl
+     return 0;
+ }
+ 
++/* per PS input i (not routed to its VS export): the routed interface's flat inputs, EgxBind.flat_in */
++static uint32_t eg_flat_in_mask(AtiEgStub *s)
++{
++    uint32_t mask = 0;
++    if (!(CTX(0x286d4) & 1)) {
++        return 0;
++    }
++    for (int i = 0; i < EGX_MAX_PARAM; i++) {
++        uint32_t cntl = CTX(0x28644 + 4 * i);
++        if ((cntl & 0x400) && !(((cntl >> 17) & 1) && ((CTX(0x286d4) >> 1) & 1))) {
++            mask |= 1u << i;
++        }
++    }
++    return mask;
++}
++
+ static uint32_t eg_flat_mask(AtiEgStub *s)
+ {
+     uint32_t mask = 0;
+@@ -4131,7 +4168,7 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+     /* the flat parameter slots (SPI per-input FLAT_SHADE): keys the program variant below and the quad
+      * maps here — a flat quad's two Metal triangles must each END at the provoking corner 3, so the
+      * flat maps take the 1-3 diagonal (the plain maps keep 0-2: their smooth interpolation stays) */
+-    uint32_t flat = eg_flat_mask(s);
++    uint32_t flat = eg_flat_mask(s), flat_in = flat ? eg_flat_in_mask(s) : 0;
+     /* the provoking-vertex convention, the flat source vertex: PA_SU_SC_MODE_CNTL [19] PROVOKING_VTX_LAST
+      * (evergreend.h) is GL's default; GL_FIRST_VERTEX_CONVENTION clears it.  A POLYGON's provoking vertex is
+      * its FIRST vertex under both conventions (glean clipFlat's PolygonVerts marks PV 0; piglit
+@@ -4296,11 +4333,21 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         if (!nprim) {
+             return;
+         }
++        /* GS invocations: VGT_GS_INSTANCE_CNT 0x28b90 ENABLE [0], CNT [8:2] (Mesa evergreend.h; capture 2026-12-09
++         * gs-max-output: 0x81 = 32 invocations); and the draw's instances (NUM_INSTANCES): the GS pass runs once per
++         * (instance, primitive, invocation) in that order, the ES pass once per (instance, vertex) */
++        uint32_t gic = CTX(0x28b90), ninv = (gic & 1) ? MAX((gic >> 2) & 0x7f, 1u) : 1u;
++        uint32_t ginst = s->num_instances > 1 ? s->num_instances : 1;
+         md.gs = 1;
+-        md.gs_count = count;
+-        const uint32_t ga[8] = { CTX(0x28900), CTX(0x28904), CTX(0x2891c), mv, nprim, inkind, ok, count };
++        md.gs_count = count * ginst;
++        /* each invocation's GSVS region holds the vertices it may emit: Apple sizes SQ_GSVS_RING_ITEMSIZE below
++         * VGT_GS_MAX_VERT_OUT x SQ_GS_VERT_ITEMSIZE for large outputs (gs-max-output 2026-12-09: 0x2000 dwords for
++         * 1024 vertices of 0x24 — 227 fit; the real HD 5770 keeps 113), and GL's output limits allow them */
++        uint32_t gitem = MAX(CTX(0x28904), mv * CTX(0x2891c));
++        const uint32_t ga[12] = { CTX(0x28900), gitem, CTX(0x2891c), mv, nprim * ninv * ginst, inkind, ok, count,
++                                  ninv, nprim, ginst, 0 };
+         memcpy(md.gsa, ga, sizeof(ga));
+-        md.nverts = nprim * (ok == 2 ? mv * 3 : ok == 1 ? mv * 2 : mv);
++        md.nverts = nprim * ninv * ginst * (ok == 2 ? mv * 3 : ok == 1 ? mv * 2 : mv);
+         md.lines = ok == 2 ? 0 : ok == 1 ? 1 : 2;
+         md.va.prim[1] = 0;      /* (vmain's GS branch reads none of the plain draw's corner maps) */
+     }
+@@ -4421,7 +4468,7 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         pa = &s->pat[(h >> 32) % EG_PAT_N];
+     }
+     pg = NULL;
+-    if (!gsd && !tsd && pa->pg && pa->rop == (uint32_t)md.rop && pa->lch == lch && pa->flat == flat && pa->wind == pwind && pa->dual == pdual &&
++    if (!gsd && !tsd && pa->pg && pa->rop == (uint32_t)md.rop && pa->lch == lch && pa->flat == flat && pa->flat_in == flat_in && pa->wind == pwind && pa->dual == pdual &&
+         pa->vsa == vsa && pa->psa == psa && pa->fsa == fsa) {
+         const uint64_t at[3] = { vsa, fsa, psa };
+         uint8_t *cur[3] = { vs, fs, ps };
+@@ -4456,6 +4503,7 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+     }
+     if (flat) {     /* and on the flat parameter slots: same program bytes, distinct [[flat]] attributes */
+         key = eg_fnv((const uint8_t *)&flat, sizeof(flat), key);
++        key = eg_fnv((const uint8_t *)&flat_in, sizeof(flat_in), key);
+     }
+     if (pwind) {    /* and on the polygon-mode winding gate: same program bytes, a distinct vertex function */
+         key = eg_fnv((const uint8_t *)&pwind, sizeof(pwind), key);
+@@ -4491,6 +4539,7 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         pg = g_new0(EgProg, 1);
+         pg->key = key;
+         pg->psb.flat = flat;    /* the mask the MSL declares flat; EgxBind.flat, ati-evergreen-shader.h */
++        pg->psb.flat_in = flat_in;
+         pg->vsb.wind = pwind;   /* and the winding gate's MSL; EgxBind.wind */
+         pg->psb.dual = pdual;   /* and the dual-source output; EgxBind.dual */
+         const EgxGsIn gin = { es, gs, sizeof(es), sizeof(gs), tsd ? NULL : glc, tsd ? ((md.tfp & 3) == 2 ? 2 : 1) : 0 };
+@@ -4551,6 +4600,7 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         pa->rop = md.rop;
+         pa->lch = lch;
+         pa->flat = flat;
++        pa->flat_in = flat_in;
+         pa->wind = pwind;
+         pa->dual = pdual;
+         pa->pg = pg;
+@@ -5331,7 +5381,7 @@ have_programs:
+     /* instancing: the raster pass draws NUM_INSTANCES instances, vmain's [[instance_id]] is R0.w (the fetch
+      * shader's INSTANCE_DATA fetches index with it).  The paths that re-run or split the draw on their own do
+      * not carry the count: refused by name rather than drawing instance 0 alone */
+-    md.ninst = s->num_instances > 1 ? s->num_instances : 1;
++    md.ninst = md.gs ? 1 : s->num_instances > 1 ? s->num_instances : 1;   /* (a GS draw's instances are its passes') */
+     /* noperspective inputs: SPI_BARYC_CNTL (0x286e0) enables the barycentric pairs, which the hardware packs in the
+      * order persp sample [9:8], center [1:0], centroid [5:4], linear sample [25:24], center [17:16], centroid
+      * [21:20] — pair k at GPR k / 2, channels 2 (k % 2) (Mesa evergreen_state.c spi_baryc_enable_bit,
+@@ -6327,6 +6377,14 @@ have_programs:
+             md.vtdim[i][1] = (w[1] & 0x3fff) + 1;
+             md.vtdim[i][2] = ((w[1] >> 14) & 0x1fff) + 1;
+             md.vtdim[i][3] = 0x80000000u | (w[0] & 7);
++            if ((w[7] >> 30) == 3) {
++                /* a buffer resource (SQ_VTX_CONSTANT: WORD1 SIZE = bytes - 1, WORD2 [18:8] STRIDE): GET_BUFFER_RESINFO
++                 * answers the element count, vtdim.x: (SIZE + 1) / STRIDE */
++                uint32_t stride = (w[2] >> 8) & 0x7ff;
++                md.vtdim[i][0] = stride ? (w[1] + 1) / stride : 0;
++                md.vtdim[i][1] = md.vtdim[i][2] = 0;
++                md.vtdim[i][3] = 0;
++            }
+             continue;
+         }
+         /* a slot only LD reads (texelFetch; EgxBind.tex_sm clear) binds 1D / 2D / 1D_ARRAY / 2D_ARRAY resources of
+@@ -7569,6 +7627,11 @@ static void eg_gfx_update1(AtiEgStub *s)
+         int32_t u[4] = { 0, 0, (int32_t)w, (int32_t)h };
+         if (!s->rt_private_on) {
+             int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++#ifdef CONFIG_DARWIN
++            /* the guest's CPU stores into the scanout since the last scan (they also enter the write log, as
++             * every scan's do: eg_scan_page_run); the span alone, once per refresh */
++            eg_cpu_dirty_scan_span(s, a, a + (uint64_t)pitch * h);
++#endif
+             uint32_t cpos0 = ldl_le_p(&s->regs[0x69a8]), chot0 = ldl_le_p(&s->regs[0x69ac]);
+             int32_t cur[4] = { 0, 0, 0, 0 };
+             if (s->cursor_on && (ldl_le_p(&s->regs[0x6998]) & 1)) {
+-- 
+2.54.0
+

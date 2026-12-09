@@ -117,3 +117,7 @@
 0067-qemu-evergreen-tessellation.patch
 # 0068 2026-12-09: QEMU 1d5e0b48b: USB keyboard keeps held keys across a reset and reports them again (AppleOvmfPkg qemu-patches/0055) — Cmd-R from power-on reaches the firmware — applies after 0067
 0068-qemu-hid-keep-held-keys-across-reset.patch
+# 0069 2026-12-09: QEMU 33ff86246: ati-evergreen viewer refresh of CPU stores, buffer textureSize (GET_BUFFER_RESINFO), GS invocations and instances, flat routed inputs — piglit core 4123/4130 equal to the real HD 5770, 0 pass -> fail — applies after 0068
+0069-qemu-evergreen-viewer-refresh-buffer-size-gs-invocations.patch
+# 0070 2026-12-09: QEMU 5022d22b9: S3 sleep — ICH10 USB controllers as on a Mac Pro 5,1 with the DSDT's _PRW / _PSW / _DSM and EHCI PCI PM, HID wake, LPC PIRQ and USB state kept across the wake reset — Mavericks sleeps and wakes by key or mouse with USB intact — applies after 0069
+0070-qemu-s3-sleep-ich10-usb-wake.patch
