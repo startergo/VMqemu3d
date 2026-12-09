@@ -115,3 +115,5 @@
 0066-qemu-evergreen-noperspective-seamless-gs-texelfetch.patch
 # 0067 2026-12-09: QEMU 6b1ebea89: ati-evergreen tessellation — LS / HS passes, Metal tessellator, DS as post-tessellation vertex function — Mavericks piglit core 4129/4130 equal to the real HD 5770 — applies after 0066
 0067-qemu-evergreen-tessellation.patch
+# 0068 2026-12-09: QEMU 1d5e0b48b: USB keyboard keeps held keys across a reset and reports them again (AppleOvmfPkg qemu-patches/0055) — Cmd-R from power-on reaches the firmware — applies after 0067
+0068-qemu-hid-keep-held-keys-across-reset.patch
