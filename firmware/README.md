@@ -11,7 +11,7 @@ Apple binaries.
 | `OVMF_VARS-DEBUG.fd` | `b62e676c9317a32aaa9ee1d76268d8c55663bd6e` |
 
 Source: the `AppleOvmfPkg` submodule here (`firmware/AppleOvmfPkg`, github.com/startergo/AppleOvmfPkg at commit
-`0aeba89`), built with its `tools/build-ovmf.sh DEBUG` (md5 `0ed24d2a`). It adds what the HD 5870 Mac
+`de11990`), built with its `tools/build-ovmf.sh DEBUG` (md5 `0ed24d2a`). It adds what the HD 5870 Mac
 Edition ROM's UGA-only EFI driver needs: no 64-bit PCI window by default, so the card's 64-bit BARs stay below 4 GiB
 (fw_cfg `opt/ovmf/X-PciMmio64Mb` still opens one); Apple's DevicePathPropertyDatabase; GOP over UGA and a minimal
 AppleGraphicsPolicy; per-display `@N,<name>` properties. The card's framebuffer is handed to boot.efi and the kernel
