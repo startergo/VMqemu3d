@@ -7,11 +7,11 @@ Apple binaries.
 
 | File | sha1 |
 |---|---|
-| `OVMF_CODE-DEBUG.fd` | `37436f13d30320fba92d04279aafd2381a3b77b4` |
+| `OVMF_CODE-DEBUG.fd` | `2e35547d10e0c6f19c3ed1fc69ee49c2959d6619` |
 | `OVMF_VARS-DEBUG.fd` | `b62e676c9317a32aaa9ee1d76268d8c55663bd6e` |
 
 Source: the `AppleOvmfPkg` submodule here (`firmware/AppleOvmfPkg`, github.com/startergo/AppleOvmfPkg at commit
-`823f636`), built with its `tools/build-ovmf.sh DEBUG` (md5 `acf69ea3`). It adds what the HD 5870 Mac
+`0aeba89`), built with its `tools/build-ovmf.sh DEBUG` (md5 `0ed24d2a`). It adds what the HD 5870 Mac
 Edition ROM's UGA-only EFI driver needs: no 64-bit PCI window by default, so the card's 64-bit BARs stay below 4 GiB
 (fw_cfg `opt/ovmf/X-PciMmio64Mb` still opens one); Apple's DevicePathPropertyDatabase; GOP over UGA and a minimal
 AppleGraphicsPolicy; per-display `@N,<name>` properties. The card's framebuffer is handed to boot.efi and the kernel
@@ -25,7 +25,8 @@ the `slto_us` limit).
 Holding Cmd-R from power-on boots the Recovery HD. That needs the USB keyboard (`-device usb-kbd`, which the app
 uses) and QEMU patch 0068 (AppleOvmfPkg `qemu-patches/0055`): a keyboard reset no longer drops held keys, and they are
 reported again after the firmware re-initialises the keyboard. The keys reach the guest only while QEMU's window has
-grabbed the mouse, or when the app passes them through.
+grabbed the mouse, or when the app passes them through. `sudo nvram recovery-boot-mode=unused` in the guest gives one
+Recovery HD boot, as on a Mac: the firmware deletes the variable before boot.efi runs, so the next start is normal.
 
 To update: move the submodule to the new AppleOvmfPkg commit (`git -C firmware/AppleOvmfPkg checkout <commit>`, then
 `git add firmware/AppleOvmfPkg`), copy that commit's `OVMF_CODE-DEBUG.fd` and `OVMF_VARS-DEBUG.fd` (its CI run, or its
