@@ -8,7 +8,7 @@
 # (default Info.plist's). The app is signed ad hoc and contains no Apple software.
 set -eu
 cd "$(dirname "$0")/.."
-QEMU_PREFIX=${QEMU_PREFIX:-prefix-qemu-new}
+QEMU_PREFIX=${QEMU_PREFIX:-prefix-qemu}   # where scripts/build-qemu.sh installs
 ANGLE_LIB=${ANGLE_LIB:-prefix-angle/lib}
 FIRMWARE=${FIRMWARE:-firmware}
 APP=${APP:-build/VMqemu3d.app}
