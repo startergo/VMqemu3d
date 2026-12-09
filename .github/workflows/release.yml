@@ -172,5 +172,4 @@ jobs:
           name: logs
           path: |
             src/qemu-10.0.12-utm/build/meson-logs/
-            r5xx/build/*.log
           if-no-files-found: ignore

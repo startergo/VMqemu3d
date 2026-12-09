@@ -255,7 +255,7 @@ scripts/build-angle.sh                                   # ANGLE (Metal)        
 ANGLE_INC=$PWD/prefix-angle/include scripts/build-epoxy.sh   # libepoxy        -> prefix/
 scripts/build-virgl.sh                                   # virglrenderer          -> prefix/
 scripts/prepare-qemu.sh                                  # UTM's QEMU + patches/series -> src/qemu-10.0.12-utm
-QEMU_PREFIX=$PWD/prefix-qemu scripts/build-qemu.sh       # QEMU (and r5xx/'s library)  -> prefix-qemu/
+QEMU_PREFIX=$PWD/prefix-qemu scripts/build-qemu.sh       # QEMU                   -> prefix-qemu/
 scripts/build-tools.sh                                   # the Tools disk         -> build/VMqemu3d-Tools.img
 VGABIOS_MAC=Apple.HD5870.1024.100630.rom \
 QEMU_PREFIX=prefix-qemu ANGLE_LIB=prefix-angle/lib VERSION=0.1.0 scripts/build-product.sh --zip
@@ -291,7 +291,6 @@ if they are missing or the md5 differs.
 | `patches/`, `patches/series` | the QEMU patch set over UTM's QEMU 10.0.12 |
 | `firmware/` | the AppleOvmfPkg firmware the app boots with (see its README); its source is the `firmware/AppleOvmfPkg` submodule |
 | `scripts/` | building ANGLE, libepoxy, virglrenderer, QEMU, the Tools disk and the app |
-| `r5xx/` | the Optics draw library of the second emulated card (an X1600), part of the QEMU build |
 | `guest/agent/` | the source of the Tools agent (`product/tools/pt-agent` is its build for Mac OS X 10.6) |
 
 </details>
@@ -303,9 +302,10 @@ if they are missing or the md5 differs.
 
 - [QEMU](https://www.qemu.org), as [UTM](https://github.com/utmapp/UTM)'s QEMU 10.0.12 tree and UTM 5.0.8's patch,
   with this repository's patches on top (`patches/series`, `scripts/prepare-qemu.sh`).
-- [Ptolemy](https://github.com/dadanobel/ptolemy): its Optics draw library (`src/optics`, commit `fd196a0`) is the
-  draw decoder and Metal executor of both emulated cards (`r5xx/optics/NOTICE.md` lists what changed), and VMqemu3d
-  Tools is a port of its Tools agent (`guest/agent/`, patch 0018).
+- [Ptolemy](https://github.com/dadanobel/ptolemy): VMqemu3d Tools is a port of its Tools agent (`guest/agent/`,
+  patch 0018). Its Optics draw library (`src/optics`, commit `fd196a0`) was the draw decoder and Metal executor of
+  the X1600 reference device used during development (patch 0007; not part of the app), and its handling of guest
+  memory that the GPU owns informed the HD 5870's Metal path.
 - [AppleOvmfPkg](https://github.com/startergo/AppleOvmfPkg), built on edk2's OVMF and OpenCorePkg: the firmware
   (`firmware/`).
 - ANGLE (the display, OpenGL ES on Metal), libepoxy and virglrenderer, built by the release workflow and bundled.

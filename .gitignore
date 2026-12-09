@@ -9,7 +9,6 @@
 !/LICENSE
 !/patches/
 !/scripts/
-!/r5xx/
 !/product/
 !/guest/
 
@@ -30,11 +29,6 @@
 !/scripts/build-product.sh
 !/scripts/bundle-engine.py
 !/scripts/build-tools.sh
-
-# r5xx: the Optics library's sources and build script (not the probe copy, not its builds)
-/r5xx/*
-!/r5xx/build-lib.sh
-!/r5xx/optics/
 
 # guest: the source of the Tools agent (product/tools/pt-agent is its 10.6 build)
 /guest/*
