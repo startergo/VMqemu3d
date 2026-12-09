@@ -111,3 +111,5 @@
 0064-qemu-evergreen-params-scratch-gs-textures-basevertex.patch
 # 0065 2026-12-09: QEMU 3fc53a877: ati-evergreen instancing, D/S clear bookkeeping, GS transform feedback, GS adjacency / line-loop input, layered clears — Mavericks piglit core 4080/4130 equal to the real HD 5770 — applies after 0064
 0065-qemu-evergreen-instancing-gs-xfb-layered-clears.patch
+# 0066 2026-12-09: QEMU 0d465f03d: ati-evergreen noperspective inputs, seamless single-level cubes, typed vertex / GS texelFetch (1D, 2D, arrays, 3D, integer) — Mavericks piglit core 4101/4130 equal to the real HD 5770 — applies after 0065
+0066-qemu-evergreen-noperspective-seamless-gs-texelfetch.patch

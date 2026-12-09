@@ -1,0 +1,565 @@
+From 0d465f03d86d31767a90ad1d208e0272b60a71a0 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 08:23:49 -0500
+Subject: [PATCH] ati-evergreen: noperspective inputs, seamless cubes, typed
+ GS/VS texelFetch
+
+Following MGL's design (qualifiers kept on the raster stage, cubes as
+Metal cube textures, every stage's textures typed):
+- noperspective: each PS input's barycentric pair (INTERP src0) against
+  SPI_BARYC_CNTL's linear pairs; those interface slots are declared
+  center_no_perspective (EG_NPn, in the library key).
+- A single-level cube sampled with DISABLE_CUBE_WRAP clear binds as a
+  one-level texturecube (seamless filtering).
+- Vertex / GS slots read only by LD bind 1D, 2D, 1D / 2D array and 3D
+  resources, integer or float, as typed Metal textures (EG_VTn /
+  EG_VLDn); a 1D fetch takes its layer from z. Array levels are sized
+  for the layer count rounded up to a power of two; LINEAR_ALIGNED
+  levels are rows of 64-texel alignment; 3D levels per slice.
+
+Mavericks piglit core list on MAV R: 4101 of 4130 rows equal to the real
+HD 5770 (was 4080); 21 fail -> pass, 0 pass -> fail.
+---
+ hw/display/ati-evergreen-metal.h  |   7 ++
+ hw/display/ati-evergreen-metal.m  | 134 +++++++++++++++++++++++++++---
+ hw/display/ati-evergreen-shader.c |  71 +++++++++++++---
+ hw/display/ati-evergreen-shader.h |   7 ++
+ hw/display/ati-evergreen-stub.c   |  67 ++++++++++++++-
+ 5 files changed, 263 insertions(+), 23 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index dd2a4e6ae..1314830d5 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -56,6 +56,8 @@ typedef struct EgMetalSurface {
+     int cube;                       /* a cube map with nlev > 1: the host binds a texture2d_array (6 slices =
+                                      * faces, per-slice levels) instead of the stacked 2D view; the chain is
+                                      * egm_cube_mip_bytes' layout (measured, not derived from the 2D rule) */
++    int lin;                        /* WORD1 ARRAY_MODE 1 (LINEAR_ALIGNED; set for vertex / GS LD slots only): the mip
++                                     * levels are rows of align(width, 64 texels), unpadded in height (mip_levels) */
+     uint32_t tarr;                  /* a 1D/2D array texture with nlev > 1 (0: not): the host binds a
+                                      * texture2d_array (tarr slices = layers, per-slice levels) instead of the
+                                      * stacked 2D view; the chain is egm_arr_mip_bytes' layout (the cube's
+@@ -205,6 +207,9 @@ typedef struct EgMetalDraw {
+     uint32_t vsamp[EGX_MAX_TEX];
+     int vunnorm[EGX_MAX_TEX];
+     uint32_t vtsw[EGX_MAX_TEX][4];
++    uint8_t vkind[EGX_MAX_TEX];     /* vertex / GS slot read only by LD: 1 integer words, 2 1D array, 4 2D array, 8 1D,
++                                     * 16 3D (EgMetalSurface.tarr = the depth) —
++                                     * its EG_VTn / EG_VLDn and its texture2d_array binding (eg_metal_draw) */
+     uint32_t vtdim[EGX_MAX_TEX][4];
+     uint32_t osw[4];                /* colour output channel selection (component swap of the target) */
+     const void *cf;                 /* 512 float4: PS constants 0..255, VS 256..511 */
+@@ -222,6 +227,8 @@ typedef struct EgMetalDraw {
+     size_t pvb_len;
+     EgxVArgs pva;
+     uint32_t nverts;                /* Metal vertices */
++    uint32_t cseam;                 /* single-level cubes bound as a texturecube (seamless filtering) */
++    uint32_t npmask;                /* interface slots interpolated without perspective (EG_NPn defines) */
+     uint32_t ninst;                 /* NUM_INSTANCES (0 / 1: one); vmain's [[instance_id]] is R0.w */
+     /* a geometry-shader draw (VGT_GS_MODE, EgxGsIn): the ES pass over gs_count draw vertices and the GS pass over
+      * gsa[4] primitives run before the raster pass, which then draws the GS's list (nverts entries).  gsa is the
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index b3499b6d2..73908b58a 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -640,7 +640,17 @@ static uint32_t mip_levels(EgMetal *m, const EgMetalSurface *s, uint64_t *lo, ui
+ 
+     for (l = 1; l < nlev; l++) {
+         uint64_t sz;
+-        if (s->cube) {
++        if (s->lin) {
++            /* LINEAR_ALIGNED levels (1D and 1D-array textures): a row of align(w, 64) texels, h rows, a layer a
++             * slice — measured from piglit texelFetch gs sampler1D (65 wide, 16 B texels): level l + 3 was read at
++             * the 8-row-padded model's level l + 1, 1 KiB a level; the layer count rounded up like the tiled
++             * arrays' below */
++            uint32_t w = MAX(1u, s->lw >> l), h = MAX(1u, s->lh >> l);
++            uint32_t pw = (w + 63u) & ~63u;
++            lp[l] = pw * bpp;
++            sl[l] = (uint32_t)pw * h * bpp;
++            sz = (uint64_t)sl[l] * (s->tarr > 1 ? pow2_at_least(s->tarr, 1) : 1);
++        } else if (s->cube) {
+             lp[l] = egm_cube_mip_pitch(s->lw, l, (uint32_t)bpp);
+             sl[l] = egm_cube_mip_stride(s->lw, s->lh, l, (uint32_t)bpp);
+             sz = egm_cube_mip_block(s->lw, s->lh, l, (uint32_t)bpp);
+@@ -651,7 +661,10 @@ static uint32_t mip_levels(EgMetal *m, const EgMetalSurface *s, uint64_t *lo, ui
+             uint32_t pw = pow2_at_least(w, 8), ph = pow2_at_least(h, 8);
+             lp[l] = pw * bpp;
+             sl[l] = (uint32_t)pw * ph * bpp;
+-            sz = (uint64_t)sl[l] * s->tarr;
++            /* the level holds the layer count rounded up to a power of two (an inference from piglit texelFetch
++             * gs sampler2DArray, 65x32x5: levels 0 and 1 read right, level 2 on did not with 5 slices a level;
++             * 4-layer arrays — fbo-generatemipmap-array — are unchanged by it) */
++            sz = (uint64_t)sl[l] * pow2_at_least(s->tarr, 1);
+         } else {
+             uint32_t w = MAX(1u, s->lw >> l), h = MAX(1u, s->lh >> l);
+             /* the level's row is padded to at least 32 bytes as well as 8 texels: the 5_6_5 mip chain of
+@@ -827,6 +840,66 @@ static uint32_t mip_levels(EgMetal *m, const EgMetalSurface *s, uint64_t *lo, ui
+  * A CUBE is a MTLTextureTypeCube instead (slice = face, the same blits): the pixel shader then samples it
+  * through egt_cubec* with the reconstructed direction, so the face selection and the LOD (face-continuous —
+  * the driver's 2D chart coordinate jumps at a face edge) are Metal's own, not the chart's (s, t). */
++/* A 3D texture read by a vertex / GS texelFetch (EgMetalDraw.vkind 16): a MTLTextureType3D filled from VRAM — level 0's
++ * slices one under the other like the PS's vol path (s->h = depth x the padded slice rows), level l >= 1 at mip_off:
++ * the tiled 2D level layout per slice (pow2 >= 8 texels, rows pow2 >= 8), max(1, depth >> l) slices a level (an
++ * inference, piglit texelFetch gs sampler3D is the check).  Refilled per draw. */
++static id<MTLTexture> vol_mip_view(EgMetal *m, const EgMetalSurface *s, char *why, size_t n)
++{
++    MTLPixelFormat pf = fmt_of_surf(s);
++    NSUInteger bpp = bpp_of_pf(pf);
++    uint32_t nlev = MAX(1u, MIN(s->nlev, 15u)), d = MAX(s->tarr, 1u);
++
++    if (!bpp || s->host || s->gram || s->hostbuf || !s->lw || !s->lh || !s->h ||
++        s->off + (uint64_t)s->pitch * s->h > m->vram_size) {
++        snprintf(why, n, "3D texture %#" PRIx64 " fmt %d not copyable", s->off, s->fmt);
++        return nil;
++    }
++    MTLTextureDescriptor *td = [[[MTLTextureDescriptor alloc] init] autorelease];
++    td.textureType = MTLTextureType3D;
++    td.pixelFormat = pf;
++    td.width = s->lw;
++    td.height = s->lh;
++    td.depth = d;
++    td.mipmapLevelCount = nlev;
++    td.usage = MTLTextureUsageShaderRead;
++    td.storageMode = MTLStorageModePrivate;
++    id<MTLTexture> t = [m->dev newTextureWithDescriptor:td];
++    if (!t) {
++        snprintf(why, n, "3D texture %ux%ux%u x %u levels: newTexture failed", s->lw, s->lh, d, nlev);
++        return nil;
++    }
++    uint32_t fs = s->h / d * s->pitch;
++    id<MTLCommandBuffer> cb = cb_begin(m);
++    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
++    if (!atomic_load(&m->no_fence)) [be waitForFence:m->fence[m->nenc & 1]];
++    for (uint32_t z = 0; z < d; z++) {
++        [be copyFromBuffer:m->vram sourceOffset:s->off + (uint64_t)z * fs sourceBytesPerRow:s->pitch
++              sourceBytesPerImage:(NSUInteger)s->pitch * s->lh
++                    sourceSize:MTLSizeMake(MIN(s->w, s->lw), MIN(s->h / d, s->lh), 1)
++                        toTexture:t destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, z)];
++    }
++    uint64_t o = s->mip_off;
++    for (uint32_t l = 1; l < nlev; l++) {
++        uint32_t w = MAX(1u, s->lw >> l), h = MAX(1u, s->lh >> l), dl = MAX(1u, d >> l);
++        uint32_t pw = pow2_at_least(w, 8), ph = pow2_at_least(h, 8);
++        uint64_t sl = (uint64_t)pw * ph * bpp;
++        if (o + sl * dl > m->vram_size) {
++            break;
++        }
++        for (uint32_t z = 0; z < dl; z++) {
++            [be copyFromBuffer:m->vram sourceOffset:o + z * sl sourceBytesPerRow:pw * bpp
++                  sourceBytesPerImage:(NSUInteger)sl sourceSize:MTLSizeMake(w, h, 1)
++                            toTexture:t destinationSlice:0 destinationLevel:l destinationOrigin:MTLOriginMake(0, 0, z)];
++        }
++        o += sl * dl;
++    }
++    if (!atomic_load(&m->no_fence)) [be updateFence:m->fence[~m->nenc & 1]];
++    [be endEncoding];
++    cb_end(m, cb);
++    return t;       /* +1 like view() */
++}
++
+ static id<MTLTexture> slice_mip_view(EgMetal *m, const EgMetalSurface *s, uint32_t ns, char *why, size_t n)
+ {
+     MTLPixelFormat pf = fmt_of_surf(s);
+@@ -842,7 +915,7 @@ static uint32_t mip_levels(EgMetal *m, const EgMetalSurface *s, uint64_t *lo, ui
+     }
+     uint32_t l, f;
+     nlev = mip_levels(m, s, lo, lp, sl);
+-    if (nlev < 2) {
++    if (nlev < 2 && s->nlev > 1) {   /* (a one-level cube: the seamless texturecube, EgMetalDraw.cseam) */
+         snprintf(why, n, "mip levels of %#" PRIx64 " outside VRAM", s->off);
+         return nil;
+     }
+@@ -1860,7 +1933,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         for (int i = 0; i < d->ntex; i++) {
+             imask |= egm_is_int(d->tex[i].fmt) ? 2u << i : 0;
+             imask |= d->cube[i] ? 0x10000u << i : 0;    /* (cube maps: their own EG_SMPn, below) */
+-            imask |= d->cube[i] && d->tex[i].nlev > 1 ? 0x100000000ull << i : 0;   /* (a cube with its mip
++            imask |= d->cube[i] && (d->tex[i].nlev > 1 || ((d->cseam >> i) & 1)) ? 0x100000000ull << i : 0;   /* (a cube with its mip
+                                       levels: a texturecube, its own EG_SMPn below — the library must not
+                                       be shared with the same program sampling the cube at level 0 only) */
+             imask |= d->tarr[i] && d->tex[i].nlev > 1 ? 0x200000000ull << i : 0;   /* (an array with its mip
+@@ -1897,13 +1970,40 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                 return -1;
+             }
+         }
+-        const uint64_t lkb[6] = { 2, d->key, imask, volk, 0, 0 };
+-        NSString *lk = kstr(lkb, ^{ return [NSString stringWithFormat:@"%llx/%llx/%llx", (unsigned long long)d->key,
++        uint64_t vkk = 0;      /* the vertex / GS slots' kinds (EG_VTn), 5 bits a slot */
++        for (int i = 0; i < d->nvtex && i < 12; i++) {
++            vkk |= (uint64_t)(d->vkind[i] & 31) << (5 * i);
++        }
++        const uint64_t lkb[6] = { 2, d->key, imask, volk, d->npmask, vkk };
++        NSString *lk = kstr(lkb, ^{ return [NSString stringWithFormat:@"%llx/%llx/%llx/%x/%llx", (unsigned long long)d->key,
+                                                                     (unsigned long long)imask,
+-                                                                       (unsigned long long)volk]; });
++                                                                       (unsigned long long)volk, d->npmask,
++                                                                       (unsigned long long)vkk]; });
+         id<MTLLibrary> lib = d->key ? [m->libs objectForKey:lk] : nil;
+         if (!lib) {
+             NSMutableString *src = [NSMutableString string];
++            for (int i = 0; i < d->nvtex; i++) {   /* typed vertex / GS slots read by LD (EgMetalDraw.vkind) */
++                uint8_t k = d->vkind[i];
++                if (!k) {
++                    continue;
++                }
++                const char *ty = (k & 16) ? ((k & 1) ? "texture3d<uint>" : "texture3d<float>")
++                               : (k & 6) ? ((k & 1) ? "texture2d_array<uint>" : "texture2d_array<float>")
++                                         : (k & 1) ? "texture2d<uint>" : "texture2d<float>";
++                /* the LD source of a 1D (array) fetch repeats x in y and has the layer in z (captured 2026-12-09,
++                 * piglit texelFetch gs sampler1DArray: SRC_SEL x x y w of R1 with the layer in R1.y): y is not read */
++                const char *ld = (k & 16) ? ((k & 1) ? "egv_ld3u(t, x, y, z, l)" : "egv_ld3(t, x, y, z, l)")
++                               : (k & 2) ? ((k & 1) ? "egv_ldau(t, x, 0, z, l)" : "egv_lda(t, x, 0, z, l)")
++                               : (k & 4) ? ((k & 1) ? "egv_ldau(t, x, y, z, l)" : "egv_lda(t, x, y, z, l)")
++                               : (k & 8) ? ((k & 1) ? "egv_ld2u(t, x, 0, l)" : "egv_ld2(t, x, 0, l)")
++                                         : "egv_ld2u(t, x, y, l)";
++                [src appendFormat:@"#define EG_VT%d %s\n#define EG_VLD%d(t, x, y, z, l) %s\n", i, ty, i, ld];
++            }
++            for (int i = 0; i < 32; i++) {    /* noperspective parameter slots (EgMetalDraw.npmask) */
++                if ((d->npmask >> i) & 1) {
++                    [src appendFormat:@"#define EG_NP%d , center_no_perspective\n", i];
++                }
++            }
+             if (imask & 1) {
+                 [src appendString:@"#define EG_OUT uint4\n#define EG_RET(v) as_type<uint4>(v)\n"];
+             }
+@@ -2090,13 +2190,13 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         bool mreuse[EGX_MAX_TEX] = { false }, vmreuse[EGX_MAX_TEX] = { false };
+         for (int i = 0; i < d->ntex; i++) {
+             mreuse[i] = mip_reusable(m, &d->tex[i]) != nil;
+-            if (d->tex[i].nlev > 1 && !mreuse[i]) {
++            if ((d->tex[i].nlev > 1 || ((d->cseam >> i) & 1)) && !mreuse[i]) {
+                 join = false;
+             }
+         }
+         for (int i = 0; i < d->nvtex; i++) {
+             vmreuse[i] = mip_reusable(m, &d->vtex[i]) != nil;
+-            if (d->vtex[i].nlev > 1 && !vmreuse[i]) {
++            if ((d->vtex[i].nlev > 1 || (d->vkind[i] & 22)) && !vmreuse[i]) {
+                 join = false;               /* a vertex texture's mip chain is filled outside the pass too */
+             }
+         }
+@@ -2170,7 +2270,19 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         }
+         for (int i = 0; i < d->nvtex; i++) {
+             int nl = 1;
+-            if (d->vtex[i].nlev > 1) {          /* the chain: a VS SAMPLE_L reads base + its operand
++            if (d->vkind[i] & 16) {            /* a 3D texture read by LD: a texture3d */
++                vtex[i] = vol_mip_view(m, &d->vtex[i], why, why_len);
++                if (!vtex[i]) {
++                    goto out;
++                }
++                nl = (int)vtex[i].mipmapLevelCount;
++            } else if (d->vkind[i] & 6) {             /* a 1D / 2D array read by LD: a texture2d_array, levels and all */
++                vtex[i] = slice_mip_view(m, &d->vtex[i], MAX(d->vtex[i].tarr, 1u), why, why_len);
++                if (!vtex[i]) {
++                    goto out;
++                }
++                nl = (int)vtex[i].mipmapLevelCount;
++            } else if (d->vtex[i].nlev > 1) {          /* the chain: a VS SAMPLE_L reads base + its operand
+                                                   * (ati-evergreen-stub.c, the vertex texture mip words) */
+                 char mwhy[160];
+                 vtex[i] = mip_view(m, &d->vtex[i], mwhy, sizeof(mwhy));
+@@ -2195,7 +2307,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                 if (!tex[i]) {
+                     goto out;
+                 }
+-            } else if (d->tex[i].nlev > 1) {
++            } else if (d->tex[i].nlev > 1 || ((d->cseam >> i) & 1)) {
+                 char mwhy[160];
+                 tex[i] = mip_view(m, &d->tex[i], mwhy, sizeof(mwhy));
+                 nl = tex[i] ? (int)tex[i].mipmapLevelCount : 1;
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 846803b85..723de2e7c 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -473,6 +473,11 @@ static void alu_clause(Ctx *c, uint32_t addr, uint32_t count, const int kb[2], c
+                 /* the instruction names the parameter's .x; each slot returns its own component (the XY pair
+                  * in slots x/y, ZW in z/w), as the compositing shaders' INTERP_XY / INTERP_ZW groups show */
+                 src_expr(c, b, sizeof(b), (g0[i] >> 13) & 0x1ff, sl, 0, 0, 0, lit, kb, ka);
++                /* src0 is the barycentric pair (i at chan + 1, j at chan: Mesa sfn_shader_fs.cpp:732-736) */
++                uint32_t s0 = g0[i] & 0x1ff, s1 = (g0[i] >> 13) & 0x1ff;
++                if (s0 < 64 && s1 >= 448 && s1 < 448 + EGX_MAX_PARAM && !c->bind->pij[s1 - 448]) {
++                    c->bind->pij[s1 - 448] = (uint8_t)(1 + s0 * 2 + (((g0[i] >> 10) & 3) >> 1));
++                }
+             }
+             if (!strcmp(op->name, "CUBE")) {
+                 /* CUBE (r600_isa.c 0xc0 on Evergreen): the four slots take src0 = v.zzxy, src1 = v.yxzz of the
+@@ -788,11 +793,10 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         }
+         k = tex_slot(c, res, samp, unnorm, 0);
+         c->bind->tex_rd |= 1u << k;
+-        bp(c->o, "    { int2 tc_ = int2(%s, %s); int lv_ = %s;\n"
+-               "      bool in_ = lv_ >= 0 && uint(lv_) < %s%d.get_num_mip_levels() && tc_.x >= 0 && tc_.y >= 0 &&"
+-               " uint(tc_.x) < %s%d.get_width(uint(lv_)) && uint(tc_.y) < %s%d.get_height(uint(lv_));\n"
+-               "      float4 t = tsw4(in_ ? %s%d.read(uint2(tc_), uint(lv_)) : float4(0.0f), %s[%d]);\n",
+-           cs[0], cs[1], cs[3], tp, k, tp, k, tp, k, tp, k, wp, k);
++        /* EG_VLDn: the slot's read for its kind (the host defines EG_VTn / EG_VLDn for array and integer
++         * resources — the MGL way, every stage's texture a typed Metal texture); default texture2d<float> */
++        bp(c->o, "    { float4 t = tsw4(EG_VLD%d(%s%d, %s, %s, %s, %s), %s[%d]);\n",
++           k, tp, k, cs[0], cs[1], cs[2], cs[3], wp, k);
+         dst_swizzle(c, dst, sel, "t");
+         bp(c->o, "    }\n");
+         return;
+@@ -895,6 +899,7 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+     }
+     k = tex_slot(c, res, samp, unnorm, c->stage == 2 && (op == 0x18 || op == 0x1a || op == 0x1c));
+     c->bind->tex_rd |= 1u << k;
++    c->bind->tex_sm |= 1u << k;
+     /* the level of detail (r600_isa.c opcodes): SAMPLE implicit (pixel shader; derivatives), SAMPLE_L the level in
+      * the coordinate's W select, SAMPLE_LB implicit plus a bias in W, SAMPLE_LZ level 0, SAMPLE_C_LB implicit plus
+      * the W-select bias beside its Z-select reference (r600d.h:3756); a vertex shader has no derivatives, so
+@@ -1983,7 +1988,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     Buf o = { 0 }, vbody = { 0 }, pbody = { 0 }, ebody = { 0 }, gbody = { 0 };
+     int e_ar = 0, g_ar = 0;
+     int e_nkc = 0, e_kc_bank[EGX_MAX_KC];
+-    uint32_t g_tex_rd = 0;
++    uint32_t g_tex_rd = 0, g_tex_sm = 0;
+     int g_ntex = 0, g_tex_res[EGX_MAX_TEX], g_tex_samp[EGX_MAX_TEX], g_tex_unnorm[EGX_MAX_TEX], g_tex_cmp[EGX_MAX_TEX];
+     EgxBind fsb;
+     Ctx c;
+@@ -2033,6 +2038,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         memcpy(vsb->gs_kc_bank, gsb.kc_bank, sizeof(gsb.kc_bank));
+         g_ntex = gsb.ntex;
+         g_tex_rd = gsb.tex_rd;
++        g_tex_sm = gsb.tex_sm;
+         memcpy(g_tex_res, gsb.tex_res, sizeof(g_tex_res));
+         memcpy(g_tex_samp, gsb.tex_samp, sizeof(g_tex_samp));
+         memcpy(g_tex_unnorm, gsb.tex_unnorm, sizeof(g_tex_unnorm));
+@@ -2060,6 +2066,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         } else {           /* the GS's textures take the vertex-texture slots (above) */
+             vsb->ntex = g_ntex;
+             vsb->tex_rd = g_tex_rd;
++            vsb->tex_sm = g_tex_sm;
+             memcpy(vsb->tex_res, g_tex_res, sizeof(g_tex_res));
+             memcpy(vsb->tex_samp, g_tex_samp, sizeof(g_tex_samp));
+             memcpy(vsb->tex_unnorm, g_tex_unnorm, sizeof(g_tex_unnorm));
+@@ -2137,6 +2144,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         }
+         npi = psb->nparam > 1 ? psb->nparam : 1;    /* the inputs up to the last one read; only the read ones (pread) cross */
+         nolsd = __builtin_popcount(psb->pread) > EGX_MAX_ROUTED;
++        psb->routed = 1;
+         psb->nopc = nolsd;
+     }
+     bp(&o, "%s", PRELUDE);
+@@ -2152,6 +2160,10 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+            " uint vbs[8]; uint vbf[8]; uint pmap[8]; uint idx[4]; uint pos[4]; float4 ucp[6]; uint4 ucpena;"
+            " float4 psize; uint4 lstip; uint pvfirst; uint istep[2];%s };\n", ptail);
+     bp(&o, "%s", PRELUDE2);
++    /* the interpolation of each parameter slot: perspective unless the host defines EG_NPn (noperspective) */
++    for (int i = 0; i < (np > npi ? np : npi); i++) {
++        bp(&o, "#ifndef EG_NP%d\n#define EG_NP%d\n#endif\n", i, i);
++    }
+     if (remap) {        /* VO is egvs's own result; VI is the fragment stage's input */
+         bp(&o, "struct VO { float4 pos;");
+         for (int i = 0; i < np; i++) {
+@@ -2167,7 +2179,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         bp(&o, "struct VI { float4 pos [[position]];");
+         for (int i = 0; i < npi; i++) {
+             if ((psb->pread >> i) & 1) {
+-                bp(&o, " float4 q%d [[user(p%d)]];", i, i);
++                bp(&o, " float4 q%d [[user(p%d) EG_NP%d]];", i, i, i);
+             }
+         }
+         bp(&o, "%s };\n", nolsd ? "" : " float lsd [[user(lsd), center_no_perspective]];");
+@@ -2177,7 +2189,12 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         /* SPI_PS_INPUT_CNTL FLAT_SHADE: the attribute interpolates flat.  Metal takes a [[flat]] input from the
+          * FIRST vertex of the triangle (measured, tests/flatshade/provoking.m), GL from the LAST, so a flat
+          * translation also rotates vmain's Metal triangles below — their last corner moves to position 0. */
+-        bp(&o, " float4 p%d [[user(p%d)%s]];", i, i, (psb->flat >> i) & 1 ? ", flat" : "");
++        /* EG_NPi: ", center_no_perspective" when the host finds export slot i read through a linear pair */
++        if ((psb->flat >> i) & 1) {
++            bp(&o, " float4 p%d [[user(p%d), flat]];", i, i);
++        } else {
++            bp(&o, " float4 p%d [[user(p%d) EG_NP%d]];", i, i, i);
++        }
+     }
+     bp(&o, " float lsd [[user(lsd), center_no_perspective]]; float vpsz [[user(vpsz), flat]];");
+     for (int i = 0; i < 3; i++) {
+@@ -2209,6 +2226,38 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     /* where vmain puts the line-stipple distance: VOC.lsd, or a local the routed 31-input interface drops */
+     const char *lsdv = nolsd ? "lsd_" : "r.lsd";
+     /* vertex-shader textures: parameters of egvs, arguments of vmain (texture/sampler i, buffers 5 vtsw, 6 vtdim) */
++    /* vertex / GS texel fetch (LD) by kind: 2D float (default), 2D integer (the raw words), 1D / 2D arrays —
++     * out-of-range texel or level reads 0, as before */
++    if (vsb->ntex) {
++        bp(&o, "static float4 egv_ld2(texture2d<float> t, int x, int y, int l) {\n"
++               "  if (l < 0 || uint(l) >= t.get_num_mip_levels() || x < 0 || y < 0 || uint(x) >= t.get_width(uint(l)) ||"
++               " uint(y) >= t.get_height(uint(l))) return 0.0f;\n"
++               "  return t.read(uint2(x, y), uint(l)); }\n"
++               "static float4 egv_ld2u(texture2d<uint> t, int x, int y, int l) {\n"
++               "  if (l < 0 || uint(l) >= t.get_num_mip_levels() || x < 0 || y < 0 || uint(x) >= t.get_width(uint(l)) ||"
++               " uint(y) >= t.get_height(uint(l))) return 0.0f;\n"
++               "  return as_type<float4>(t.read(uint2(x, y), uint(l))); }\n"
++               "static float4 egv_lda(texture2d_array<float> t, int x, int y, int a, int l) {\n"
++               "  if (l < 0 || uint(l) >= t.get_num_mip_levels() || x < 0 || y < 0 || a < 0 || uint(x) >= t.get_width(uint(l)) ||"
++               " uint(y) >= t.get_height(uint(l)) || uint(a) >= t.get_array_size()) return 0.0f;\n"
++               "  return t.read(uint2(x, y), uint(a), uint(l)); }\n"
++               "static float4 egv_ld3(texture3d<float> t, int x, int y, int z, int l) {\n"
++               "  if (l < 0 || uint(l) >= t.get_num_mip_levels() || x < 0 || y < 0 || z < 0 || uint(x) >= t.get_width(uint(l)) ||"
++               " uint(y) >= t.get_height(uint(l)) || uint(z) >= t.get_depth(uint(l))) return 0.0f;\n"
++               "  return t.read(uint3(x, y, z), uint(l)); }\n"
++               "static float4 egv_ld3u(texture3d<uint> t, int x, int y, int z, int l) {\n"
++               "  if (l < 0 || uint(l) >= t.get_num_mip_levels() || x < 0 || y < 0 || z < 0 || uint(x) >= t.get_width(uint(l)) ||"
++               " uint(y) >= t.get_height(uint(l)) || uint(z) >= t.get_depth(uint(l))) return 0.0f;\n"
++               "  return as_type<float4>(t.read(uint3(x, y, z), uint(l))); }\n"
++               "static float4 egv_ldau(texture2d_array<uint> t, int x, int y, int a, int l) {\n"
++               "  if (l < 0 || uint(l) >= t.get_num_mip_levels() || x < 0 || y < 0 || a < 0 || uint(x) >= t.get_width(uint(l)) ||"
++               " uint(y) >= t.get_height(uint(l)) || uint(a) >= t.get_array_size()) return 0.0f;\n"
++               "  return as_type<float4>(t.read(uint2(x, y), uint(a), uint(l))); }\n");
++        for (int i = 0; i < vsb->ntex; i++) {
++            bp(&o, "#ifndef EG_VT%d\n#define EG_VT%d texture2d<float>\n#define EG_VLD%d(t, x, y, z, l) egv_ld2(t, x, y, l)\n#endif\n",
++               i, i, i);
++        }
++    }
+     Buf vp = { 0 }, va_ = { 0 }, ve = { 0 };
+     /* iid_: the instance (NUM_INSTANCES).  The vertex shader starts with R0 = (vertex, instance / STEP_RATE_0,
+      * instance / STEP_RATE_1, instance): the fetch shader's INSTANCE_DATA fetches index with R0.w for divisor 1
+@@ -2223,9 +2272,9 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         bp(&ve, ", device const uint *gsvs [[buffer(10)]]");
+     }
+     for (int i = 0; i < vsb->ntex; i++) {
+-        bp(&vp, ", texture2d<float> vt%d, sampler vsm%d", i, i);
++        bp(&vp, ", EG_VT%d vt%d, sampler vsm%d", i, i, i);
+         bp(&va_, ", vt%d, vsm%d", i, i);
+-        bp(&ve, ", texture2d<float> vt%d [[texture(%d)]], sampler vsm%d [[sampler(%d)]]", i, i, i, i);
++        bp(&ve, ", EG_VT%d vt%d [[texture(%d)]], sampler vsm%d [[sampler(%d)]]", i, i, i, i, i);
+     }
+     bp(&o, "static VO egvs(uint vid, constant float4 *cf, constant float4 *kc, constant uchar *vb,"
+            " constant EgxVArgs &va%s) {\n"
+@@ -2296,7 +2345,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         Buf gve = { 0 };    /* the GS's textures: the vertex-texture slots (see tex_fetch) */
+         bp(&gve, ", constant uint4 *vtsw [[buffer(5)]], constant uint4 *vtdim [[buffer(6)]]");
+         for (int i = 0; i < vsb->ntex; i++) {
+-            bp(&gve, ", texture2d<float> vt%d [[texture(%d)]], sampler vsm%d [[sampler(%d)]]", i, i, i, i);
++            bp(&gve, ", EG_VT%d vt%d [[texture(%d)]], sampler vsm%d [[sampler(%d)]]", i, i, i, i, i);
+         }
+         /* the ES pass: one invocation per draw vertex n (draw order, through the index buffer like the streamout
+          * pass), its record at n x SQ_ESGS_RING_ITEMSIZE dwords of buffer 7 */
+diff --git a/hw/display/ati-evergreen-shader.h b/hw/display/ati-evergreen-shader.h
+index 55e167b9c..8a17196a9 100644
+--- a/hw/display/ati-evergreen-shader.h
++++ b/hw/display/ati-evergreen-shader.h
+@@ -38,6 +38,8 @@ typedef struct EgxBind {
+     int tex_samp[EGX_MAX_TEX];      /* sampler id bound at sampler(i) */
+     int tex_unnorm[EGX_MAX_TEX];    /* the instruction uses unnormalised coordinates */
+     uint32_t tex_rd;                /* slots a SAMPLE / LD reads; the rest only answer GET_TEXTURE_RESINFO */
++    uint32_t tex_sm;                /* slots a SAMPLE reads (the rest of tex_rd only LD: a vertex / GS slot of any
++                                     * dimension and number format binds there, EG_VTn / EG_VLDn) */
+     int tex_cmp[EGX_MAX_TEX];       /* the slot is sampled by SAMPLE_C (a depth compare; PS only: one Metal
+                                      * slot is one texture + one sampler, so a slot cannot mix the two) */
+     int nkc;
+@@ -46,6 +48,11 @@ typedef struct EgxBind {
+     int vb_id[EGX_MAX_VB];          /* fetch-shader buffer ids used (resource 992 + id) */
+     int nparam;                     /* VS: parameters exported; PS: parameters read */
+     uint32_t pread;                 /* PS: bit i = input i read (the routed interface carries only these) */
++    int routed;                     /* PS: the pair's interface is routed (VI.q_i per PS input, egx_translate) */
++    uint8_t pij[32];                /* PS: input i's barycentric pair, 1 + GPR x 2 + (chan >> 1) of the INTERP_XY /
++                                     * INTERP_ZW src0 that reads it (0: not interpolated through one); the host
++                                     * tells perspective from linear (SPI_BARYC_CNTL) and declares the linear ones
++                                     * center_no_perspective (EG_NPn, ati-evergreen-metal.m) */
+     uint32_t flat;                  /* PS only, an INPUT set by the host before egx_translate: bit j = parameter
+                                      * slot j interpolated flat (SPI_PS_INPUT_CNTL_n FLAT_SHADE [10] gated by
+                                      * SPI_INTERP_CONTROL_0 FLAT_SHADE_ENA [0] — both needed, Mesa
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index a1da0c380..d797fa5b7 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -5282,6 +5282,32 @@ have_programs:
+      * shader's INSTANCE_DATA fetches index with it).  The paths that re-run or split the draw on their own do
+      * not carry the count: refused by name rather than drawing instance 0 alone */
+     md.ninst = s->num_instances > 1 ? s->num_instances : 1;
++    /* noperspective inputs: SPI_BARYC_CNTL (0x286e0) enables the barycentric pairs, which the hardware packs in the
++     * order persp sample [9:8], center [1:0], centroid [5:4], linear sample [25:24], center [17:16], centroid
++     * [21:20] — pair k at GPR k / 2, channels 2 (k % 2) (Mesa evergreen_state.c spi_baryc_enable_bit,
++     * sfn_shader_fs.cpp:727-741).  A PS input read through a linear pair (EgxBind.pij) has its slot — the VS export
++     * pmap names, or the input itself on a routed interface — declared center_no_perspective */
++    {
++        static const uint8_t bsh[6] = { 8, 0, 4, 24, 16, 20 };
++        uint32_t baryc = CTX(0x286e0), linp = 0, k = 0, npm = 0;
++        for (int b = 0; b < 6; b++) {
++            if ((baryc >> bsh[b]) & 3) {
++                linp |= (b >= 3 ? 1u : 0u) << k;
++                k++;
++            }
++        }
++        for (int j = 0; j < EGX_MAX_PARAM && linp; j++) {
++            uint32_t pj = pg->psb.pij[j];
++            if (!((pg->psb.pread >> j) & 1) || !pj || pj > 32 || !((linp >> (pj - 1)) & 1)) {
++                continue;
++            }
++            uint32_t slot = pg->psb.routed ? (uint32_t)j : (j < 8 ? md.pva.pmap[j] : md.pva.pmap2[j - 8]);
++            if (slot < 32) {
++                npm |= 1u << slot;
++            }
++        }
++        md.npmask = npm;
++    }
+     md.va.istep[0] = CTX(0x28aa0);      /* VGT_INSTANCE_STEP_RATE_0 / _1 (Mesa evergreend.h) */
+     md.va.istep[1] = CTX(0x28aa4);
+     if (md.ninst > 1 && (md.gs || (pg->vsb.nso && (CTX(0x28b94) & 0xf)) ||
+@@ -6163,6 +6189,20 @@ have_programs:
+                 eg_grade_in(s, 'm', (uint64_t)w[3] << 8, ml);
+             }
+         }
++        /* a single-level cube sampled seamlessly (SQ_TEX_SAMPLER_WORD2 DISABLE_CUBE_WRAP [29] clear, Mesa
++         * evergreen_state.c:621 sets it for !seamless_cube_map): bound as a Metal texturecube of one level, which
++         * filters across the face edges — MGL's route for every cube (its renderer never reads
++         * GL_TEXTURE_CUBE_MAP_SEAMLESS).  The face-chart sampling of the stacked 2D view stays for the
++         * non-seamless state.  piglit arb_seamless_cubemap: (80,20) expected 0.5 0 0.5, observed 0 0 1 */
++        if (cube && md.tex[i].nlev < 2 && !md.tcmp[i] && !md.tex[i].host && !md.tex[i].gram && !md.tex[i].hostbuf &&
++            !((s->st[5][pg->psb.tex_samp[i] * 3 + 2] >> 29) & 1)) {
++            md.tex[i].nlev = 1;
++            md.tex[i].lw = md.tdim[i][0];
++            md.tex[i].lh = md.tdim[i][1];
++            md.tdim[i][3] = md.tex[i].lh;
++            md.tex[i].mip_fresh = 0;
++            md.cseam |= 1u << i;
++        }
+         if (eg_on(s, EGD_TEX)) {
+             const uint32_t *sw = &s->st[5][pg->psb.tex_samp[i] * 3];
+             uint32_t h = 2166136261u;
+@@ -6232,7 +6272,14 @@ have_programs:
+             md.vtdim[i][3] = 0x80000000u | (w[0] & 7);
+             continue;
+         }
+-        if ((w[7] >> 30) != 2 || (w[0] & 7) > 1 || tf < 0 || egm_is_int(tf)) {     /* DIM 0 1D, 1 2D */
++        /* a slot only LD reads (texelFetch; EgxBind.tex_sm clear) binds 1D / 2D / 1D_ARRAY / 2D_ARRAY resources of
++         * any number format as a typed Metal texture (md.vkind — MGL's way: every stage's textures are typed
++         * Metal textures); a sampled slot stays 2D / 1D float (the texture2d<float> of the vertex sampling code) */
++        bool ldonly = ((pg->vsb.tex_rd & ~pg->vsb.tex_sm) >> i) & 1;
++        uint32_t vdim = w[0] & 7;
++        if ((w[7] >> 30) != 2 || tf < 0 ||
++            (ldonly ? (vdim > 2 && vdim != 4 && vdim != 5) : (vdim > 1 || egm_is_int(tf)))) {
++            /* DIM 0 1D, 1 2D, 4 1D_ARRAY, 5 2D_ARRAY */
+             snprintf(why, sizeof(why), "vertex texture res %d: words %08x %08x %08x %08x %08x %08x %08x %08x", res,
+                      w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+             eg_refuse(s, why);
+@@ -6263,6 +6310,24 @@ have_programs:
+                             egm_mip_bytes(md.vtex[i].lw, md.vtex[i].lh, md.vtex[i].nlev, tb));
+             }
+         }
++        md.vkind[i] = 0;
++        md.vtex[i].lin = ldonly && (w[1] >> 28) == 1;
++        if (ldonly) {
++            md.vkind[i] = (egm_is_int(tf) ? 1 : 0) | (vdim == 4 ? 2 : vdim == 5 ? 4 : vdim == 0 ? 8 : vdim == 2 ? 16 : 0);
++            if (vdim >= 4 || vdim == 2) {
++                /* the layers one under the other, pad8(height) rows apart (the PS array path's measured layout);
++                 * TEX_DEPTH + 1 layers; the levels in the array chain (egm_arr_mip_bytes, slice_mip_view) */
++                uint32_t layers = ((w[1] >> 14) & 0x1fff) + 1;     /* (a 3D texture's depth: its slices) */
++                md.vtex[i].tarr = layers;
++                md.vtex[i].lw = md.vtex[i].w;
++                md.vtex[i].lh = md.vtex[i].h;
++                md.vtex[i].h = layers * eg_cube_rows(s, w, md.vtex[i].h);
++                md.vtex[i].mip_fresh = 0;
++                if (!md.vtex[i].nlev) {
++                    md.vtex[i].nlev = 1;
++                }
++            }
++        }
+         size_t len = (size_t)md.vtex[i].pitch * md.vtex[i].h;
+         if (to >= 0 && (uint64_t)to + len <= (uint64_t)s->vram_mb * MiB) {
+             md.vtex[i].off = to;
+-- 
+2.54.0
+
