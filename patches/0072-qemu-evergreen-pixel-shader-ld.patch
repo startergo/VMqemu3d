@@ -1,0 +1,111 @@
+From 6569f0be494b594822edb2688ec449572dec4b8d Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:11:09 -0500
+Subject: [PATCH] evergreen: LD (texelFetch) in the pixel shader
+
+Firefox's WebRender fragment programs multiply their colour by a
+texelFetch of a mask texture (LD R0.___x, R0.xy0w, res 8 at FLT_TO_INT
+pixel coordinates). LD was translated in vertex / GS slots only, so
+every such program was refused and its draws dropped: Firefox showed
+images and shapes but no text or labels (350 refusals in one session).
+
+LD in a pixel shader now reads EG_PLDn(t_n, x, y, level): egp_ld2 for a
+texture2d<float> slot, egp_ld2u for an integer slot, 0 outside the
+level, as the vertex stage's egv_ld2. Other slot kinds (cube, array, 3D,
+compare) define no EG_PLDn and stay refused at compile. The helpers are
+emitted only for programs that use pixel-shader LD, so every other
+translation is unchanged.
+
+Firefox: 0 refusals, text and labels drawn. Main list (4130 rows): every
+status equal to the run before this change.
+---
+ hw/display/ati-evergreen-metal.m  |  5 +++--
+ hw/display/ati-evergreen-shader.c | 34 ++++++++++++++++++++++++++++++-
+ hw/display/ati-evergreen-shader.h |  1 +
+ 3 files changed, 37 insertions(+), 3 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 5a66a6ea5..66edc1211 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -2146,8 +2146,9 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             for (int i = 0; i < d->ntex; i++) {
+                 if (imask & (2u << i)) {
+                     [src appendFormat:@"#define EG_TEX%d texture2d<uint>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_u(t, c, d, %s)\n"
+-                                      "#define EG_SMG%d(t, s, c, d, f, h, v) egt_u(t, c, d, %s)\n",
+-                                      i, i, d->unnorm[i] ? "true" : "false", i, d->unnorm[i] ? "true" : "false"];
++                                      "#define EG_SMG%d(t, s, c, d, f, h, v) egt_u(t, c, d, %s)\n"
++                                      "#define EG_PLD%d(t, x, y, l) egp_ld2u(t, x, y, l)\n",
++                                      i, i, d->unnorm[i] ? "true" : "false", i, d->unnorm[i] ? "true" : "false", i];
+                 } else if (d->cube[i] && (imask & (0x100000000ull << i))) {
+                     /* a cube with its mip levels: a texturecube (a face a slice, a level a guest level — the
+                      * measured layout, mip_view's cube branch) sampled through the DIRECTION reconstructed
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 2a794a2f6..58d563c9a 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -938,6 +938,24 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+     /* the vertex shader's textures are vt<k> / vsm<k> with vtsw / vtdim (float formats only: see the host) */
+     const char *tp = c->stage == 0 ? "vt" : "t", *sp_ = c->stage == 0 ? "vsm" : "s";
+     const char *dp = c->stage == 0 ? "vtdim" : "tdim", *wp = c->stage == 0 ? "vtsw" : "tsw";
++    if (op == 0x03 && c->stage == 2) {
++        /* LD (texelFetch) in a pixel shader (Firefox's WebRender: the clip mask, texelFetch of res 8 at
++         * FLT_TO_INT pixel coordinates, level in w): read the texel of the slot's texture, 0 outside the level.
++         * EG_PLDn is the read for the slot's kind (texture2d<float> by default, texture2d<uint> for an integer
++         * slot, metal.m); a slot of another kind (cube, array, 3D, compare) has none and fails to compile */
++        char cs[4][40];
++        for (int q = 0; q < 4; q++) {
++            snprintf(cs[q], sizeof(cs[q]), ssel[q] < 4 ? "as_type<int>(R[%d].%c)" : ssel[q] == 5 ? "1" : "0",
++                     src, CH[ssel[q] & 3]);
++        }
++        k = tex_slot(c, res, samp, unnorm, 0);
++        c->bind->tex_rd |= 1u << k;
++        c->bind->pld = 1;
++        bp(c->o, "    { float4 t = tsw4(EG_PLD%d(t%d, %s, %s, %s), tsw[%d]);\n", k, k, cs[0], cs[1], cs[3], k);
++        dst_swizzle(c, dst, sel, "t");
++        bp(c->o, "    }\n");
++        return;
++    }
+     if (op == 0x03 && c->stage == 0) {
+         /* LD (texelFetch, Mesa sfn: integer texel coordinates in the selected x / y, the level in w) on a vertex /
+          * GS texture (a texture2d<float> slot): read the texel, 0 outside the level */
+@@ -2876,9 +2894,23 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     }
+     bp(&o, "  return r;\n}\n");
+     free(vp.s); free(va_.s); free(ve.s);
++    if (psb->pld) {     /* LD in the pixel shader (tex_fetch): 0 outside the level, as the vertex stage's egv_ld2 */
++        bp(&o, "static float4 egp_ld2(texture2d<float> t, int x, int y, int l) {\n"
++               "  if (l < 0 || uint(l) >= t.get_num_mip_levels() || x < 0 || y < 0 || uint(x) >= t.get_width(uint(l)) ||"
++               " uint(y) >= t.get_height(uint(l))) return 0.0f;\n"
++               "  return t.read(uint2(x, y), uint(l)); }\n"
++               "static float4 egp_ld2u(texture2d<uint> t, int x, int y, int l) {\n"
++               "  if (l < 0 || uint(l) >= t.get_num_mip_levels() || x < 0 || y < 0 || uint(x) >= t.get_width(uint(l)) ||"
++               " uint(y) >= t.get_height(uint(l))) return 0.0f;\n"
++               "  return as_type<float4>(t.read(uint2(x, y), uint(l))); }\n");
++    }
+     for (int i = 0; i < psb->ntex; i++) {
+-        bp(&o, "#ifndef EG_TEX%d\n#define EG_TEX%d texture2d<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_f##m(t, s, c, d, v, tx[%d])\n#endif\n",
++        bp(&o, "#ifndef EG_TEX%d\n#define EG_TEX%d texture2d<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_f##m(t, s, c, d, v, tx[%d])\n",
+            i, i, i, 2 * i + 1);
++        if (psb->pld) {
++            bp(&o, "#define EG_PLD%d(t, x, y, l) egp_ld2(t, x, y, l)\n", i);
++        }
++        bp(&o, "#endif\n");
+         /* a SAMPLE_C slot the host does not bind as a compare texture (not FMT_32_FLOAT, mipmapped, cube, 3D,
+          * unnormalised, or its bytes not readable): sample, filter, compare (the approximation above) */
+         bp(&o, "#ifndef EG_SMC%d\n#define EG_SMC%d(t, s, c, d, m, v, f, r) egt_cmp(egt_f##m(t, s, c, d, v, tx[%d]).x, r, tx[%d])\n#endif\n",
+diff --git a/hw/display/ati-evergreen-shader.h b/hw/display/ati-evergreen-shader.h
+index 0e085c741..ed1348bd8 100644
+--- a/hw/display/ati-evergreen-shader.h
++++ b/hw/display/ati-evergreen-shader.h
+@@ -37,6 +37,7 @@ typedef struct EgxBind {
+     int tex_res[EGX_MAX_TEX];       /* resource id (stage relative) bound at texture(i) */
+     int tex_samp[EGX_MAX_TEX];      /* sampler id bound at sampler(i) */
+     int tex_unnorm[EGX_MAX_TEX];    /* the instruction uses unnormalised coordinates */
++    int pld;                        /* the pixel shader reads a slot by LD (EG_PLDn, egp_ld2) */
+     uint32_t tex_rd;                /* slots a SAMPLE / LD reads; the rest only answer GET_TEXTURE_RESINFO */
+     uint32_t tex_sm;                /* slots a SAMPLE reads (the rest of tex_rd only LD: a vertex / GS slot of any
+                                      * dimension and number format binds there, EG_VTn / EG_VLDn) */
+-- 
+2.54.0
+
