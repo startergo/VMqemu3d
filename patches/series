@@ -121,3 +121,5 @@
 0069-qemu-evergreen-viewer-refresh-buffer-size-gs-invocations.patch
 # 0070 2026-12-09: QEMU 5022d22b9: S3 sleep — ICH10 USB controllers as on a Mac Pro 5,1 with the DSDT's _PRW / _PSW / _DSM and EHCI PCI PM, HID wake, LPC PIRQ and USB state kept across the wake reset — Mavericks sleeps and wakes by key or mouse with USB intact — applies after 0069
 0070-qemu-s3-sleep-ich10-usb-wake.patch
+# 0071 2026-12-10: QEMU caaba7360: evergreen tessellation control stage — HS constants, HS / LS fetch resources, TF ring layout from VGT_TF_PARAM BUFFER_ACCESS_MODE, first TF_WRITE per factor, GROUP_BARRIER segments, LDS READ2, integer bit ops — tessellation list 1798 / 1811 equal to the HD 5770 — applies after 0070
+0071-qemu-evergreen-tessellation-control-stage.patch
