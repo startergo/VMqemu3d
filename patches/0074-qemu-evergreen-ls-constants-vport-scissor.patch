@@ -1,0 +1,224 @@
+From a679aa977a14761651e084cb2f703b3cbd9a95b5 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 11:08:32 -0500
+Subject: [PATCH] evergreen: LS constant banks, tessellation program cache,
+ viewport scissor enable
+
+A real OpenGL 4 tessellation program (GpuTest 0.7.0 TessMark) failed in
+three ways; each is fixed here.
+
+- LS constants: its LS transforms with KC0[1..4] of bank 15. The LS's
+  banks are gathered from SQ_ALU_CONST_CACHE_LS_n (0x28f40, Mesa
+  evergreend.h) and bound at buffer 1 of the LS pass (EgxBind es_nkc /
+  es_kc_bank, EgMetalDraw kce); before, the draw was refused.
+- Tessellation draws use the per-address program cache: the entry also
+  holds the LS / HS addresses, VGT_TF_PARAM and the LS / HS bytes the
+  translation read. The tessellation key hashes 64 KB at each program
+  address, which took in changing bytes after the programs: TessMark
+  was translated anew on every draw (1297 translations in about 15 s;
+  28 with the cache).
+- The viewport-0 scissor (PA_SC_VPORT_SCISSOR_0) is applied only with
+  PA_SC_MODE_CNTL_0 VPORT_SCISSOR_ENABLE set. GpuTest leaves it at its
+  logo's corner with the enable clear; every draw after the first frame
+  was clipped to that corner and the window turned black.
+
+TessMark X32: background and tessellated object drawn every frame.
+Main list (4130 rows) and tessellation list (1811 rows): every status
+equal to the runs before this change.
+---
+ hw/display/ati-evergreen-metal.h  |  2 ++
+ hw/display/ati-evergreen-metal.m  | 11 +++---
+ hw/display/ati-evergreen-shader.c | 14 +++++---
+ hw/display/ati-evergreen-shader.h |  3 ++
+ hw/display/ati-evergreen-stub.c   | 60 +++++++++++++++++++++++--------
+ 5 files changed, 66 insertions(+), 24 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index 995f5c54a..d907985d6 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -248,6 +248,8 @@ typedef struct EgMetalDraw {
+     uint32_t ts_hsw;                /* float4 per HS invocation in the barrier register buffer (139 + EgxBind.hs_scr) */
+     const void *kcg;                /* the GS's constant-buffer banks, 256 float4 each (buffer 1 of the GS pass) */
+     size_t kcg_len;
++    const void *kce;                /* a tessellation draw's LS constant-buffer banks (buffer 1 of the LS pass) */
++    size_t kce_len;
+     uint32_t gsa[12];               /* [8] GS invocations, [9] primitives, [10] instances (gsa[4] = their product) */
+     const uint32_t *gsl;            /* streamout of a GS draw: the records' GSVS offsets in GL order (eg_metal_gs_records) */
+     uint32_t gsl_n;
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 66edc1211..aa727450d 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -1992,14 +1992,15 @@ static int ts_pre(EgMetal *m, const EgMetalDraw *d, id<MTLLibrary> lib, NSString
+         if (!atomic_load(&m->no_fence)) [enc waitForFence:m->fence[m->nenc & 1] beforeStages:MTLRenderStageVertex];
+         [enc setRenderPipelineState:pp[i]];
+         [enc setVertexBytes:d->cf length:512 * 16 atIndex:0];
+-        if (i == 1 && d->kcg_len) {         /* the HS's constant banks (SQ_ALU_CONST_CACHE_HS_n); an LS reading
+-                                             * constants refuses */
+-            if (d->kcg_len > 4096) {
+-                [enc setVertexBuffer:[[m->dev newBufferWithBytes:d->kcg length:d->kcg_len
++        const void *kb_ = i ? d->kcg : d->kce;    /* the HS's banks (SQ_ALU_CONST_CACHE_HS_n), the LS's (_LS_n) */
++        size_t kl_ = i ? d->kcg_len : d->kce_len;
++        if (kl_) {
++            if (kl_ > 4096) {
++                [enc setVertexBuffer:[[m->dev newBufferWithBytes:kb_ length:kl_
+                                                           options:MTLResourceStorageModeShared] autorelease]
+                               offset:0 atIndex:1];
+             } else {
+-                [enc setVertexBytes:d->kcg length:d->kcg_len atIndex:1];
++                [enc setVertexBytes:kb_ length:kl_ atIndex:1];
+             }
+         } else {
+             [enc setVertexBytes:zero length:16 atIndex:1];
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 58d563c9a..61919897c 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -2262,11 +2262,15 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     c.ar_used = &v_ar;
+     program(&c, g ? NULL : fs, g ? 0 : fs_len, &fsb);
+     scr_wrap(&vbody, c.scr);
+-    if (g && g->tess && !c.err && (e_nkc || g_ntex)) {
+-        /* the LS's constant cache (SQ_ALU_CONST_CACHE_LS_n) and the LS / HS textures are not gathered yet; the
+-         * HS's banks travel as the GS's do (gs_nkc / gs_kc_bank, the host reads SQ_ALU_CONST_CACHE_HS_n), the DS
+-         * (the VS slot) keeps the VS ones */
+-        fail(&c, "an LS that reads constants, or an LS / HS that samples");
++    if (g && g->tess && !c.err) {
++        /* the LS's banks travel in es_nkc / es_kc_bank (the host reads SQ_ALU_CONST_CACHE_LS_n, GpuTest TessMark's
++         * LS transforms with KC0[1..4] of bank 15), the HS's as the GS's do (gs_nkc / gs_kc_bank,
++         * SQ_ALU_CONST_CACHE_HS_n), the DS (the VS slot) keeps the VS ones.  LS / HS textures are not gathered */
++        vsb->es_nkc = e_nkc;
++        memcpy(vsb->es_kc_bank, e_kc_bank, sizeof(e_kc_bank));
++        if (g_ntex) {
++            fail(&c, "an LS / HS that samples");
++        }
+     }
+     if (g && !g->tess && !c.err) {
+         /* the ES's constant banks: "VS constants can be in VS/ES (same space)" (Mesa evergreen_state.c:2240) — the
+diff --git a/hw/display/ati-evergreen-shader.h b/hw/display/ati-evergreen-shader.h
+index ed1348bd8..6cdb8401e 100644
+--- a/hw/display/ati-evergreen-shader.h
++++ b/hw/display/ati-evergreen-shader.h
+@@ -88,6 +88,9 @@ typedef struct EgxBind {
+     int gs_nkc;                     /* VS only, geometry-shader draws: the GS's constant-buffer banks (its kc at
+                                      * buffer 1 of the GS pass, SQ_ALU_CONST_CACHE_GS_n 0x289c0) */
+     int gs_kc_bank[EGX_MAX_KC];
++    int es_nkc;                     /* VS only, tessellation draws: the LS's constant-buffer banks (its kc at
++                                     * kc[256 * i] of the LS pass, gathered from SQ_ALU_CONST_CACHE_LS_n) */
++    int es_kc_bank[EGX_MAX_KC];
+     int ncolor;                     /* PS only: colour targets written (1, or the export burst: draw buffers) */
+     int nopc;                       /* the pixel shader has no point coordinate (a 31-input routed pair) */
+     int hs_nseg;                    /* VS only, tessellation draws: the HS's GROUP_BARRIERs - it runs as hs_nseg + 1
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 634b317aa..2a57ec47f 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -1598,8 +1598,10 @@ typedef struct EgProgAt {
+     uint32_t flat_in;               /* and per PS input (EgxBind.flat_in) */
+     uint32_t wind;                  /* and its polygon-mode winding-gate variant (EgxBIND.wind) */
+     uint32_t dual;                  /* and its dual-source variant (EgxBind.dual) */
+-    uint32_t n[3];
+-    uint8_t *b[3];
++    uint32_t n[5];                  /* bytes the translation read: VS, FS, PS, and for a tessellation draw LS, HS */
++    uint8_t *b[5];
++    uint64_t esa, gsa;              /* a tessellation draw's LS / HS programs (0: not a tessellation entry) */
++    uint32_t tfp;                   /* and its VGT_TF_PARAM */
+     EgProg *pg;
+ } EgProgAt;
+ #define EG_PAT_N 512
+@@ -4469,12 +4471,17 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         pa = &s->pat[(h >> 32) % EG_PAT_N];
+     }
+     pg = NULL;
+-    if (!gsd && !tsd && pa->pg && pa->rop == (uint32_t)md.rop && pa->lch == lch && pa->flat == flat && pa->flat_in == flat_in && pa->wind == pwind && pa->dual == pdual &&
+-        pa->vsa == vsa && pa->psa == psa && pa->fsa == fsa) {
+-        const uint64_t at[3] = { vsa, fsa, psa };
+-        uint8_t *cur[3] = { vs, fs, ps };
++    /* a tessellation draw's entry also holds the LS / HS bytes the translation read: the full-window key below
++     * hashes 64 KB at each program address, which takes in whatever follows the programs (GpuTest TessMark:
++     * a new key, a new translation, on every draw) */
++    uint64_t tesa = tsd ? (uint64_t)CTX(0x288d0) << 8 : 0, tgsa = tsd ? (uint64_t)CTX(0x288b8) << 8 : 0;
++    if (!gsd && pa->pg && pa->rop == (uint32_t)md.rop && pa->lch == lch && pa->flat == flat && pa->flat_in == flat_in && pa->wind == pwind && pa->dual == pdual &&
++        pa->vsa == vsa && pa->psa == psa && pa->fsa == fsa && pa->esa == tesa && pa->gsa == tgsa &&
++        (!tsd || pa->tfp == md.tfp)) {
++        const uint64_t at[5] = { vsa, fsa, psa, tesa, tgsa };
++        uint8_t *cur[5] = { vs, fs, ps, es, gs };
+         bool same = true;
+-        for (int k = 0; k < 3 && same; k++) {
++        for (int k = 0; k < 5 && same; k++) {
+             if (pa->n[k]) {
+                 eg_mem_rw(s, at[k], cur[k], pa->n[k], false);
+                 same = !memcmp(cur[k], pa->b[k], pa->n[k]);
+@@ -4583,14 +4590,17 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+             }
+         }
+     }
+-    if (!gsd && !tsd) {
++    if (!gsd && (!tsd || (pg->vsb.es_used && pg->vsb.gs_used))) {
+         /* remember what the translation read at these addresses (a refused one too: same bytes, same refusal);
+-         * a geometry-shader draw is not remembered: the entry has no ES / GS bytes to compare */
+-        const uint32_t n[3] = { MIN(pg->vsb.used, (uint32_t)sizeof(vs)),
++         * a geometry-shader draw is not remembered: the entry has no ES / GS bytes to compare; a tessellation
++         * draw is, with its LS / HS bytes (when the translation got far enough to count them) */
++        const uint32_t n[5] = { MIN(pg->vsb.used, (uint32_t)sizeof(vs)),
+                                 fsa ? MIN(pg->vsb.fs_used, (uint32_t)sizeof(fs)) : 0,
+-                                MIN(pg->psb.used, (uint32_t)sizeof(ps)) };
+-        const uint8_t *src[3] = { vs, fs, ps };
+-        for (int k = 0; k < 3; k++) {
++                                MIN(pg->psb.used, (uint32_t)sizeof(ps)),
++                                tsd ? MIN(pg->vsb.es_used, (uint32_t)sizeof(es)) : 0,
++                                tsd ? MIN(pg->vsb.gs_used, (uint32_t)sizeof(gs)) : 0 };
++        const uint8_t *src[5] = { vs, fs, ps, es, gs };
++        for (int k = 0; k < 5; k++) {
+             g_free(pa->b[k]);
+             pa->b[k] = n[k] ? g_memdup2(src[k], n[k]) : NULL;
+             pa->n[k] = n[k];
+@@ -4598,6 +4608,9 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         pa->vsa = vsa;
+         pa->psa = psa;
+         pa->fsa = fsa;
++        pa->esa = tesa;
++        pa->gsa = tgsa;
++        pa->tfp = tsd ? md.tfp : 0;
+         pa->rop = md.rop;
+         pa->lch = lch;
+         pa->flat = flat;
+@@ -4903,7 +4916,12 @@ have_programs:
+     eg_scissor_and(CTX(0x28030), CTX(0x28034), sc);
+     eg_scissor_and(CTX(0x28240), CTX(0x28244), sc);
+     eg_scissor_and(CTX(0x28204), CTX(0x28208), sc);
+-    eg_scissor_and(CTX(0x28250), CTX(0x28254), sc);
++    /* the viewport scissor only with PA_SC_MODE_CNTL_0 VPORT_SCISSOR_ENABLE [1] (Mesa evergreend.h): GpuTest
++     * TessMark leaves viewport 0's scissor at its logo's corner, (894,510)-(994,630), with the enable clear, and
++     * every later draw of the frame was clipped to it (capture records 2049 / 2053, 2026-12-10) */
++    if (CTX(0x28a48) & 2) {
++        eg_scissor_and(CTX(0x28250), CTX(0x28254), sc);
++    }
+     if (sc[2] <= sc[0] || sc[3] <= sc[1]) {
+         s->draws_culled++;
+         return;
+@@ -5283,6 +5301,20 @@ have_programs:
+         md.kcg = kcg;
+         md.kcg_len = 4096 * pg->vsb.gs_nkc;
+     }
++    g_autofree float *kce = NULL;
++    if (md.ts && pg->vsb.es_nkc) {
++        /* the LS's banks: SQ_ALU_CONST_CACHE_LS_n (Mesa evergreend.h 0x28f40) */
++        kce = g_new0(float, 1024 * pg->vsb.es_nkc);
++        for (int i = 0; i < pg->vsb.es_nkc; i++) {
++            uint64_t a = (uint64_t)CTX(0x28f40 + 4 * pg->vsb.es_kc_bank[i]) << 8;
++            if (a) {
++                eg_cap_mem(s, "KCON", a, 4096, false);
++                eg_mem_rw(s, a, kce + 1024 * i, 4096, false);
++            }
++        }
++        md.kce = kce;
++        md.kce_len = 4096 * pg->vsb.es_nkc;
++    }
+ 
+     /* fetch buffers: fetch shader buffer n = resource 992 + n, pixel shader buffer n = resource n;
+      * SQ_VTX_CONSTANT_WORD0..3: base, size - 1, base hi / STRIDE [18:8] / DATA_FORMAT [25:20] /
+-- 
+2.54.0
+
