@@ -125,3 +125,5 @@
 0071-qemu-evergreen-tessellation-control-stage.patch
 # 0072 2026-12-10: QEMU 6569f0be4: evergreen LD (texelFetch) in the pixel shader — Firefox's WebRender mask fetch; text and labels drawn — applies after 0071
 0072-qemu-evergreen-pixel-shader-ld.patch
+# 0073 2026-12-10: QEMU f7137ad30: evergreen staging target byte offset of a whole row or more (Firefox readback: SLICE_START 128 into a 128-byte row) — applies after 0072
+0073-qemu-evergreen-staging-row-offset.patch

@@ -1,0 +1,63 @@
+From f7137ad30ec3dcc4710de41bda0446f4e0d5c648 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 05:57:48 -0500
+Subject: [PATCH] evergreen: staging target byte offset of a whole row or more
+
+Apple's readback blits into a system-memory staging target put the
+destination's low byte offset in CB_COLOR0_VIEW SLICE_START; the bytes
+belong at BASE + SLICE_START. An offset inside the first row was drawn
+as an x shift; one of a row or more was refused. Firefox triggers one:
+SLICE_START 128 into a 32 x 1024 8_8_8_8 staging of pitch 128 (the data
+starts one row in).
+
+Whole rows of the offset now move the staging target's base by rows x
+pitch and the rest stays the x shift (an extension of the measured
+in-row case; the card's bytes for this offset were not captured). A
+diag-exec note records each such draw.
+
+Firefox: the note fired once (1 row + 0 px), 0 refusals. Main list
+(4130 rows): every status equal to the run before this change.
+---
+ hw/display/ati-evergreen-stub.c | 15 ++++++++++++---
+ 1 file changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 46f32d713..634b317aa 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -4952,12 +4952,21 @@ have_programs:
+      * 16384-byte row (2x2 readback: SLICE_START 0 then 8; 1x1 reads at 4).  The staging's row is the pitch, not the
+      * image: the target is widened to it, and the VRAM-range wrap check below does not apply (off < 0). */
+     md.xshift = 0;
++    uint64_t st_skip = 0;   /* whole rows of a staging target's byte offset (below): added to its base */
+     if (!depth_only && ((CTX(0x28c70 + cbr) >> 8) & 0xf) == 0 && (CTX(0x28c6c + cbr) & 0x7ff) % bpp == 0) {
+         md.xshift = (CTX(0x28c6c + cbr) & 0x7ff) / bpp;
+         if (off < 0) {
+             if (md.xshift >= md.rt.pitch / bpp) {
+-                eg_refuse(s, "linear staging target offset past its row");
+-                return;
++                /* a byte offset of a row or more (Firefox readback: SLICE_START 128 into a 32 x 1024 8_8_8_8
++                 * staging of pitch 128, 2026-12-10): the bytes belong at BASE + SLICE_START as below, so whole
++                 * rows move the target's base down and the rest stays the shift (inference from the in-row
++                 * case; not captured) */
++                st_skip = (uint64_t)(md.xshift / (md.rt.pitch / bpp)) * md.rt.pitch;
++                md.xshift %= md.rt.pitch / bpp;
++                char note[128];
++                snprintf(note, sizeof(note), "staging target %ux%u pitch %u: SLICE_START %u = %" PRIu64 " rows + %u px",
++                         md.rt.w, md.rt.h, md.rt.pitch, CTX(0x28c6c + cbr) & 0x7ff, st_skip / md.rt.pitch, md.xshift);
++                eg_note(s, note);
+             }
+             if (md.xshift) {
+                 md.rt.w = md.rt.pitch / bpp;       /* the row, not the copied image the scissor cut it to */
+@@ -4973,7 +4982,7 @@ have_programs:
+         }
+     }
+     g_autofree uint8_t *rt_host = NULL, *rt_orig = NULL, *rt_pk = NULL;
+-    uint64_t rt_mc = (uint64_t)CTX(0x28c60 + cbr) << 8;
++    uint64_t rt_mc = ((uint64_t)CTX(0x28c60 + cbr) << 8) + st_skip;
+     if (off < 0) {      /* system memory through the GART: rendered in a copy, written back after the draw */
+         size_t len = (size_t)md.rt.pitch * md.rt.h;
+         /* Apple's byte-copy target over a buffer is declared 16384 x 16384 COLOR_8 (DIM 3fff3fff) and the scissor
+-- 
+2.54.0
+
