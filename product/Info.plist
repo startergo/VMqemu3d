@@ -41,4 +41,10 @@
 <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSPrincipalClass</key><string>NSApplication</string>
+<!-- Apple's recovery server and its asset links are plain http (Model.installFromRecovery, Recovery.swift) -->
+<key>NSAppTransportSecurity</key>
+<dict><key>NSExceptionDomains</key><dict>
+  <key>osrecovery.apple.com</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict>
+  <key>oscdn.apple.com</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict>
+</dict></dict>
 </dict></plist>

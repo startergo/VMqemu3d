@@ -166,6 +166,9 @@ struct Machine: Identifiable, Hashable {
     var serial: URL { dir.appendingPathComponent("serial.log") }
     /// A graphics ROM chosen for this machine (copied in by Model.setCardROM); it replaces the built-in one
     var ownROM: URL { dir.appendingPathComponent("card.rom") }
+    /// The identity the firmware gives the machine while its installer is attached (Model.installFromRecovery):
+    /// files named as AppleOvmfPkg's overrides, removed with the installer (Model.ejectInstaller)
+    var installIdentity: URL { dir.appendingPathComponent("install-identity") }
     /// The ROM the HD 5870 gets: the machine's own, else the bundled Mac Edition ROM, else nil (the PC ROM)
     var cardROM: URL? {
         FileManager.default.fileExists(atPath: ownROM.path) ? ownROM : Engine.bundle.macROM
@@ -568,6 +571,7 @@ enum Engine {
             "-device", "ide-hd,bus=ide.0,drive=d0,bootindex=0",
         ]
         a += installerArguments(m)
+        a += identityArguments(m)
         a += [
             "-device", "isa-applesmc,osk=\(osk)",
             "-vga", "none",
@@ -618,6 +622,18 @@ enum Engine {
         }
         return ["-drive", "if=none,id=cd0,media=cdrom,readonly=on,format=\(fmt),file.locking=off,file=\(file)",
                 "-device", "ide-cd,bus=ide.2,drive=cd0,bootindex=1"]
+    }
+
+    /// The install identity as AppleOvmfPkg overrides (ApplePlatformDxe: -fw_cfg name=opt/com.apple/<key>), only
+    /// while the installer is attached: a recovery's installer asks Apple for the full system with the identity the
+    /// machine has then (RESULTS 2026-12-10: the public recovery pair gets HTTP 403 for 10.9's OSInstaller).
+    static func identityArguments(_ m: Machine) -> [String] {
+        guard m.config.installer != nil else { return [] }
+        return Recovery.identityKeys.flatMap { k -> [String] in
+            let f = m.installIdentity.appendingPathComponent(k)
+            guard FileManager.default.fileExists(atPath: f.path) else { return [] }
+            return ["-fw_cfg", "name=opt/com.apple/\(k),file=" + f.path.replacingOccurrences(of: ",", with: ",,")]
+        }
     }
 
     /// NAT through QEMU's user network (slirp); SSH reaches the guest's Remote Login through a port on 127.0.0.1.

@@ -16,7 +16,7 @@ APP=${APP:-build/VMqemu3d.app}
 rm -rf "$APP"
 mkdir -p build/product/modules "$APP/Contents/MacOS" "$APP/Contents/Resources"
 xcrun swiftc -swift-version 5 -target arm64-apple-macos14 -O -module-cache-path "$PWD/build/product/modules" \
-    -parse-as-library product/App.swift product/Engine.swift product/Keychain.swift product/QMP.swift product/CLI.swift product/NVRAM.swift \
+    -parse-as-library product/App.swift product/Engine.swift product/Keychain.swift product/QMP.swift product/CLI.swift product/NVRAM.swift product/Recovery.swift \
     -framework AppKit -framework SwiftUI -framework Security \
     -o "$APP/Contents/MacOS/VMqemu3d"
 cp product/Info.plist "$APP/Contents/Info.plist"

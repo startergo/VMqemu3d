@@ -35,6 +35,8 @@ final class Model: ObservableObject {
     @Published var bootProblem: [Machine.ID: String] = [:]
     /// A machine waiting for the Move to Trash confirmation
     @Published var trashRequest: Machine?
+    /// The From macOS Recovery sheet
+    @Published var choosingRecovery = false
 
     var selected: Machine? { machines.first { $0.id == selection } }
 
@@ -145,6 +147,34 @@ final class Model: ObservableObject {
         }
     }
 
+    /// A new machine from Internet Recovery: the release's recovery downloaded from Apple (or reused), an empty disk,
+    /// and the identity folder (nil: the firmware's own) copied in for the time the recovery is attached.
+    func installFromRecovery(_ r: RecoveryRelease, identity: InstallIdentity, name: String, diskGB: Int) {
+        guard importProgress == nil else { return }
+        importMessage = "Asking Apple's recovery server for \(r.name)…"
+        importProgress = 0
+        Task {
+            do {
+                var folder: URL?
+                if case .folder(let u) = identity { folder = u }
+                let access = folder?.startAccessingSecurityScopedResource() ?? false
+                defer { if access { folder?.stopAccessingSecurityScopedResource() } }
+                let m = try await Recovery.makeMachine(r, identity: identity, name: name, diskGB: diskGB) { msg, p in
+                    Task { @MainActor in
+                        guard self.importProgress != nil else { return }
+                        self.importMessage = msg; self.importProgress = p
+                    }
+                }
+                importProgress = nil
+                reload()
+                selection = m.id
+            } catch {
+                importProgress = nil
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
     func insertInstaller(_ url: URL, label: String, isDisk: Bool, into m: Machine) {
         prepareInstaller(url) { disc in
             var m = m
@@ -172,6 +202,8 @@ final class Model: ObservableObject {
     }
 
     func ejectInstaller(_ m: Machine) {
+        // the install identity goes with the installer: the installed system starts as the firmware's own Mac
+        try? FileManager.default.removeItem(at: m.installIdentity)
         var m = m
         m.config.installer = nil
         m.config.installerLabel = nil
@@ -282,6 +314,7 @@ struct ContentView: View {
                         Menu {
                             Button("From the Snow Leopard 10.6.8 Image") { model.newMachine() }.disabled(!model.hasBase)
                             Button("From an Image or Install DVD…") { choosingImage = true }
+                            Button("From macOS Recovery…") { model.choosingRecovery = true }
                         } label: { Label("New Machine", systemImage: "plus") }
                     }
                 } detail: {
@@ -292,6 +325,7 @@ struct ContentView: View {
                             Text("No machine yet").font(.title2)
                             if model.hasBase { Button("New Machine") { model.newMachine() }.controlSize(.large) }
                             Button("Install from a DVD…") { choosingImage = true }
+                            Button("Install from macOS Recovery…") { model.choosingRecovery = true }
                         }
                     }
                 }
@@ -319,6 +353,7 @@ struct ContentView: View {
         }
         .sheet(item: $model.askKeyFor) { m in KeySheet(machine: m) }
         .sheet(item: $model.pendingInstall) { p in InstallSheet(pending: p) }
+        .sheet(isPresented: $model.choosingRecovery) { RecoverySheet() }
         .confirmationDialog("Move “\(model.trashRequest?.config.name ?? "")” to the Trash?",
                             isPresented: Binding(get: { model.trashRequest != nil }, set: { if !$0 { model.trashRequest = nil } }),
                             presenting: model.trashRequest) { m in
@@ -374,6 +409,7 @@ struct ImageView: View {
                     Button("Choose Image or DVD…") { choosing = true }.controlSize(.large).keyboardShortcut(.defaultAction)
                     Link("Download the 10.6.8 image", destination: Model.imageDownload)
                 }
+                Button("Install macOS from Apple's Recovery…") { model.choosingRecovery = true }
                 Text("VMqemu3d includes no Apple software.").font(.footnote).foregroundStyle(.tertiary)
             }
         }.padding(40)
@@ -446,6 +482,10 @@ struct MachineView: View {
                     Picker("Attach as", selection: $cfg.installerIsDisk) {
                         Text("DVD drive").tag(false)
                         Text("Hard disk (writes discarded)").tag(true)
+                    }
+                    if FileManager.default.fileExists(atPath: machine.installIdentity.path) {
+                        Label("Install identity from a folder: the firmware presents it while this installer is attached; Eject returns the machine to the firmware's own identity.", systemImage: "person.text.rectangle")
+                            .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                     if cfg.ownDisk {
                         Text("Start the machine to install: the empty disk falls through to the DVD. In the installer, use Utilities > Disk Utility to erase the disk as Mac OS Extended (Journaled), GUID partition table, then install onto it. Once installed, the disk starts first; eject the DVD when you no longer need it.")
@@ -605,6 +645,65 @@ struct InstallSheet: View {
     }
 }
 
+/// A new machine from Internet Recovery: a release, the identity the machine has while it installs, name and disk.
+struct RecoverySheet: View {
+    @EnvironmentObject var model: Model
+    @Environment(\.dismiss) var dismiss
+    @State private var release = RecoveryRelease.catalog.first { $0.version == "10.9" }!
+    @State private var folder: URL?
+    @State private var useDonated = true
+    private var identity: InstallIdentity {
+        if let folder { return .folder(folder) }
+        return release.version == "10.9" && useDonated ? .donated : .firmware
+    }
+    @State private var choosingIdentity = false
+    @State private var name = ""
+    @State private var diskGB = 64
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Install macOS from Apple's Recovery").font(.headline)
+            Text("VMqemu3d downloads the release's recovery image from Apple's recovery server (the board-id and MLB pair of the Dortania guide), checks it against Apple's signed chunklist, and makes a machine with an empty disk and the recovery in its drive. Start it and choose Reinstall: the recovery's installer downloads the full system from Apple.")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Form {
+                Picker("Release", selection: $release) {
+                    ForEach(RecoveryRelease.catalog) { Text("\($0.name) (\($0.version))").tag($0) }
+                }
+                LabeledContent("Install identity") {
+                    HStack {
+                        Text(folder.map { "Folder “\($0.lastPathComponent)”" }
+                             ?? (identity == .donated ? "Mavericks Forever's (donated by dosdude1)" : "The firmware's own (Mac Pro 5,1)"))
+                        Spacer()
+                        if folder != nil { Button("Clear") { folder = nil } }
+                        Button("Choose Folder…") { choosingIdentity = true }
+                    }
+                }
+                if release.version == "10.9" && folder == nil {
+                    Toggle("Use the identity in mavericksforever.com's get.sh", isOn: $useDonated)
+                }
+                Text("Apple serves some releases' full installer only to a Mac it knows: for 10.9 the public pair gets no installer. The identifiers that mavericksforever.com publishes (donated by dosdude1) are fetched when the machine is made and are never shown. Or choose a folder with files board-id, MLB, ROM (12 hex digits), model and serial. The machine has that identity only while the recovery is attached; Eject drops it.")
+                    .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                TextField("Name", text: $name, prompt: Text(release.name))
+                Picker("Disk", selection: $diskGB) {
+                    ForEach([32, 64, 128, 256], id: \.self) { Text("\($0) GB").tag($0) }
+                }
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Download and Make Machine") {
+                    dismiss()
+                    model.installFromRecovery(release, identity: identity, name: name.isEmpty ? release.name : name, diskGB: diskGB)
+                }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20).frame(width: 540)
+        .fileImporter(isPresented: $choosingIdentity, allowedContentTypes: [.folder]) { r in
+            if case .success(let u) = r { folder = u }
+        }
+    }
+}
+
 /// Files opened from Finder (Open With) or dropped on the Dock icon.
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static var openHandler: ((URL) -> Void)?
@@ -669,6 +768,8 @@ struct VMqemu3dApp: App {
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("New Machine") { model.newMachine() }.keyboardShortcut("n").disabled(!model.hasBase)
+                Button("New Machine from macOS Recovery…") { model.choosingRecovery = true }
+                    .disabled(model.importProgress != nil)
                 Divider()
                 Button("Move to Trash…") { model.requestTrash(model.selected) }
                     .keyboardShortcut(.delete, modifiers: .command)

@@ -4,6 +4,9 @@
 //   VMqemu3d --import <image>             convert the Snow Leopard 10.6.8 .dmg/.qcow2 into the shared base disk
 //   VMqemu3d --new <name> [<memoryGB>]    create a machine
 //   VMqemu3d --install <dvd> <name> [<diskGB>]  a machine on an empty disk with the Install DVD attached
+//   VMqemu3d --recovery <version> <name> [<identity-dir>|-|donated] [<diskGB>]  a machine on an empty disk with the
+//                                         release's recovery from Apple (RecoveryRelease.catalog) and an install identity
+//   VMqemu3d --verify-recovery <image> <chunklist>  check a recovery image against its signed chunklist
 //   VMqemu3d --start <name>               start it (the SMC key comes from the Keychain, or VMQEMU3D_OSK_FILE)
 //   VMqemu3d --boot-args <name> [<value>]  print or set the machine's NVRAM boot-args (machine off)
 //   VMqemu3d --args <name>                print the QEMU command line, the SMC key replaced by <osk>
@@ -56,6 +59,36 @@ enum CLI {
                                                  installerLabel: [vol, v].compactMap { $0 }.joined(separator: ", "),
                                                  installerIsDisk: isDisk, diskGB: a.count > 3 ? Int(a[3]) ?? 64 : 64)
                 print("machine: \(m.dir.path) (installer \(isDisk ? "as a disk" : "as a DVD"): \(disc.path))")
+            case "--recovery":
+                guard a.count > 2, let r = RecoveryRelease.catalog.first(where: { $0.version == a[1] }) else {
+                    throw EngineError.failed("--recovery <version> <name> [<identity-dir>|-|donated] [<diskGB>]; versions: "
+                                             + RecoveryRelease.catalog.map(\.version).joined(separator: " "))
+                }
+                let identity: InstallIdentity = a.count < 4 || a[3] == "-" ? .firmware
+                    : a[3] == "donated" ? .donated : .folder(URL(fileURLWithPath: a[3]))
+                let sem = DispatchSemaphore(value: 0)
+                var result: Result<Machine, Error>!
+                var last = ""
+                Task.detached {
+                    do {
+                        let m = try await Recovery.makeMachine(r, identity: identity, name: a[2],
+                                                               diskGB: a.count > 4 ? Int(a[4]) ?? 64 : 64) { msg, p in
+                            let line = msg.replacingOccurrences(of: #"\(.*\)"#, with: "", options: .regularExpression)
+                                + " \(Int(p * 10) * 10)%"
+                            if line != last { last = line; print(line) }
+                        }
+                        result = .success(m)
+                    } catch { result = .failure(error) }
+                    sem.signal()
+                }
+                sem.wait()
+                let m = try result.get()
+                print("machine: \(m.dir.path) (\(m.config.installerLabel ?? "")\(m.config.installerIsDisk ? ", as a disk" : ", as a DVD")"
+                      + (FileManager.default.fileExists(atPath: m.installIdentity.path) ? ", install identity" : "") + ")")
+            case "--verify-recovery":
+                guard a.count > 2 else { throw EngineError.failed("--verify-recovery <image> <chunklist>") }
+                try Recovery.verify(image: URL(fileURLWithPath: a[1]), chunklist: URL(fileURLWithPath: a[2]))
+                print("ok: signed by Apple's EFI ROM key, every chunk matches")
             case "--boot-args":
                 guard a.count > 1, let m = Machine.loadAll().first(where: { $0.config.name == a[1] }) else {
                     throw EngineError.failed("--boot-args <name> [<value>]")
