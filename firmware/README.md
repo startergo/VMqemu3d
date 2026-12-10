@@ -7,11 +7,11 @@ Apple binaries.
 
 | File | sha1 |
 |---|---|
-| `OVMF_CODE-DEBUG.fd` | `2e35547d10e0c6f19c3ed1fc69ee49c2959d6619` |
+| `OVMF_CODE-DEBUG.fd` | `b0c3f1360ef7f7029157dc00bb8a61c2bef435e7` |
 | `OVMF_VARS-DEBUG.fd` | `b62e676c9317a32aaa9ee1d76268d8c55663bd6e` |
 
 Source: the `AppleOvmfPkg` submodule here (`firmware/AppleOvmfPkg`, github.com/startergo/AppleOvmfPkg at commit
-`de11990`), built with its `tools/build-ovmf.sh DEBUG` (md5 `0ed24d2a`). It adds what the HD 5870 Mac
+`99de168`), built with its `tools/build-ovmf.sh DEBUG` (md5 `c21c162e`). It adds what the HD 5870 Mac
 Edition ROM's UGA-only EFI driver needs: no 64-bit PCI window by default, so the card's 64-bit BARs stay below 4 GiB
 (fw_cfg `opt/ovmf/X-PciMmio64Mb` still opens one); Apple's DevicePathPropertyDatabase; GOP over UGA and a minimal
 AppleGraphicsPolicy; per-display `@N,<name>` properties. The card's framebuffer is handed to boot.efi and the kernel
@@ -19,7 +19,8 @@ only when it lies inside one of the card's memory BARs below 4 GiB (with a 64-bi
 reported VRAM above 4 GiB from the BAR's low 32 bits, and the 10.6.4 kernel drew its console into RAM). Discs with
 only an Apple Partition Map (the Snow Leopard Server 10.6.3 install disc) are read through OpenCorePkg's
 OpenPartitionDxe. With the ROM the card shows the firmware's console and boot.efi, and the 10.6.4 restore DVD's ATI
-driver gets `ATY,bin_image` and the display properties. It also carries the 10.6.4 DVD's two kernel fixes (a low page,
+driver gets `ATY,bin_image` and the display properties. Its HFS+ driver (AppleOvmfPkg/OpenHfsPlus, a copy of OpenCorePkg's) reads files in more than 8 fragments
+through the volume's extents overflow file: the 10.7.5 recovery's kernelcache lies in 45. It also carries the 10.6.4 DVD's two kernel fixes (a low page,
 the `slto_us` limit).
 
 Holding Cmd-R from power-on boots the Recovery HD. That needs the USB keyboard (`-device usb-kbd`, which the app
