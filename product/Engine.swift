@@ -606,6 +606,10 @@ enum Engine {
             "-qmp", "unix:\(m.qmp.path),server=on,wait=off",
         ]
         a += toolsArguments(m)   // after the USB controllers: the Tools drive sits on EHC2
+        // diagnostics: the AppleOvmfPkg DEBUG firmware's console (port 0x402) into a file
+        if let f = ProcessInfo.processInfo.environment["VMQEMU3D_FWLOG"] {
+            a += ["-debugcon", "file:" + f.replacingOccurrences(of: ",", with: ",,"), "-global", "isa-debugcon.iobase=0x402"]
+        }
         return a
     }
 
