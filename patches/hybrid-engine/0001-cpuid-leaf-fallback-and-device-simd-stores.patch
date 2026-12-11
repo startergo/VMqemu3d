@@ -1,0 +1,287 @@
+diff --git a/Source/HybridHypervisor/Monitor/monitor.c b/Source/HybridHypervisor/Monitor/monitor.c
+index a98769df..f554a6e1 100644
+--- a/Source/HybridHypervisor/Monitor/monitor.c
++++ b/Source/HybridHypervisor/Monitor/monitor.c
+@@ -2935,6 +2935,130 @@ static u64 arm_address(u32 w, const ArmAccess *a) {
+ }
+ static bool arm_splits(u64 ea, const ArmAccess *a) { return (ea & 0xfff) + a->bytes > 4096; }
+ 
++// SIMD&FP loads and stores in the forms emit_sse.c's vldst emits (unsigned immediate, unscaled immediate, register offset; B, H, S, D, Q),
++// for a device: they become 4- and 8-byte MMIO accesses here instead of a fallback (VMqemu3d: WindowServer's GL vertex writes into a
++// VRAM mapping were ~600k fallbacks per vCPU per 110 s, ~6.6 us each on TCG). No writeback forms are emitted, none are accepted.
++typedef struct {
++    u8 bytes, vt, rn;
++    bool load;
++} ArmVAccess;
++
++static bool arm_decode_v(u32 w, ArmVAccess *a, u64 *ea) {
++    u32 cls = w & 0x3F000000u, size = w >> 30, opc = (w >> 22) & 3, lg;
++    if (cls != 0x3C000000u && cls != 0x3D000000u)
++        return false;
++    if (opc >= 2) {
++        if (size != 0)
++            return false;
++        lg = 4;
++        a->load = opc == 3;
++    } else {
++        lg = size;
++        a->load = opc == 1;
++    }
++    a->bytes = (u8)(1u << lg);
++    a->vt = w & 31;
++    a->rn = (w >> 5) & 31;
++    u64 base = c->x[a->rn]; // never sp: the translator reaches guest memory through general registers
++    if (cls == 0x3D000000u) {
++        *ea = base + ((u64)((w >> 10) & 0xfff) << lg);
++    } else if (w & (1u << 21)) {
++        if (((w >> 10) & 3) != 2)
++            return false;
++        u32 rm = (w >> 16) & 31, option = (w >> 13) & 7;
++        u64 off = rm == 31 ? 0 : c->x[rm];
++        if (option == 2)
++            off = (u32)off;
++        else if (option == 6)
++            off = (u64)(i64)(int32_t)off;
++        else if (option != 3 && option != 7)
++            return false;
++        *ea = base + ((w & (1u << 12)) ? off << lg : off);
++    } else {
++        if (((w >> 10) & 3) != 0)
++            return false; // pre- and post-index are never emitted
++        *ea = base + (u64)((i64)(int32_t)(w << 11) >> 23);
++    }
++    return true;
++}
++
++// The guest's vector registers are live in the hardware's: the monitor is built -mgeneral-regs-only and never touches them.
++// As raw words: -mgeneral-regs-only leaves the assembler without the FP registers. The address is pinned in x16.
++static void vreg_get(u32 v, u8 *buf) {
++    register u8 *x16 __asm__("x16") = buf;
++    switch (v) {
++    case 0: __asm__ volatile(".inst 0x3d800200" : : "r"(x16) : "memory"); break; // str q0, [x16]
++    case 1: __asm__ volatile(".inst 0x3d800201" : : "r"(x16) : "memory"); break; // str q1, [x16]
++    case 2: __asm__ volatile(".inst 0x3d800202" : : "r"(x16) : "memory"); break; // str q2, [x16]
++    case 3: __asm__ volatile(".inst 0x3d800203" : : "r"(x16) : "memory"); break; // str q3, [x16]
++    case 4: __asm__ volatile(".inst 0x3d800204" : : "r"(x16) : "memory"); break; // str q4, [x16]
++    case 5: __asm__ volatile(".inst 0x3d800205" : : "r"(x16) : "memory"); break; // str q5, [x16]
++    case 6: __asm__ volatile(".inst 0x3d800206" : : "r"(x16) : "memory"); break; // str q6, [x16]
++    case 7: __asm__ volatile(".inst 0x3d800207" : : "r"(x16) : "memory"); break; // str q7, [x16]
++    case 8: __asm__ volatile(".inst 0x3d800208" : : "r"(x16) : "memory"); break; // str q8, [x16]
++    case 9: __asm__ volatile(".inst 0x3d800209" : : "r"(x16) : "memory"); break; // str q9, [x16]
++    case 10: __asm__ volatile(".inst 0x3d80020a" : : "r"(x16) : "memory"); break; // str q10, [x16]
++    case 11: __asm__ volatile(".inst 0x3d80020b" : : "r"(x16) : "memory"); break; // str q11, [x16]
++    case 12: __asm__ volatile(".inst 0x3d80020c" : : "r"(x16) : "memory"); break; // str q12, [x16]
++    case 13: __asm__ volatile(".inst 0x3d80020d" : : "r"(x16) : "memory"); break; // str q13, [x16]
++    case 14: __asm__ volatile(".inst 0x3d80020e" : : "r"(x16) : "memory"); break; // str q14, [x16]
++    case 15: __asm__ volatile(".inst 0x3d80020f" : : "r"(x16) : "memory"); break; // str q15, [x16]
++    case 16: __asm__ volatile(".inst 0x3d800210" : : "r"(x16) : "memory"); break; // str q16, [x16]
++    case 17: __asm__ volatile(".inst 0x3d800211" : : "r"(x16) : "memory"); break; // str q17, [x16]
++    case 18: __asm__ volatile(".inst 0x3d800212" : : "r"(x16) : "memory"); break; // str q18, [x16]
++    case 19: __asm__ volatile(".inst 0x3d800213" : : "r"(x16) : "memory"); break; // str q19, [x16]
++    case 20: __asm__ volatile(".inst 0x3d800214" : : "r"(x16) : "memory"); break; // str q20, [x16]
++    case 21: __asm__ volatile(".inst 0x3d800215" : : "r"(x16) : "memory"); break; // str q21, [x16]
++    case 22: __asm__ volatile(".inst 0x3d800216" : : "r"(x16) : "memory"); break; // str q22, [x16]
++    case 23: __asm__ volatile(".inst 0x3d800217" : : "r"(x16) : "memory"); break; // str q23, [x16]
++    case 24: __asm__ volatile(".inst 0x3d800218" : : "r"(x16) : "memory"); break; // str q24, [x16]
++    case 25: __asm__ volatile(".inst 0x3d800219" : : "r"(x16) : "memory"); break; // str q25, [x16]
++    case 26: __asm__ volatile(".inst 0x3d80021a" : : "r"(x16) : "memory"); break; // str q26, [x16]
++    case 27: __asm__ volatile(".inst 0x3d80021b" : : "r"(x16) : "memory"); break; // str q27, [x16]
++    case 28: __asm__ volatile(".inst 0x3d80021c" : : "r"(x16) : "memory"); break; // str q28, [x16]
++    case 29: __asm__ volatile(".inst 0x3d80021d" : : "r"(x16) : "memory"); break; // str q29, [x16]
++    case 30: __asm__ volatile(".inst 0x3d80021e" : : "r"(x16) : "memory"); break; // str q30, [x16]
++    case 31: __asm__ volatile(".inst 0x3d80021f" : : "r"(x16) : "memory"); break; // str q31, [x16]
++    }
++}
++static void vreg_set(u32 v, const u8 *buf) {
++    register const u8 *x16 __asm__("x16") = buf;
++    switch (v) {
++    case 0: __asm__ volatile(".inst 0x3dc00200" : : "r"(x16) : "memory"); break; // ldr q0, [x16]
++    case 1: __asm__ volatile(".inst 0x3dc00201" : : "r"(x16) : "memory"); break; // ldr q1, [x16]
++    case 2: __asm__ volatile(".inst 0x3dc00202" : : "r"(x16) : "memory"); break; // ldr q2, [x16]
++    case 3: __asm__ volatile(".inst 0x3dc00203" : : "r"(x16) : "memory"); break; // ldr q3, [x16]
++    case 4: __asm__ volatile(".inst 0x3dc00204" : : "r"(x16) : "memory"); break; // ldr q4, [x16]
++    case 5: __asm__ volatile(".inst 0x3dc00205" : : "r"(x16) : "memory"); break; // ldr q5, [x16]
++    case 6: __asm__ volatile(".inst 0x3dc00206" : : "r"(x16) : "memory"); break; // ldr q6, [x16]
++    case 7: __asm__ volatile(".inst 0x3dc00207" : : "r"(x16) : "memory"); break; // ldr q7, [x16]
++    case 8: __asm__ volatile(".inst 0x3dc00208" : : "r"(x16) : "memory"); break; // ldr q8, [x16]
++    case 9: __asm__ volatile(".inst 0x3dc00209" : : "r"(x16) : "memory"); break; // ldr q9, [x16]
++    case 10: __asm__ volatile(".inst 0x3dc0020a" : : "r"(x16) : "memory"); break; // ldr q10, [x16]
++    case 11: __asm__ volatile(".inst 0x3dc0020b" : : "r"(x16) : "memory"); break; // ldr q11, [x16]
++    case 12: __asm__ volatile(".inst 0x3dc0020c" : : "r"(x16) : "memory"); break; // ldr q12, [x16]
++    case 13: __asm__ volatile(".inst 0x3dc0020d" : : "r"(x16) : "memory"); break; // ldr q13, [x16]
++    case 14: __asm__ volatile(".inst 0x3dc0020e" : : "r"(x16) : "memory"); break; // ldr q14, [x16]
++    case 15: __asm__ volatile(".inst 0x3dc0020f" : : "r"(x16) : "memory"); break; // ldr q15, [x16]
++    case 16: __asm__ volatile(".inst 0x3dc00210" : : "r"(x16) : "memory"); break; // ldr q16, [x16]
++    case 17: __asm__ volatile(".inst 0x3dc00211" : : "r"(x16) : "memory"); break; // ldr q17, [x16]
++    case 18: __asm__ volatile(".inst 0x3dc00212" : : "r"(x16) : "memory"); break; // ldr q18, [x16]
++    case 19: __asm__ volatile(".inst 0x3dc00213" : : "r"(x16) : "memory"); break; // ldr q19, [x16]
++    case 20: __asm__ volatile(".inst 0x3dc00214" : : "r"(x16) : "memory"); break; // ldr q20, [x16]
++    case 21: __asm__ volatile(".inst 0x3dc00215" : : "r"(x16) : "memory"); break; // ldr q21, [x16]
++    case 22: __asm__ volatile(".inst 0x3dc00216" : : "r"(x16) : "memory"); break; // ldr q22, [x16]
++    case 23: __asm__ volatile(".inst 0x3dc00217" : : "r"(x16) : "memory"); break; // ldr q23, [x16]
++    case 24: __asm__ volatile(".inst 0x3dc00218" : : "r"(x16) : "memory"); break; // ldr q24, [x16]
++    case 25: __asm__ volatile(".inst 0x3dc00219" : : "r"(x16) : "memory"); break; // ldr q25, [x16]
++    case 26: __asm__ volatile(".inst 0x3dc0021a" : : "r"(x16) : "memory"); break; // ldr q26, [x16]
++    case 27: __asm__ volatile(".inst 0x3dc0021b" : : "r"(x16) : "memory"); break; // ldr q27, [x16]
++    case 28: __asm__ volatile(".inst 0x3dc0021c" : : "r"(x16) : "memory"); break; // ldr q28, [x16]
++    case 29: __asm__ volatile(".inst 0x3dc0021d" : : "r"(x16) : "memory"); break; // ldr q29, [x16]
++    case 30: __asm__ volatile(".inst 0x3dc0021e" : : "r"(x16) : "memory"); break; // ldr q30, [x16]
++    case 31: __asm__ volatile(".inst 0x3dc0021f" : : "r"(x16) : "memory"); break; // ldr q31, [x16]
++    }
++}
++
+ static bool is_ram(u64 gpa);
+ static void pt_slot_changed(u64 gpa);
+ 
+@@ -3443,8 +3567,40 @@ static void handle_data_abort(bool lower) {
+             return;
+         }
+         ArmAccess a;
+-        if (!arm_decode(*(u32 *)c->elr, &a))
+-            stop(STOP_UNSUPPORTED, rip_here(c->elr), 4, far, esr); // pair, atomic or SIMD access to a device
++        if (!arm_decode(*(u32 *)c->elr, &a)) {
++            ArmVAccess va;
++            u64 vea;
++            // stores only: a SIMD load from a device stays the host's (rare; the engine's hybrid test relies on that fallback)
++            if (arm_decode_v(*(u32 *)c->elr, &va, &vea) && !va.load && (vea & 0xfff) + va.bytes <= 4096 &&
++                (far & ~0xfffULL) == (vea & ~0xfffULL) &&
++                (w.gpa & ~0xfffULL) != c->hybrid_apic_page && !vapic_owns(w.gpa)) {
++                u64 gpa = (w.gpa & ~0xfffULL) | (vea & 0xfff);
++                u8 buf[16] = {0};
++                if (!va.load)
++                    vreg_get(va.vt, buf);
++                for (u32 off = 0; off < va.bytes; off += 8) {
++                    u32 n = va.bytes - off < 8 ? va.bytes - off : 8;
++                    u64 v = 0;
++                    for (u32 i = 0; i < n; i++)
++                        v |= (u64)buf[off + i] << (8 * i);
++                    c->req_a[0] = gpa + off;
++                    c->req_a[1] = n;
++                    c->req_a[2] = !va.load;
++                    c->req_a[3] = v;
++                    c->req_a[4] = 0;
++                    c->stat_mmio++;
++                    hostcall(HC_MMIO);
++                    if (va.load)
++                        for (u32 i = 0; i < n; i++)
++                            buf[off + i] = (u8)(c->req_r[0] >> (8 * i));
++                }
++                if (va.load)
++                    vreg_set(va.vt, buf); // an S, D load clears the rest of the register, as LDR does
++                c->elr += 4;
++                return;
++            }
++            stop(STOP_UNSUPPORTED, rip_here(c->elr), 4, far, esr); // pair, atomic or other SIMD access to a device
++        }
+         if (arm_splits(arm_address(*(u32 *)c->elr, &a), &a))
+             stop(STOP_UNSUPPORTED, rip_here(c->elr), 15, far, esr); // part of it is on another page
+         u64 val = a.rt == 31 ? 0 : c->x[a.rt];
+@@ -6150,6 +6306,8 @@ void mon_sync(void) {
+                 // here at every call but this one. So a leaf asked again with no call between has the answer the host would give. Leaves
+                 // 4xxxxxxx are calls with effects, VIMV among them: never kept, and they drop the rest.
+                 u32 leaf = (u32)c->x[0], sub = (u32)c->x[1];
++                if (c->hybrid && c->fallback_cpuid_leaf && leaf == c->fallback_cpuid_leaf)
++                    stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_CPUID_LEAF, leaf, 0);
+                 if (c->cr4 != me->cpuid_cr4 || c->xcr0 != me->cpuid_xcr0) {
+                     me->cpuid_stamp++;
+                     me->cpuid_cr4 = c->cr4;
+diff --git a/Source/HybridHypervisor/Sources/CEngine/include/engine_abi.h b/Source/HybridHypervisor/Sources/CEngine/include/engine_abi.h
+index f4bfcc3a..a99bafa0 100644
+--- a/Source/HybridHypervisor/Sources/CEngine/include/engine_abi.h
++++ b/Source/HybridHypervisor/Sources/CEngine/include/engine_abi.h
+@@ -298,6 +298,7 @@ enum {
+     FB_FETCH_NOT_RAM, // a[3] gpa
+     FB_CLTS, // only with LC_HVDBT_CLTS_TCG=1, to compare
+     FB_VMPORT, // the VMware backdoor port: its device model reads and writes the CPU's registers, which only TCG's CPU can show it
++    FB_CPUID_LEAF, // CPUID of EngineConfig.fallback_cpuid_leaf: the host's model of that leaf uses the CPU's registers and memory
+     FB_X87, // an x87 operation with an exception unmasked or pending (only TCG raises #MF), or fsin/fcos of an argument the monitor leaves to TCG; a[3] its opcode
+ };
+ 
+@@ -479,6 +480,7 @@ typedef struct {
+     uint64_t prof_svc_ticks[128], prof_abort_ticks[4], prof_abort_n[4], prof_irq_ticks, prof_irq_n;
+     uint64_t prof_fill_kind[4]; // shadow fills: 0 user private, 1 user shared region, 2 kernel, 3 user under 4 GB
+     uint64_t tsc_aux;
++    uint32_t fallback_cpuid_leaf; // EngineConfig.fallback_cpuid_leaf (hybrid only)
+ } EngineCtx;
+ _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing per-vCPU slot");
+ // Monitor/vectors.s reads these from x18 with fixed offsets.
+diff --git a/Source/HybridHypervisor/Sources/CEngine/include/engine_api.h b/Source/HybridHypervisor/Sources/CEngine/include/engine_api.h
+index 8a961325..3ff1bced 100644
+--- a/Source/HybridHypervisor/Sources/CEngine/include/engine_api.h
++++ b/Source/HybridHypervisor/Sources/CEngine/include/engine_api.h
+@@ -52,6 +52,9 @@ typedef struct {
+     // Another CPU emulator owns the machine, and takes single instructions back on ENGINE_RUN_FALLBACK: hlt, rare x87, unknown opcodes, far control
+     // flow, any MSR outside the syscall family, the APIC. In-VM APIC is off, interrupts come through has_interrupt_waiting and acknowledge_interrupt.
+     bool hybrid;
++    // Hybrid: CPUID with EAX = this leaf (nonzero) goes to the host CPU emulator (ENGINE_RUN_FALLBACK, FB_CPUID_LEAF) instead of the
++    // CPUID host call, for a host model that reads and writes registers beyond EAX-EDX or guest memory (VMqemu3d's guest agent)
++    uint32_t fallback_cpuid_leaf;
+ } EngineConfig;
+ 
+ typedef enum {
+diff --git a/Source/HybridHypervisor/Sources/Engine/Engine.swift b/Source/HybridHypervisor/Sources/Engine/Engine.swift
+index 5af2dbba..019c4ddc 100644
+--- a/Source/HybridHypervisor/Sources/Engine/Engine.swift
++++ b/Source/HybridHypervisor/Sources/Engine/Engine.swift
+@@ -64,6 +64,7 @@ public struct EngineOptions {
+     public var ramBelow4G: UInt64 = 0
+     /// Another CPU emulator owns the machine and takes single instructions back: see `ENGINE_RUN_FALLBACK`.
+     public var hybrid = false
++    public var fallbackCPUIDLeaf: UInt32 = 0  // EngineConfig.fallback_cpuid_leaf
+     public init() {}
+ }
+ 
+@@ -473,6 +474,7 @@ public final class Engine {
+         ctx.pointee.apic_id = cpuIndex << 24
+         ctx.pointee.ram_size = ramTop
+         ctx.pointee.hybrid = options.hybrid ? 1 : 0
++        ctx.pointee.fallback_cpuid_leaf = options.hybrid ? options.fallbackCPUIDLeaf : 0
+         let environment = ProcessInfo.processInfo.environment
+         ctx.pointee.profile_mmu_observations = latencyTracing || environment["LC_HVDBT_MMU_OBSERVATIONS"] == "1" ? 1 : 0
+         ctx.pointee.keeper_inactive_guard = (options.hybrid ? (environment["LC_HVDBT_KEEPER_INACTIVE_GUARD"] != "0") : (environment["LC_HVDBT_KEEPER_INACTIVE_GUARD"] == "1")) ? 1 : 0
+@@ -1068,6 +1070,7 @@ public final class Engine {
+             case Int(FB_FETCH_NOT_RAM): return "fetch from a page outside RAM"
+             case Int(FB_CLTS): return "clts, on TCG by request"
+             case Int(FB_VMPORT): return "vmport: its model uses the CPU's registers"
++            case Int(FB_CPUID_LEAF): return "cpuid leaf \(hex(a.3)): its model uses the CPU's registers and memory"
+             default: return "fallback \(a.2)"
+             }
+         }
+diff --git a/Source/HybridHypervisor/Sources/Engine/EngineAPI.swift b/Source/HybridHypervisor/Sources/Engine/EngineAPI.swift
+index d77e7a6a..485c6dcc 100644
+--- a/Source/HybridHypervisor/Sources/Engine/EngineAPI.swift
++++ b/Source/HybridHypervisor/Sources/Engine/EngineAPI.swift
+@@ -84,6 +84,7 @@ public func engine_create(_ config: UnsafePointer<EngineConfig>, _ ops: UnsafePo
+     options.hostRAM = config.pointee.ram_host
+     options.ramBelow4G = config.pointee.ram_below_4g
+     options.hybrid = config.pointee.hybrid
++    options.fallbackCPUIDLeaf = config.pointee.fallback_cpuid_leaf
+     let engine: Engine
+     do {
+         engine = try Engine(options: options)
+diff --git a/Source/HybridHypervisor/Sources/engine-run/CAPIHarness.swift b/Source/HybridHypervisor/Sources/engine-run/CAPIHarness.swift
+index 57adcf78..d33add6e 100644
+--- a/Source/HybridHypervisor/Sources/engine-run/CAPIHarness.swift
++++ b/Source/HybridHypervisor/Sources/engine-run/CAPIHarness.swift
+@@ -67,7 +67,7 @@ final class CAPIHarness {
+ 
+     func run(image: MachOImage) -> Int32 {
+         CAPIHarness.current = self
+-        var config = EngineConfig(ram_bytes: 2 << 30, ram_host: nil, kernel_model: true, precise_flags: true, tso: true, tzcnt_lzcnt: ProcessInfo.processInfo.environment["ENGINE_TZCNT"] != nil, ram_below_4g: 0, hybrid: false)
++        var config = EngineConfig(ram_bytes: 2 << 30, ram_host: nil, kernel_model: true, precise_flags: true, tso: true, tzcnt_lzcnt: ProcessInfo.processInfo.environment["ENGINE_TZCNT"] != nil, ram_below_4g: 0, hybrid: false, fallback_cpuid_leaf: 0)
+         var ops = EngineMachineOps(
+             opaque: nil,
+             mmio_read: { _, gpa, _ in CAPIHarness.current!.deviceRegisters[gpa] ?? 0 },
+diff --git a/Source/HybridHypervisor/Sources/engine-run/HybridHarness.swift b/Source/HybridHypervisor/Sources/engine-run/HybridHarness.swift
+index 8bb2b726..d665bcec 100644
+--- a/Source/HybridHypervisor/Sources/engine-run/HybridHarness.swift
++++ b/Source/HybridHypervisor/Sources/engine-run/HybridHarness.swift
+@@ -220,7 +220,7 @@ final class HybridHarness {
+         ram = engine_test_shared_ram(total)
+         var config = EngineConfig(
+             ram_bytes: total, ram_host: ram, kernel_model: true, precise_flags: true, tso: true, tzcnt_lzcnt: false,
+-            ram_below_4g: below, hybrid: true)
++            ram_below_4g: below, hybrid: true, fallback_cpuid_leaf: 0)
+         var ops = EngineMachineOps(
+             opaque: nil,
+             mmio_read: { _, gpa, _ in gpa &* 3 },

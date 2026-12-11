@@ -149,3 +149,7 @@
 0083-qemu-evergreen-lockfree-kick-vblank-read-viewer-copy.patch
 # 0084 2026-12-11: QEMU 8070ceefd: hybrid x86 engine hooks + hvdbt.c (VirtualIntelMacOnAppleSilicon 8665de27, MIT); linked by build-qemu.sh HVDBT_ENGINE, on with LC_HVDBT=1 — applies after 0083
 0084-qemu-hybrid-x86-engine-hooks.patch
+# 0085 2026-12-11: QEMU bb803c8d5: hvdbt hands the pt-agent CPUID leaf to TCG (needs patches/hybrid-engine/0001) — applies after 0084
+0085-qemu-hvdbt-pt-agent-cpuid-leaf-fallback.patch
+# 0086 2026-12-11: QEMU 1d39be12b: evergreen acknowledges UPLL control requests (boot poll of 0x718 gone) — applies after 0085
+0086-qemu-evergreen-upll-ctlreq-ack.patch

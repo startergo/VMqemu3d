@@ -1,0 +1,40 @@
+From 1d39be12b6775a4086a2495b80f654e31f3bff48 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 13:07:11 -0500
+Subject: [PATCH 2/2] ati-evergreen: acknowledge UPLL control requests
+ (CG_UPLL_FUNC_CNTL CTLACK|CTLACK2 while CTLREQ is set)
+
+AMDRadeonX3000's CAIL program_upll sets UPLL_CTLREQ and waits for both ack bits (mask/value 0xc0000000). Never acknowledged, each wait ran to its timeout: 0x718 read 3.3-3.6M times (TCG) / 1.35-1.38M (engine) in the boot's first perf interval; with the ack it is not among the top reads (first interval 42943-98202 reads in all).
+---
+ hw/display/ati-evergreen-stub.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 9db7a8661..178919324 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -162,6 +162,7 @@ static const struct { hwaddr off; uint32_t bits; } eg_atom_done[] = {
+ /* display interrupts, CRTC0 (Linux evergreend.h) */
+ #define DISP_INTERRUPT_STATUS 0x60f4  /* [3] LB_D1_VBLANK_INTERRUPT */
+ #define D1_INT_MASK     0x6b40      /* [0] VBLANK_INT_MASK */
++#define CG_UPLL_FUNC_CNTL 0x718     /* [3] UPLL_CTLREQ; [30] UPLL_CTLACK, [31] UPLL_CTLACK2 (Linux evergreend.h) */
+ #define D1_VBLANK_STATUS 0x6bbc     /* [0] VBLANK_OCCURRED, [4] VBLANK_ACK (write), [17] INTERRUPT_TYPE */
+ #define D1_CRTC_FRAME_COUNT 0x6e98  /* CRTC_STATUS_FRAME_COUNT */
+ /* Memory controller: FB aperture and VM context 0 (the GART), evergreend.h */
+@@ -545,6 +546,13 @@ static uint64_t eg_reg_read(AtiEgStub *s, hwaddr off, unsigned size, const char
+                 stl_le_p(&s->regs[off & ~3], ldl_le_p(&s->regs[off & ~3]) | eg_atom_done[i].bits);
+             }
+         }
++    } else if ((off & ~3) == CG_UPLL_FUNC_CNTL) {
++        /* the UVD PLL answers a control request: AMDRadeonX3000's program_upll (CAIL) sets UPLL_CTLREQ, then
++         * Cail_MCILWaitFor waits for CTLACK | CTLACK2 (mask and value 0xc0000000, timeout 0xbb8), as Linux's
++         * radeon_uvd_send_upll_ctlreq does.  Never acknowledged, each request ran to its timeout during boot: 0x718
++         * read 1393126 (engine) / 4267579 (TCG) times in the boot's first perf interval */
++        uint32_t v = ldl_le_p(&s->regs[CG_UPLL_FUNC_CNTL]) & ~0xc0000000u;
++        stl_le_p(&s->regs[CG_UPLL_FUNC_CNTL], v | ((v & 0x8u) ? 0xc0000000u : 0));
+     } else if ((off & ~3) == DMA_STATUS_REG) {
+         /* the async DMA engine is not emulated and is never given work (no DMA_RB_WPTR write in any boot):
+          * idle.  ATIRadeonX3000AMDR7xxDMAEngine::isIdle() returns bit 0 of this register; read as busy, a vCPU
+-- 
+2.54.0
+
