@@ -1,0 +1,75 @@
+From 798cf723df7d3912796fe97145a5ff7a134b43c6 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 22:17:57 -0500
+Subject: [PATCH] evergreen: SMC_STOP_MODE after PPSMC_MSG_Halt
+
+SMC_IO (0x208) bit 2 SMC_STOP_MODE is the SMC's status: PPSMC_MSG_Halt (0x10)
+sets it, PPSMC_MSG_Resume (0x11) and holding the SMC in reset (SMC_RST_N 0)
+clear it; guest writes keep it. AMD5000Controller's TF_PhwNIslands_HaltSMC
+waits for it (rv770_WaitForSmcInactive); without it every halt was a 2 s busy
+poll of 0x208: 910648 reads in the 45 s after one S3 wake of 10.9.5 Recovery,
+and 2008 ms for the framebuffer's 2 -> 0 at every sleep. With it: 0x208 off the
+busy-register list of the same window, no 2 -> 0 delay line. GpuTest 0.7.0 on
+10.9.5 (10 tests): pictures as before.
+---
+ hw/display/ati-evergreen-stub.c | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 2a57ec47f..e1881f1df 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -25,6 +25,8 @@
+  *   CRTC_STATUS (0x6e8c + crtc): V_BLANK for 0.7 ms of each 60 Hz frame of guest time while the CRTC is enabled;
+  *   SMC_SRAM_ADDR/SMC_SRAM_DATA (0x200/0x204): a 64 KiB SMC SRAM (auto-increment unless bit 16 of the address);
+  *   SMC_MSG (0x20c): every host message is answered OK (HOST_SMC_RESP = 1); the SMC firmware itself is not run;
++ *   SMC_IO (0x208): SMC_STOP_MODE (bit 2) is device-owned: set by PPSMC_MSG_Halt (0x10), cleared by PPSMC_MSG_Resume
++ *     (0x11) and by holding the SMC in reset (SMC_RST_N, bit 0, written 0); guest writes keep its value;
+  *   0x17a4: bit 2 reads as set.  The Mac Edition ROM's UGA driver (CypLangur.efi) gates its whole display setup
+  *     (UgaDraw, AppleFramebufferInfo, the ATY,* properties) on (0x17a4 & 4); hardware meaning not known.
+  *
+@@ -79,6 +81,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(AtiEgStub, ATI_EG_STUB)
+ #define SMC_SRAM_ADDR   0x200   /* [15:0] byte address; bit 16 SMC_SRAM_AUTO_INC_DIS */
+ #define SMC_SRAM_DATA   0x204
+ #define SMC_MSG         0x20c   /* [7:0] HOST_SMC_MSG, [15:8] HOST_SMC_RESP (1 = OK) */
++#define SMC_IO          0x208   /* [0] SMC_RST_N, [2] SMC_STOP_MODE (status), [11] SMC_CLK_EN (rv770d.h) */
++#define SMC_STOP_MODE   (1u << 2)
++#define PPSMC_MSG_HALT  0x10
++#define PPSMC_MSG_RESUME 0x11
+ #define EG_FRAME_NS     16666667ull     /* CRTC_STATUS V_BLANK timing: 60 Hz frames ... */
+ #define EG_VBLANK_NS    700000ull       /* ... with a 0.7 ms vertical blank (45 of 1125 lines at 1080p) */
+ static int eg_crtc_status_reg(hwaddr r)
+@@ -571,7 +577,15 @@ static void eg_reg_write(AtiEgStub *s, hwaddr off, uint64_t val, unsigned size,
+     }
+     eg_log(s, 'W', off, val, size, ++s->wcount[off / 4], via);
+     uint32_t vbl_old = ldl_le_p(&s->regs[D1_VBLANK_STATUS]);
++    uint32_t smc_io_old = ldl_le_p(&s->regs[SMC_IO]);
+     stn_le_p(&s->regs[off], size, val);
++    if ((off & ~3) == SMC_IO) {
++        /* SMC_STOP_MODE is the SMC's status, not the host's: keep it across the read-modify-writes of RST_N /
++         * CLK_EN (rv770_StartSmc, rv770_StartSmcClock); holding the SMC in reset leaves stop mode */
++        uint32_t io = ldl_le_p(&s->regs[SMC_IO]);
++        io = (io & ~SMC_STOP_MODE) | ((io & 1u) ? (smc_io_old & SMC_STOP_MODE) : 0);
++        stl_le_p(&s->regs[SMC_IO], io);
++    }
+     if ((off & ~3) == 0x69f0 || (off & ~3) == 0x69f0 + 0xc00) {
+         /* DC_LUT_30_COLOR (CRTC0 / CRTC1): the write advances DC_LUT_RW_INDEX (0x69e4).  ATI5000Controller's
+          * R800SharedController::setPaletteEntry writes the colour, then polls RW_INDEX for index + 1 (256 x
+@@ -596,6 +610,14 @@ static void eg_reg_write(AtiEgStub *s, hwaddr off, uint64_t val, unsigned size,
+         uint32_t m = ldl_le_p(&s->regs[SMC_MSG]);
+ 
+         stl_le_p(&s->regs[SMC_MSG], (m & ~0xff00u) | ((m & 0xff) ? 0x100u : 0));
++        /* PPSMC_MSG_Halt puts the SMC in stop mode, which TF_PhwNIslands_HaltSMC then waits for
++         * (rv770_WaitForSmcInactive: SMC_IO & SMC_STOP_MODE, a 2 s busy poll without it, 910648 reads of 0x208 in
++         * the 45 s after one S3 wake of 10.9.5 Recovery); PPSMC_MSG_Resume leaves it */
++        if ((m & 0xff) == PPSMC_MSG_HALT) {
++            stl_le_p(&s->regs[SMC_IO], ldl_le_p(&s->regs[SMC_IO]) | SMC_STOP_MODE);
++        } else if ((m & 0xff) == PPSMC_MSG_RESUME) {
++            stl_le_p(&s->regs[SMC_IO], ldl_le_p(&s->regs[SMC_IO]) & ~SMC_STOP_MODE);
++        }
+     }
+     if ((off & ~3) == EG_CNT27_LATCH && (val & 1)) {
+         /* latch the free-running 27 MHz counter (guest virtual time) into 0x3f38; CypLangur.efi's Delay(us) writes
+-- 
+2.54.0
+

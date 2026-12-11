@@ -107,9 +107,11 @@ enum CardROM {
 struct MachineConfig: Codable, Equatable {
     var name: String
     var memoryGB: Int = 4
-    /// CPU packages (a Mac Pro has one or two processors) and cores in each
-    var sockets: Int = 1
-    var cores: Int = 1
+    /// CPU packages (a Mac Pro has one or two processors) and cores in each.  New machines get 2 x 2: with one CPU,
+    /// AppleIntel8254XEthernet (10.7 / 10.9 Recovery) livelocks on S3 wake (it arms IMS before its enabled flag and its
+    /// interrupt filter ignores the latched LSC; RESULTS 2026-12-10).  Saved machines without the keys keep 1 x 1.
+    var sockets: Int = 2
+    var cores: Int = 2
     var cpuCount: Int { sockets * cores }
     var network: Network = .nat
     var ssh: Bool = true

@@ -129,3 +129,5 @@
 0073-qemu-evergreen-staging-row-offset.patch
 # 0074 2026-12-10: QEMU a679aa977: evergreen LS constant banks, tessellation draws in the program cache, viewport scissor only with VPORT_SCISSOR_ENABLE — GpuTest TessMark draws — applies after 0073
 0074-qemu-evergreen-ls-constants-vport-scissor.patch
+# 0075 2026-12-10: QEMU 798cf723d: evergreen SMC_STOP_MODE after PPSMC_MSG_Halt (no 2 s halt polls at sleep / wake) — applies after 0074
+0075-qemu-evergreen-smc-stop-mode.patch
