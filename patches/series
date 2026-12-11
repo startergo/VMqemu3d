@@ -161,3 +161,5 @@
 0089-qemu-evergreen-ih-pointers-lockfree.patch
 # 0090 2026-12-11: QEMU 361dff2a9: deferred EOP fences — one commit per ring segment, one retire listener at a time (eop-batch, default on) — applies after 0089
 0090-qemu-evergreen-eop-batch.patch
+# 0091 2026-12-11: QEMU 05c208983: staging ring for per-draw transient bytes (constants, copied vertex / index / pixel buffers) — applies after 0090
+0091-qemu-evergreen-metal-staging-ring.patch

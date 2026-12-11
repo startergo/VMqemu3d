@@ -1,0 +1,144 @@
+From 05c208983f2176fb7804585e5f9de147140bd396 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 16:45:54 -0500
+Subject: [PATCH] ati-evergreen-metal: a staging ring for each draw's transient
+ bytes instead of per-draw Metal buffers
+
+The 8 KB constant block (bound once for both stages instead of two setVertexBytes/setFragmentBytes copies), vertex and pixel-shader buffers over 4 KB, and the index data of indexed draws are copied into one 32 MB shared buffer in 32 chunks; a chunk is reused only once the GPU has passed the last command buffer that used it, otherwise the draw makes its own buffer as before. Draw time per draw on the CP thread ~20 -> ~12 us; triangle 51142 -> 62722 / 57308.
+---
+ hw/display/ati-evergreen-metal.m | 72 ++++++++++++++++++++++++++++++--
+ 1 file changed, 68 insertions(+), 4 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index f7c127e59..f4c12326b 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -111,6 +111,14 @@
+     id<MTLSharedEvent> ev;          /* shared: the CPU side reads how far the GPU got (eg_metal_done) */
+     MTLSharedEventListener *lis;
+     uint64_t evn;
++    /* staging ring for a draw's transient bytes (constants, copied vertex / index / pixel buffers): one shared buffer
++     * in RING_CHUNKS chunks, each recording the last command buffer (evn + 1 while open) that used it; a chunk is
++     * entered only once the GPU has passed that value, else the draw falls back to its own buffer (no wait) */
++    id<MTLBuffer> ring;
++    uint8_t *ring_p;
++    uint32_t ring_head, ring_chunk;
++    uint64_t ring_seq[32];
++    _Atomic uint64_t st_ring_put, st_ring_fallback;
+     /* failed command buffers: counted by every buffer's completion handler (status Error), the last 16 kept */
+     _Atomic uint64_t cb_failed, fail_slot;
+     _Atomic int fail_inject;        /* test (QOM gpu-selftest fail-next): the next completed buffer counts as failed */
+@@ -1068,6 +1076,44 @@ static void enc_close(EgMetal *m)
+ 
+ /* the open command buffer (a new one waits for the previous one's signal); any open render pass is ended, so a
+  * caller adding its own encoder is ordered after it */
++#define RING_BYTES (32u << 20)
++#define RING_CHUNKS 32u
++#define RING_CHUNK (RING_BYTES / RING_CHUNKS)
++
++/* copy len bytes into the staging ring for the open command buffer: the ring and *off, or nil (the caller makes its own
++ * buffer).  Only between cb_begin and the commit (m->ev exists, m->evn + 1 is the open buffer's signal value). */
++static id<MTLBuffer> ring_put(EgMetal *m, const void *src, uint32_t len, NSUInteger *off)
++{
++    if (!m->ev || !len || len > RING_CHUNK / 4) {
++        return nil;
++    }
++    if (!m->ring) {
++        m->ring = [m->dev newBufferWithLength:RING_BYTES options:MTLResourceStorageModeShared];
++        if (!m->ring) {
++            return nil;
++        }
++        m->ring_p = (uint8_t *)m->ring.contents;
++        m->ring_head = 0;
++        m->ring_chunk = 0;
++    }
++    uint32_t h = (m->ring_head + 255u) & ~255u;
++    if (h / RING_CHUNK != m->ring_chunk || (h % RING_CHUNK) + len > RING_CHUNK) {
++        uint32_t c = (m->ring_chunk + 1) % RING_CHUNKS;
++        if (m->ring_seq[c] > m->ev.signaledValue) {   /* the GPU may still read that chunk */
++            atomic_fetch_add(&m->st_ring_fallback, 1);
++            return nil;
++        }
++        m->ring_chunk = c;
++        h = c * RING_CHUNK;
++    }
++    memcpy(m->ring_p + h, src, len);
++    m->ring_seq[m->ring_chunk] = m->evn + 1;
++    m->ring_head = h + len;
++    *off = h;
++    atomic_fetch_add(&m->st_ring_put, 1);
++    return m->ring;
++}
++
+ static id<MTLCommandBuffer> cb_begin(EgMetal *m)
+ {
+     enc_close(m);
+@@ -2705,12 +2751,20 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         [enc setDepthBias:d->zbias[0] slopeScale:d->zbias[1] clamp:0.0f];
+         [enc setCullMode:!(d->cull & 3) || (d->cull & 3) == 3 ? MTLCullModeNone : (d->cull & 1) ? MTLCullModeFront
+                                                                                                 : MTLCullModeBack];
+-        [enc setVertexBytes:d->cf length:512 * 16 atIndex:0];
++        NSUInteger cfo, rgo;
++        id<MTLBuffer> cfb = ring_put(m, d->cf, 512 * 16, &cfo), rgb;    /* (bound to the fragment stage too, below) */
++        if (cfb) {
++            [enc setVertexBuffer:cfb offset:cfo atIndex:0];
++        } else {
++            [enc setVertexBytes:d->cf length:512 * 16 atIndex:0];
++        }
+         [enc setVertexBytes:d->kcv_len ? d->kcv : zero length:d->kcv_len ? d->kcv_len : 16 atIndex:1];
+         if (d->vb_buf) {
+             [enc setVertexBuffer:(id<MTLBuffer>)d->vb_buf offset:0 atIndex:2];
+         } else if (d->vb_vram) {
+             [enc setVertexBuffer:m->vram offset:0 atIndex:2];
++        } else if (d->vb_len > 4096 && (rgb = ring_put(m, d->vb, d->vb_len, &rgo))) {
++            [enc setVertexBuffer:rgb offset:rgo atIndex:2];
+         } else if (d->vb_len > 4096) {
+             id<MTLBuffer> b = [[m->dev newBufferWithBytes:d->vb length:d->vb_len options:MTLResourceStorageModeShared]
+                                autorelease];
+@@ -2720,7 +2774,11 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         }
+         [enc setVertexBytes:&d->va length:sizeof(d->va) atIndex:3];
+         id<MTLBuffer> ixmb = nil;      /* the index buffer as a Metal buffer (vmain_ix's indexed draw) */
+-        if (d->ix_buf) {
++        NSUInteger ixo = 0;             /* its offset in that buffer (the staging ring) */
++        if (d->ix_len && (d->ix_len > 4096 || ixf) && !d->ix_buf && !d->ix_vram &&
++            (ixmb = ring_put(m, d->ix, d->ix_len, &ixo))) {
++            [enc setVertexBuffer:ixmb offset:ixo atIndex:4];
++        } else if (d->ix_buf) {
+             ixmb = (id<MTLBuffer>)d->ix_buf;
+             [enc setVertexBuffer:(id<MTLBuffer>)d->ix_buf offset:0 atIndex:4];
+         } else if (d->ix_vram) {
+@@ -2752,7 +2810,11 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             [enc setVertexBytes:d->hb length:sizeof(d->hb) atIndex:9];
+             [enc setTessellationFactorBuffer:ttf offset:0 instanceStride:0];
+         }
+-        [enc setFragmentBytes:d->cf length:512 * 16 atIndex:0];
++        if (cfb) {
++            [enc setFragmentBuffer:cfb offset:cfo atIndex:0];
++        } else {
++            [enc setFragmentBytes:d->cf length:512 * 16 atIndex:0];
++        }
+         [enc setFragmentBytes:d->kcp_len ? d->kcp : zero length:d->kcp_len ? d->kcp_len : 16 atIndex:1];
+         [enc setFragmentBytes:d->tsw length:sizeof(d->tsw) atIndex:2];
+         [enc setFragmentBytes:d->osw length:sizeof(d->osw) atIndex:3];
+@@ -2762,6 +2824,8 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             [enc setFragmentBuffer:(id<MTLBuffer>)d->pvb_buf offset:0 atIndex:4];
+         } else if (d->pvb_vram) {
+             [enc setFragmentBuffer:m->vram offset:0 atIndex:4];
++        } else if (d->pvb_len > 4096 && (rgb = ring_put(m, d->pvb, d->pvb_len, &rgo))) {
++            [enc setFragmentBuffer:rgb offset:rgo atIndex:4];
+         } else if (d->pvb_len > 4096) {
+             id<MTLBuffer> b = [[m->dev newBufferWithBytes:d->pvb length:d->pvb_len
+                                                   options:MTLResourceStorageModeShared] autorelease];
+@@ -2796,7 +2860,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             /* vmain_ix: the guest's indices drive Metal's vertex fetch; VGT_INDX_OFFSET is the base vertex */
+             [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:d->nverts
+                              indexType:d->va.idx[0] == 2 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
+-                           indexBuffer:ixmb indexBufferOffset:d->va.idx[2] instanceCount:MAX(d->ninst, 1)
++                           indexBuffer:ixmb indexBufferOffset:ixo + d->va.idx[2] instanceCount:MAX(d->ninst, 1)
+                             baseVertex:(NSInteger)(int32_t)d->va.idx[1] baseInstance:0];
+         } else if (!d->xshift) {
+             [enc drawPrimitives:d->lines == 2 ? MTLPrimitiveTypePoint : d->lines ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle vertexStart:0
+-- 
+2.54.0
+
