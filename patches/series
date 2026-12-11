@@ -133,3 +133,5 @@
 0075-qemu-evergreen-smc-stop-mode.patch
 # 0076 2026-12-10: QEMU d8d3b43f1: evergreen LDS_OQ_A / LDS_OQ_B pop the LDS return queue (GpuTest TessMark geometry) — applies after 0075
 0076-qemu-evergreen-lds-oq-pop.patch
+# 0077 2026-12-11: QEMU cb1dae436: evergreen 256 KiB program window; loop constant 0 = zero trips (GpuTest PixMark Piano) — applies after 0076
+0077-qemu-evergreen-prog-window-loop-zero.patch

@@ -1,0 +1,60 @@
+From cb1dae43689c905b2a744ec4b16b4bb3e158405d Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 23:58:02 -0500
+Subject: [PATCH] ati-evergreen: 256 KiB program window; loop constant 0 runs
+ zero trips
+
+GpuTest 0.7.0 PixMark Piano drew a black window.  Its pixel shader is larger
+than the 64 KiB program window (refused at byte 66432), and its LOOP_START_NO_AL
+at CF 112 uses loop constant 5, which Apple's driver never writes
+(SET_LOOP_CONST covers slots 0..3, LOAD_LOOP_CONST slots 0..1), so it reads 0.
+
+- Program windows grow to 256 KiB; the full window is still read and hashed
+  only on a pattern-cache miss.
+- A loop trip count of 0 emits a zero-iteration loop instead of refusing the
+  program.  Inferred from that program and the real HD 5770's picture, not
+  from AMD documentation.
+
+Piano now draws the piano room as on the real card.
+---
+ hw/display/ati-evergreen-shader.c | 6 +++++-
+ hw/display/ati-evergreen-stub.c   | 6 ++++--
+ 2 files changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 6e1a3201c..9d1558ba9 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -1644,7 +1644,11 @@ static void program(Ctx *c, const uint8_t *fs, size_t fs_len, EgxBind *fsb)
+                 return;
+             }
+             trip = c->loopc[lc];
+-            if (!trip || (trip & ~0xffffu)) {
++            /* a count of 0 runs the body zero times: GpuTest 0.7.0's PixMark Piano PS (2026-12-10) loops on
++             * constants 1, 3 and 5 while Apple's driver sets slots 0..3 only (SET_LOOP_CONST ffffffff 4 0 2,
++             * LOAD_LOOP_CONST of slots 0..1) — slot 5 stays 0 and the real HD 5770 draws the scene.  Inferred from
++             * that program and the real card's picture, not from AMD's documentation. */
++            if (trip & ~0xffffu) {
+                 fail(c, "LOOP_START_NO_AL at %u: loop const %#x", pc, trip);
+                 return;
+             }
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index e1881f1df..f354f3478 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -4453,8 +4453,10 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+      * RESOURCES words), so the gather size is ours to choose.  16384 truncated real programs: the biggest
+      * measured guest program is piglit glsl-fs-unroll-explosion's (dump c8c6f410013fba46-ps: CF stream
+      * ~2896 CFs, clause end byte 39696) and glfeat fs_unroll_16k's (af3017368b50e275, 33344); 64 KiB covers
+-     * both with headroom and costs nothing on the pat path (n[k] below still clamps to the bytes read). */
+-    static uint8_t vs[65536], ps[65536], fs[65536], es[65536], gs[65536];
++     * both with headroom and costs nothing on the pat path (n[k] below still clamps to the bytes read).  GpuTest
++     * 0.7.0's PixMark Piano PS (2026-12-10) read past 64 KiB (byte 66432: refused, the window stayed black), so
++     * 256 KiB: the full window is read and hashed on a pattern miss only. */
++    static uint8_t vs[262144], ps[262144], fs[262144], es[262144], gs[262144];
+     uint64_t vsa = (uint64_t)CTX(0x2885c) << 8, psa = (uint64_t)CTX(0x28840) << 8, fsa = (uint64_t)CTX(0x288a4) << 8;
+     uint64_t key;
+     EgProgAt *pa;
+-- 
+2.54.0
+
