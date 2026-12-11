@@ -159,3 +159,5 @@
 0088-qemu-evergreen-eop-defer.patch
 # 0089 2026-12-11: QEMU 649c25058: IH ring pointer reads and IH_RB_RPTR writes without the device lock — applies after 0088
 0089-qemu-evergreen-ih-pointers-lockfree.patch
+# 0090 2026-12-11: QEMU 361dff2a9: deferred EOP fences — one commit per ring segment, one retire listener at a time (eop-batch, default on) — applies after 0089
+0090-qemu-evergreen-eop-batch.patch

@@ -1,0 +1,135 @@
+From 361dff2a944589b60a595fa85a172779fbc24786 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 15:54:12 -0500
+Subject: [PATCH] ati-evergreen: deferred EOP fences share one commit per ring
+ segment and one retire listener (eop-batch, default on)
+
+A deferred EOP no longer commits the open batch and registers its own MTLSharedEvent listener: the batch is committed when the ring segment ends (eg_cp_run), and one listener is outstanding at a time (rq_lis), the retire path registering the next for the newest queued entry. Same-build A/B on the hybrid engine: command buffers ~7800 -> ~3500-3900/s, listeners ~13000 -> ~2500/s, CP ring time ~880 -> ~670 ms/s; triangle 48850 / 51115 -> 55749 / 53026.
+---
+ hw/display/ati-evergreen-stub.c | 54 ++++++++++++++++++++++++++++++---
+ 1 file changed, 49 insertions(+), 5 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 931406c58..79687f9ff 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -319,6 +319,12 @@ struct AtiEgStub {
+     uint32_t tex_log_seen[256];     /* hashes already logged */
+     bool no_in_place;               /* QOM "in-place" off: system-memory textures are gathered, never viewed in
+                                      * guest RAM (the A/B for the scene-start stall) */
++    bool eop_batch;                 /* QOM "eop-batch" (default on, with eop-defer): a deferred EOP does not commit the
++                                     * open batch itself; the batch is committed at the end of the ring segment
++                                     * (eg_cp_run), and one shared-event listener is outstanding at a time (rq_lis) */
++    bool eop_open;                  /* the open batch holds a deferred EOP: commit it when this ring segment ends */
++    uint64_t rq_lis;                /* the sequence number of the outstanding retire listener (0: none) */
++    uint64_t st_eop_lis, st_eop_lis_prev;
+     bool eop_defer;                 /* QOM "eop-defer" (default on): an EVENT_WRITE_EOP with GPU work outstanding is
+                                      * queued (rq) and written, with its IH entry, when that work finishes; the CP
+                                      * thread goes on decoding instead of waiting for Metal (eg_mem_w32's MEMW sync) */
+@@ -1183,6 +1189,9 @@ static void eg_scratch_apply(AtiEgStub *s, uint32_t reg, uint32_t v)
+ }
+ 
+ static void eg_ih_push_x(AtiEgStub *s, uint32_t src_id, uint32_t src_data, bool sync);
++#ifdef CONFIG_DARWIN
++static void eg_retire_notify(void *opaque);
++#endif
+ 
+ /* one queued entry, its GPU work finished: a scratch write, or an EOP fence (its data, then its IH entry) */
+ static void eg_rq_apply(AtiEgStub *s, uint32_t i)
+@@ -1230,6 +1239,13 @@ static void eg_retire(AtiEgStub *s, bool all)
+         s->rq_n--;
+         eg_rq_apply(s, i);
+     }
++    if (s->rq_n && s->mtl && s->rq_lis && s->rq_lis <= done) {
++        /* eop-batch: the listener that brought us here has fired; one for the newest queued entry */
++        uint64_t tail = s->rq[(s->rq_head + s->rq_n - 1) % ARRAY_SIZE(s->rq)].seq;
++        s->rq_lis = tail;
++        s->st_eop_lis++;
++        eg_metal_notify(s->mtl, tail, eg_retire_notify, s);
++    }
+     s->retiring = false;
+ #endif
+ }
+@@ -1482,8 +1498,10 @@ static void eg_perf(AtiEgStub *s)
+                 s->st_pat_miss - s->st_pat_miss_prev);
+         s->st_pat_hit_prev = s->st_pat_hit;
+         s->st_pat_miss_prev = s->st_pat_miss;
+-        fprintf(s->log, "# perf scratch writes deferred %" PRIu64 ", EOP fences deferred %" PRIu64 ", queued now %u\n",
+-                s->st_deferred - s->st_deferred_prev, s->st_eop_deferred - s->st_eop_deferred_prev, s->rq_n);
++        fprintf(s->log, "# perf scratch writes deferred %" PRIu64 ", EOP fences deferred %" PRIu64 ", retire listeners %"
++                PRIu64 ", queued now %u\n", s->st_deferred - s->st_deferred_prev,
++                s->st_eop_deferred - s->st_eop_deferred_prev, s->st_eop_lis - s->st_eop_lis_prev, s->rq_n);
++        s->st_eop_lis_prev = s->st_eop_lis;
+         s->st_deferred_prev = s->st_deferred;
+         s->st_eop_deferred_prev = s->st_eop_deferred;
+         if (s->st_tex_zc || s->st_tex_gather) {
+@@ -7166,8 +7184,19 @@ static void eg_cp_type3(AtiEgStub *s, const uint32_t *d, uint32_t cnt, int depth
+                     s->rq[t].irq = isel && (ldl_le_p(&s->regs[CP_INT_CNTL]) & TIME_STAMP_INT_ENABLE);
+                     s->rq_n++;
+                     s->st_eop_deferred++;
+-                    eg_metal_notify(s->mtl, seq, eg_retire_notify, s);
+-                    eg_opt_flush(s);    /* commit the open batch: its completion is this fence's, not later work's */
++                    if (!qatomic_read(&s->eop_batch)) {
++                        eg_metal_notify(s->mtl, seq, eg_retire_notify, s);
++                        eg_opt_flush(s);    /* commit the open batch: its completion is this fence's, not later work's */
++                        break;
++                    }
++                    /* eop-batch: committed when this ring segment ends; a listener only if none is outstanding (the
++                     * retire path registers the next one for the newest queued fence) */
++                    s->eop_open = true;
++                    if (!s->rq_lis || s->rq_lis <= eg_metal_done(s->mtl)) {
++                        s->rq_lis = seq;
++                        s->st_eop_lis++;
++                        eg_metal_notify(s->mtl, seq, eg_retire_notify, s);
++                    }
+                     break;
+                 }
+             }
+@@ -7398,7 +7427,10 @@ static void eg_cp_run(AtiEgStub *s)
+     if (s->mtl) {
+         /* a batch spans ring segments while the guest keeps submitting; it is committed when the CP goes idle
+          * (eg_cp_thread_fn), before a wait, at EG_BATCH encoders, or here once it is 1 ms old */
+-        if (s->cp_started) {
++        if (s->eop_open) {
++            s->eop_open = false;    /* eop-batch: the deferred fences of this segment go to the GPU together */
++            eg_opt_flush(s);
++        } else if (s->cp_started) {
+             eg_opt_flush_old(s, 1000000);
+         } else {
+             eg_opt_flush(s);
+@@ -8682,6 +8714,16 @@ static void eg_set_inplace(Object *obj, bool v, Error **errp)
+     }
+ }
+ 
++static bool eg_get_eopbatch(Object *obj, Error **errp)
++{
++    return qatomic_read(&ATI_EG_STUB(obj)->eop_batch);
++}
++
++static void eg_set_eopbatch(Object *obj, bool v, Error **errp)
++{
++    qatomic_set(&ATI_EG_STUB(obj)->eop_batch, v);
++}
++
+ static bool eg_get_eopdefer(Object *obj, Error **errp)
+ {
+     return qatomic_read(&ATI_EG_STUB(obj)->eop_defer);
+@@ -8739,6 +8781,7 @@ static void eg_class_init(ObjectClass *klass, void *data)
+     /* commit the open Metal batch when a scratch write (a fence the guest waits on) is deferred */
+     object_class_property_add_bool(klass, "fence-flush", eg_get_fflush, eg_set_fflush);
+     object_class_property_add_bool(klass, "eop-defer", eg_get_eopdefer, eg_set_eopdefer);
++    object_class_property_add_bool(klass, "eop-batch", eg_get_eopbatch, eg_set_eopbatch);
+     object_class_property_add_bool(klass, "cb-chain", eg_get_cbchain, eg_set_cbchain);
+     object_class_property_add_bool(klass, "mtl-fence", eg_get_fence, eg_set_fence);
+     object_class_property_add_bool(klass, "early-fence", eg_get_early, eg_set_early);
+@@ -8774,6 +8817,7 @@ static void eg_instance_init(Object *obj)
+      * draws from reading later guest writes.  early-fence without vb-copy draws nothing in guest/gltest/texsub */
+     ATI_EG_STUB(obj)->early_fence = true;
+     ATI_EG_STUB(obj)->eop_defer = true;
++    ATI_EG_STUB(obj)->eop_batch = true;
+     ATI_EG_STUB(obj)->vb_copy = true;
+     ATI_EG_STUB(obj)->tex_copy = true;
+     ATI_EG_STUB(obj)->no_in_place = true;
+-- 
+2.54.0
+
