@@ -1,4 +1,4 @@
-From 814c41e6303858f42b57f030753d5a42c7cfbb46 Mon Sep 17 00:00:00 2001
+From b5e34f08733f39b350dbf0a522a6c618dea727d9 Mon Sep 17 00:00:00 2001
 From: startergo <7897244+startergo@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 05:45:44 -0500
 Subject: [PATCH] ati-evergreen: GPRs as separate locals

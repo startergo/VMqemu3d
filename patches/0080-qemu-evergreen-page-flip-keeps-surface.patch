@@ -1,0 +1,43 @@
+From dfcb0161cd8734b561693275e32e48abc733ec61 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 07:54:16 -0500
+Subject: [PATCH] ati-evergreen: a page flip keeps the console surface
+
+WindowServer page-flips: it moves the CRTC scanout base among its buffers on
+every frame (GpuTest triangle: three bases, about 3500 flips each in 30 s).
+The viewer treated every base change as a new mode: it reallocated its 8 MB
+copy and replaced the console surface, so cocoa's GL console created and
+uploaded a full-screen texture on every guest frame, on the main loop under
+the BQL.
+
+A base change with the same pitch, width and height now only moves the
+viewer to the new base and refreshes the whole frame; a geometry change still
+replaces the surface.  GpuTest triangle +39% in an interleaved A/B; the CPU
+viewer updates the window about 108 times a second.
+---
+ hw/display/ati-evergreen-stub.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index f354f3478..7f2b2ad81 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -7653,6 +7653,15 @@ static void eg_gfx_update1(AtiEgStub *s)
+             a + (uint64_t)pitch * h > (uint64_t)s->vram_mb * MiB) {
+             return;
+         }
++        if (a != s->fb_off && pitch == s->fb_pitch && w == s->fb_w && h == s->fb_h && s->fb_ds &&
++            qemu_console_surface(s->con) == s->fb_ds) {
++            /* a page flip: WindowServer rotates the scanout base among its buffers every frame (GpuTest triangle:
++             * three bases, ~3500 flips each in 30 s).  Same geometry: keep the surface, read the new base.  Replacing
++             * it reallocated fb_copy and made cocoa's GL console create and upload a full-screen texture on every
++             * guest frame, on the main loop under the BQL (host sample 2026-12-11: 17 % of the main-loop thread) */
++            s->fb_off = a;
++            s->scan_full = true;
++        }
+         if (a != s->fb_off || pitch != s->fb_pitch || w != s->fb_w || h != s->fb_h || !qemu_console_surface(s->con) ||
+             qemu_console_surface(s->con) != s->fb_ds || surface_width(qemu_console_surface(s->con)) != (int)w) {
+             s->fb_off = a; s->fb_pitch = pitch; s->fb_w = w; s->fb_h = h;
+-- 
+2.54.0
+
