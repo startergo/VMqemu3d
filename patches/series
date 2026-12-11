@@ -157,3 +157,5 @@
 0087-qemu-hvdbt-evergreen-vram-direct-map-watched.patch
 # 0088 2026-12-11: QEMU b3869589a: EVENT_WRITE_EOP fences deferred to Metal completion via the retire queue (eop-defer, default on) — applies after 0087
 0088-qemu-evergreen-eop-defer.patch
+# 0089 2026-12-11: QEMU 649c25058: IH ring pointer reads and IH_RB_RPTR writes without the device lock — applies after 0088
+0089-qemu-evergreen-ih-pointers-lockfree.patch

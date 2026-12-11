@@ -1,0 +1,73 @@
+From 649c2505807c5baf3ca8168abee3f7c74bf39fa2 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 15:30:09 -0500
+Subject: [PATCH] ati-evergreen: interrupt-ring pointer reads and IH_RB_RPTR
+ writes without the device lock
+
+The guest's interrupt handler reads IH_RB_RPTR and IH_RB_WPTR and writes IH_RB_RPTR (directly or through MM_INDEX/MM_DATA) once per run, ~3000 runs/s in GpuTest triangle under the hybrid engine. Through the device lock each made the CP thread hand the lock over between packets (unlock, sched_yield, relock: ~26 % of the CP thread in a host sample). Now an atomic load, and for the RPTR write an atomic store plus eg_ih_update_irq under the BQL. Device-lock waits ~13000 / ~200 ms per second -> 1400-8500 / 56-115 ms; scores within run-to-run spread.
+---
+ hw/display/ati-evergreen-stub.c | 34 +++++++++++++++++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 9869f004d..931406c58 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -7523,6 +7523,15 @@ static uint64_t eg_mmio_read(void *opaque, hwaddr off, unsigned size)
+         qatomic_inc(&s->rcount[off / 4]);
+         return ldl_le_p(&s->regs[off]);     /* an aligned 32-bit load: single-copy atomic on the host */
+     }
++    if ((off == IH_RB_RPTR || off == IH_RB_WPTR) && size == 4 && qatomic_read(&s->mmio_lockless) &&
++        !eg_on(s, EGD_REGS)) {
++        /* the interrupt handler's ring pointers, one read of each per run (~3000 runs/s in GpuTest triangle under
++         * the hybrid engine, RESULTS 2026-12-11): no read side effect.  Through the device lock each made the CP
++         * thread hand the lock over between packets (unlock, sched_yield, relock: ~26 % of the CP thread in a
++         * host sample).  WPTR is stored by eg_ih_push_x under ih_mu; RPTR by the guest */
++        qatomic_inc(&s->rcount[off / 4]);
++        return ldl_le_p(&s->regs[off]);
++    }
+     bool bql = !bql_locked();
+ 
+     if (bql) {
+@@ -7545,6 +7554,22 @@ static uint64_t eg_mmio_read(void *opaque, hwaddr off, unsigned size)
+     return v;
+ }
+ 
++/* IH_RB_RPTR from the guest (its interrupt handler, once per run): the register and the interrupt line, under the
++ * BQL eg_ih_update_irq needs, without the device lock (see eg_mmio_read) */
++static void eg_ih_rptr_write(AtiEgStub *s, uint32_t val)
++{
++    bool bql = !bql_locked();
++
++    qatomic_set((uint32_t *)&s->regs[IH_RB_RPTR], cpu_to_le32(val));
++    if (bql) {
++        bql_lock();
++    }
++    eg_ih_update_irq(s);
++    if (bql) {
++        bql_unlock();
++    }
++}
++
+ static void eg_mmio_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+ {
+     AtiEgStub *s = opaque;
+@@ -7578,6 +7603,15 @@ static void eg_mmio_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+             qatomic_inc(&s->st_wptr_lockless);
+             return;
+         }
++        if (ix == IH_RB_RPTR) {
++            qatomic_inc(&s->mwcount[ix / 4]);
++            eg_ih_rptr_write(s, (uint32_t)val);
++            return;
++        }
++    }
++    if (off == IH_RB_RPTR && size == 4 && qatomic_read(&s->mmio_lockless) && !eg_on(s, EGD_REGS)) {
++        eg_ih_rptr_write(s, (uint32_t)val);
++        return;
+     }
+     bool bql = !bql_locked();
+     if (bql) {
+-- 
+2.54.0
+
