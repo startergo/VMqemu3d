@@ -1,0 +1,182 @@
+From b3869589acbc9943e011cde633bf65ccc9572550 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 15:00:16 -0500
+Subject: [PATCH] ati-evergreen: EVENT_WRITE_EOP fences wait in the retire
+ queue, not on the CP thread (eop-defer, default on)
+
+With GPU work outstanding, an EOP's fence data and IH entry are queued with the Metal sequence number and written by the retire path when that work finishes; the open batch is committed so the fence covers only the work before it. Before, eg_mem_w32 made the CP thread wait for Metal on every fence (diag perf, triangle under the hybrid engine: 1750 waits, 475 ms per second). Same-build A/B on the engine: triangle 16169 / 17540 -> 44510 / 41859, piano 3071 / 3142 -> 4202 / 3970.
+---
+ hw/display/ati-evergreen-stub.c | 76 +++++++++++++++++++++++++++++----
+ 1 file changed, 67 insertions(+), 9 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index d10106923..9869f004d 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -252,13 +252,14 @@ struct AtiEgStub {
+     uint64_t st_ring_ns, st_draw_ns, st_draws, st_last_ns;
+     uint64_t st_prev[8];
+     uint64_t st_cause[4], st_cause_prev[4];
+-    /* Scratch-register writes from the CP that wait for queued GPU work: applied (register + writeback) once the
+-     * GPU has finished sequence number `seq`, in order, instead of blocking the CP (eg_retire) */
+-    struct { uint64_t seq; uint32_t reg, val; int64_t t; } rq[1024];
++    /* Scratch-register writes and EVENT_WRITE_EOP fences from the CP that wait for queued GPU work: applied
++     * (register + writeback; fence data + IH entry) once the GPU has finished sequence number `seq`, in order,
++     * instead of blocking the CP (eg_retire).  eop: an EOP fence (addr, data select, data lo = val, hi, interrupt) */
++    struct { uint64_t seq; uint32_t reg, val; int64_t t; uint64_t addr; uint32_t hi; uint8_t eop, dsel, irq; } rq[1024];
+     uint32_t rq_head, rq_n;
+     bool retiring;
+     QEMUBH *retire_bh;
+-    uint64_t st_deferred, st_deferred_prev;
++    uint64_t st_deferred, st_deferred_prev, st_eop_deferred, st_eop_deferred_prev;
+     /* display honesty (after rsvga 772de2e / 382919a / 5d1f2cd): does the viewer copy a scanout whose draws the GPU
+      * has not finished, and how far do early fences run ahead of the GPU */
+     uint64_t scan_seq;              /* the executor sequence the last scanout draw completes with */
+@@ -318,6 +319,9 @@ struct AtiEgStub {
+     uint32_t tex_log_seen[256];     /* hashes already logged */
+     bool no_in_place;               /* QOM "in-place" off: system-memory textures are gathered, never viewed in
+                                      * guest RAM (the A/B for the scene-start stall) */
++    bool eop_defer;                 /* QOM "eop-defer" (default on): an EVENT_WRITE_EOP with GPU work outstanding is
++                                     * queued (rq) and written, with its IH entry, when that work finishes; the CP
++                                     * thread goes on decoding instead of waiting for Metal (eg_mem_w32's MEMW sync) */
+     bool fence_flush;               /* QOM "fence-flush" on: commit the open batch when a scratch write is deferred.
+                                      * Default off: A/B on one boot, build 1204-1265 FPS off vs 628-756 on, terrain
+                                      * 162-177 vs 51-62 (hundreds of small command buffers); buffer map unchanged */
+@@ -1178,6 +1182,24 @@ static void eg_scratch_apply(AtiEgStub *s, uint32_t reg, uint32_t v)
+     }
+ }
+ 
++static void eg_ih_push_x(AtiEgStub *s, uint32_t src_id, uint32_t src_data, bool sync);
++
++/* one queued entry, its GPU work finished: a scratch write, or an EOP fence (its data, then its IH entry) */
++static void eg_rq_apply(AtiEgStub *s, uint32_t i)
++{
++    if (!s->rq[i].eop) {
++        eg_scratch_apply(s, s->rq[i].reg, s->rq[i].val);
++        return;
++    }
++    uint32_t le[2] = { cpu_to_le32(s->rq[i].val), cpu_to_le32(s->rq[i].hi) };
++    if (s->rq[i].dsel == 1 || s->rq[i].dsel == 2) {
++        eg_mem_rw(s, s->rq[i].addr, le, s->rq[i].dsel == 2 ? 8 : 4, true);
++    }
++    if (s->rq[i].irq) {
++        eg_ih_push_x(s, IH_SRC_CP_EOP, 0, false);   /* (false: the work it reports has finished; no wait) */
++    }
++}
++
+ /* apply the deferred scratch writes whose GPU work has finished (all of them with `all`, after a full wait) */
+ static void eg_retire(AtiEgStub *s, bool all)
+ {
+@@ -1194,7 +1216,7 @@ static void eg_retire(AtiEgStub *s, bool all)
+     uint64_t done = !s->mtl ? UINT64_MAX : eg_metal_done(s->mtl);
+     s->retiring = true;
+     while (s->rq_n && s->rq[s->rq_head].seq <= done) {
+-        uint32_t reg = s->rq[s->rq_head].reg, val = s->rq[s->rq_head].val;
++        uint32_t i = s->rq_head;
+         {
+             int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME), q = now - s->rq[s->rq_head].t;
+             int64_t b = s->notify_ns ? now - qatomic_read(&s->notify_ns) : 0;
+@@ -1206,7 +1228,7 @@ static void eg_retire(AtiEgStub *s, bool all)
+         }
+         s->rq_head = (s->rq_head + 1) % ARRAY_SIZE(s->rq);
+         s->rq_n--;
+-        eg_scratch_apply(s, reg, val);
++        eg_rq_apply(s, i);
+     }
+     s->retiring = false;
+ #endif
+@@ -1261,7 +1283,7 @@ static void eg_cp_reg(AtiEgStub *s, uint32_t reg, uint32_t v)
+                     s->st_ef_max = MAX(s->st_ef_max, ahead);
+                 }
+                 while (s->rq_n) {
+-                    eg_scratch_apply(s, s->rq[s->rq_head].reg, s->rq[s->rq_head].val);
++                    eg_rq_apply(s, s->rq_head);
+                     s->rq_head = (s->rq_head + 1) % ARRAY_SIZE(s->rq);
+                     s->rq_n--;
+                 }
+@@ -1278,6 +1300,7 @@ static void eg_cp_reg(AtiEgStub *s, uint32_t reg, uint32_t v)
+                         s->rq[t].seq = seq;
+                         s->rq[t].reg = reg;
+                         s->rq[t].val = v;
++                        s->rq[t].eop = 0;
+                         s->rq[t].t = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+                         s->rq_n++;
+                         s->st_deferred++;
+@@ -1459,9 +1482,10 @@ static void eg_perf(AtiEgStub *s)
+                 s->st_pat_miss - s->st_pat_miss_prev);
+         s->st_pat_hit_prev = s->st_pat_hit;
+         s->st_pat_miss_prev = s->st_pat_miss;
+-        fprintf(s->log, "# perf scratch writes deferred %" PRIu64 ", queued now %u\n",
+-                s->st_deferred - s->st_deferred_prev, s->rq_n);
++        fprintf(s->log, "# perf scratch writes deferred %" PRIu64 ", EOP fences deferred %" PRIu64 ", queued now %u\n",
++                s->st_deferred - s->st_deferred_prev, s->st_eop_deferred - s->st_eop_deferred_prev, s->rq_n);
+         s->st_deferred_prev = s->st_deferred;
++        s->st_eop_deferred_prev = s->st_eop_deferred;
+         if (s->st_tex_zc || s->st_tex_gather) {
+             fprintf(s->log, "# perf system-memory textures: %" PRIu64 " in place, %" PRIu64 " gathered (%.1f MB),"
+                     " %" PRIu64 " bounded to what the draw reads\n", s->st_tex_zc, s->st_tex_gather,
+@@ -7126,6 +7150,28 @@ static void eg_cp_type3(AtiEgStub *s, const uint32_t *d, uint32_t cnt, int depth
+         if (cnt >= 5) {
+             uint64_t a = ((uint64_t)(b[2] & 0xff) << 32) | (b[1] & ~3u);
+             unsigned dsel = (b[2] >> 29) & 7, isel = (b[2] >> 24) & 3;
++#ifdef CONFIG_DARWIN
++            /* eop-defer: GPU work still outstanding (or fences queued ahead of this one): queue the fence and go on */
++            if (qatomic_read(&s->eop_defer) && s->mtl && s->retire_bh && s->rq_n < ARRAY_SIZE(s->rq)) {
++                uint64_t seq = eg_metal_seq(s->mtl);
++                if (s->rq_n || eg_metal_done(s->mtl) < seq) {
++                    uint32_t t = (s->rq_head + s->rq_n) % ARRAY_SIZE(s->rq);
++                    s->rq[t].seq = seq;
++                    s->rq[t].t = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++                    s->rq[t].eop = 1;
++                    s->rq[t].addr = a;
++                    s->rq[t].dsel = dsel;
++                    s->rq[t].val = b[3];
++                    s->rq[t].hi = b[4];
++                    s->rq[t].irq = isel && (ldl_le_p(&s->regs[CP_INT_CNTL]) & TIME_STAMP_INT_ENABLE);
++                    s->rq_n++;
++                    s->st_eop_deferred++;
++                    eg_metal_notify(s->mtl, seq, eg_retire_notify, s);
++                    eg_opt_flush(s);    /* commit the open batch: its completion is this fence's, not later work's */
++                    break;
++                }
++            }
++#endif
+             if (dsel == 1 || dsel == 2) {
+                 eg_mem_w32(s, a, b[3]);
+             }
+@@ -8602,6 +8648,16 @@ static void eg_set_inplace(Object *obj, bool v, Error **errp)
+     }
+ }
+ 
++static bool eg_get_eopdefer(Object *obj, Error **errp)
++{
++    return qatomic_read(&ATI_EG_STUB(obj)->eop_defer);
++}
++
++static void eg_set_eopdefer(Object *obj, bool v, Error **errp)
++{
++    qatomic_set(&ATI_EG_STUB(obj)->eop_defer, v);
++}
++
+ static bool eg_get_fflush(Object *obj, Error **errp)
+ {
+     return qatomic_read(&ATI_EG_STUB(obj)->fence_flush);
+@@ -8648,6 +8704,7 @@ static void eg_class_init(ObjectClass *klass, void *data)
+     object_class_property_add_bool(klass, "pass-merge", eg_get_merge, eg_set_merge);
+     /* commit the open Metal batch when a scratch write (a fence the guest waits on) is deferred */
+     object_class_property_add_bool(klass, "fence-flush", eg_get_fflush, eg_set_fflush);
++    object_class_property_add_bool(klass, "eop-defer", eg_get_eopdefer, eg_set_eopdefer);
+     object_class_property_add_bool(klass, "cb-chain", eg_get_cbchain, eg_set_cbchain);
+     object_class_property_add_bool(klass, "mtl-fence", eg_get_fence, eg_set_fence);
+     object_class_property_add_bool(klass, "early-fence", eg_get_early, eg_set_early);
+@@ -8682,6 +8739,7 @@ static void eg_instance_init(Object *obj)
+     /* frames in flight, as one set (default since 2026-11-10 03:4x): early-fence with the copies that keep queued
+      * draws from reading later guest writes.  early-fence without vb-copy draws nothing in guest/gltest/texsub */
+     ATI_EG_STUB(obj)->early_fence = true;
++    ATI_EG_STUB(obj)->eop_defer = true;
+     ATI_EG_STUB(obj)->vb_copy = true;
+     ATI_EG_STUB(obj)->tex_copy = true;
+     ATI_EG_STUB(obj)->no_in_place = true;
+-- 
+2.54.0
+

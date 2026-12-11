@@ -155,3 +155,5 @@
 0086-qemu-evergreen-upll-ctlreq-ack.patch
 # 0087 2026-12-11: QEMU 10fea88c1: HD 5870 VRAM direct-mapped into the hybrid engine, stores logged there (needs patches/hybrid-engine/0002) — applies after 0086
 0087-qemu-hvdbt-evergreen-vram-direct-map-watched.patch
+# 0088 2026-12-11: QEMU b3869589a: EVENT_WRITE_EOP fences deferred to Metal completion via the retire queue (eop-defer, default on) — applies after 0087
+0088-qemu-evergreen-eop-defer.patch
