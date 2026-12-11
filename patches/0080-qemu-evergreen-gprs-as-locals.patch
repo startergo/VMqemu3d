@@ -1,0 +1,149 @@
+From 814c41e6303858f42b57f030753d5a42c7cfbb46 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 05:45:44 -0500
+Subject: [PATCH] ati-evergreen: GPRs as separate locals
+
+Every stage declared the GPR file as `float4 R[128]`, zeroed by a loop with
+a run-time index.  When that loop is not fully unrolled the array is not
+promoted, and every GPR access becomes a thread-stack load or store:
+PixMark Volplosion's pixel shader took 70 ms per 1024x640 pass, 0.65 ms with
+each GPR a local, with identical output.
+
+A finished program whose R[ indices are all constants (apart from the zero
+loops and the two function-constant prologue stores) now uses R<n>_ locals,
+and the prologue stores become switches over the GPRs it names.  A program
+with a run-time index (relative addressing through ar, the HS segment save /
+restore) keeps the array.
+
+Checked offline on 1381 dumped programs (identical output hashes for 1036
+rewritten ones).  GpuTest: Volplosion 412 -> 2718, Piano 1667 -> 3987,
+GiMark 271 -> 548; FurMark about 7% lower (one of its texture-bound shaders
+is slower once promoted).
+---
+ hw/display/ati-evergreen-shader.c | 105 +++++++++++++++++++++++++++++-
+ 1 file changed, 104 insertions(+), 1 deletion(-)
+
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 793d6cb36..8c7c00a33 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -2207,6 +2207,109 @@ static const char PRELUDE2[] =
+     "  return tsw4(v, uint4((f >> 8) & 7u, (f >> 11) & 7u, (f >> 14) & 7u, (f >> 17) & 7u));\n"
+     "}\n";
+ 
++/* ---- GPRs as separate locals --------------------------------------------------------------------------------- */
++/* Every stage declares the GPR file as `float4 R[128]`.  Two prologue stores index it with a function constant
++ * (R[eg_posaddr], R[(eg_ffinfo >> 8) & 0x7f]); the Metal front end compiles before specialisation, so the array
++ * stays addressable and every GPR access is a thread-stack load or store (measured 2026-12-11, vm/perf/mslbench:
++ * GpuTest PixMark Volplosion's PS 70.4 ms per 1024x640 pass as the array, 0.65 ms with each GPR a local, same
++ * output hash).  A finished program whose every other R[ index is a constant gets R<n>_ locals; the two prologue
++ * stores become switches over the GPRs the program uses (folded once the constants are specialised).  A program
++ * with any run-time index (relative addressing through ar, the HS segment save / restore) keeps the array. */
++static int egx_is_id(char ch)
++{
++    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
++}
++
++static char *egx_regs_local(char *s)
++{
++    static const char DECL[] = "float4 R[128];";
++    static const char ZL[] = "for (int i = 0; i < 128; i++) R[i] = 0.0f;";
++    static const char PA[] = "if (eg_posaddr < 128u) R[eg_posaddr] = ";
++    static const char FF[] = "R[(eg_ffinfo >> 8) & 0x7fu][(eg_ffinfo >> 4) & 3u] = ";
++    uint8_t used[128] = { 0 };
++    Buf o = { 0 };
++
++    if (!s) {
++        return s;
++    }
++    for (const char *p = s; (p = strstr(p, "R[")); p += 2) {
++        const char *q = p + 2;
++        int n = 0;
++        if (p > s && egx_is_id(p[-1])) {
++            continue;
++        }
++        if (*q < '0' || *q > '9') {
++            continue;           /* the known forms are checked when they are rewritten below */
++        }
++        if (p - s >= 7 && !strncmp(p - 7, DECL, sizeof(DECL) - 1)) {
++            continue;           /* the declaration */
++        }
++        while (*q >= '0' && *q <= '9' && n < 1000) {
++            n = n * 10 + (*q++ - '0');
++        }
++        if (*q != ']' || n > 127) {
++            return s;
++        }
++        used[n] = 1;
++    }
++    for (const char *p = s; *p;) {
++        if (!strncmp(p, DECL, sizeof(DECL) - 1) && (p == s || !egx_is_id(p[-1]))) {
++            int first = 1;
++            for (int n = 0; n < 128; n++) {
++                if (used[n]) {
++                    bp(&o, "%s R%d_ = 0.0f", first ? "float4" : ",", n);
++                    first = 0;
++                }
++            }
++            if (!first) {
++                bp(&o, ";");
++            }
++            p += sizeof(DECL) - 1;
++        } else if (!strncmp(p, ZL, sizeof(ZL) - 1)) {
++            p += sizeof(ZL) - 1;
++        } else if (!strncmp(p, PA, sizeof(PA) - 1) || !strncmp(p, FF, sizeof(FF) - 1)) {
++            int pa = !strncmp(p, PA, sizeof(PA) - 1);
++            const char *v = p + (pa ? sizeof(PA) : sizeof(FF)) - 1, *e = strchr(v, ';');
++            if (!e) {
++                free(o.s);
++                return s;
++            }
++            if (pa) {
++                bp(&o, "{ float4 pa_ = %.*s; switch (eg_posaddr) {", (int)(e - v), v);
++            } else {
++                bp(&o, "{ float ff_ = %.*s; uint fc_ = (eg_ffinfo >> 4) & 3u; switch ((eg_ffinfo >> 8) & 0x7fu) {",
++                   (int)(e - v), v);
++            }
++            for (int n = 0; n < 128; n++) {
++                if (used[n]) {
++                    bp(&o, pa ? " case %du: R%d_ = pa_; break;" : " case %du: R%d_[fc_] = ff_; break;", n, n);
++                }
++            }
++            bp(&o, " default: break; } }");
++            p = e + 1;
++        } else if (p[0] == 'R' && p[1] == '[' && p[2] >= '0' && p[2] <= '9' && (p == s || !egx_is_id(p[-1]))) {
++            int n = (int)strtol(p + 2, NULL, 10);
++            bp(&o, "R%d_", n);
++            p = strchr(p, ']') + 1;
++        } else {
++            const char *nx = p + 1;
++            while (*nx && *nx != 'R' && *nx != 'f' && *nx != 'i') {
++                nx++;
++            }
++            bp(&o, "%.*s", (int)(nx - p), p);
++            p = nx;
++        }
++    }
++    for (const char *p = o.s; p && (p = strstr(p, "R[")); p += 2) {
++        if (p == o.s || !egx_is_id(p[-1])) {
++            free(o.s);          /* a run-time index remains: keep the array */
++            return s;
++        }
++    }
++    free(s);
++    return o.s;
++}
++
+ char *egx_translate_lc(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size_t fs_len,
+                        const uint8_t *ps, size_t ps_len, EgxBind *vsb, EgxBind *psb, uint32_t rop,
+                        const uint32_t vs_lc[32], const uint32_t ps_lc[32], char *why, size_t why_len)
+@@ -3086,5 +3189,5 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     free(pbody.s);
+     free(cols.s);
+     free(cvoids.s);
+-    return o.s;
++    return egx_regs_local(o.s);
+ }
+-- 
+2.54.0
+

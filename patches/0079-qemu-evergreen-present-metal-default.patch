@@ -1,0 +1,37 @@
+From e7770b820ce762857fd7861df45e2a6dedeafc7a Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 05:45:44 -0500
+Subject: [PATCH] ati-evergreen: present=metal by default
+
+The CPU present path copies the scanout's dirty rectangle out of VRAM on the
+main loop while holding the BQL and the device lock.  With GpuTest's triangle
+on 8 vCPUs that copy was 21% of the main-loop thread and vCPU MMIO queued
+behind it.  present=metal hands the display the GPU's frame instead; without a
+GL console the viewer still takes the CPU path.  QMP screendump reads the CPU
+surface, so use present-dump (or present=cpu) for screenshots.
+
+Triangle +25% in an interleaved A/B; the composition handed to the window is
+the expected frame.
+---
+ hw/display/ati-evergreen-stub.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index f354f3478..ffc4cb244 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -8620,6 +8620,11 @@ static void eg_instance_init(Object *obj)
+     ATI_EG_STUB(obj)->vb_copy = true;
+     ATI_EG_STUB(obj)->tex_copy = true;
+     ATI_EG_STUB(obj)->no_in_place = true;
++    /* present=metal by default (2026-12-11): the CPU path copies the scanout's dirty rectangle out of VRAM on the
++     * main loop under the BQL and the device lock (GpuTest triangle on 8 vCPUs: 21 % of the main-loop thread, vCPU
++     * MMIO queued behind it); metal hands the display the GPU's frame.  Without a GL console the viewer still takes
++     * the CPU path.  QMP screendump reads the CPU surface: use present-dump, or present=cpu */
++    ATI_EG_STUB(obj)->present_metal = true;
+ }
+ 
+ static const TypeInfo eg_info = {
+-- 
+2.54.0
+

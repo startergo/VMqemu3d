@@ -135,3 +135,9 @@
 0076-qemu-evergreen-lds-oq-pop.patch
 # 0077 2026-12-11: QEMU cb1dae436: evergreen 256 KiB program window; loop constant 0 = zero trips (GpuTest PixMark Piano) — applies after 0076
 0077-qemu-evergreen-prog-window-loop-zero.patch
+# 0078 2026-12-11: QEMU 4a9213b78: evergreen one st guard per run of ALU groups (PixMark Piano 6 -> 67 FPS) — applies after 0077
+0078-qemu-evergreen-alu-run-guards.patch
+# 0079 2026-12-11: QEMU e7770b820: evergreen present=metal by default (no CPU scanout copy under the BQL) — applies after 0078
+0079-qemu-evergreen-present-metal-default.patch
+# 0080 2026-12-11: QEMU 814c41e63: evergreen GPRs as separate locals (the R[128] array stayed in thread-stack memory) — applies after 0079
+0080-qemu-evergreen-gprs-as-locals.patch

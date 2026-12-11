@@ -1,0 +1,80 @@
+From 4a9213b78384111f9abcd0e26e0435e7f8d54b25 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 05:45:44 -0500
+Subject: [PATCH] ati-evergreen: one st guard per run of ALU groups
+
+Every ALU group was emitted inside its own `if (st == 0u)`.  Inside a clause
+st only changes in a group with UPDATE_EXEC_MASK, and only from 0 to 1, so
+one guard per run of groups is equivalent: it is closed and reopened after
+such a group, and before an HS GROUP_BARRIER segment cut.
+
+GpuTest PixMark Piano's pixel shader had 1502 guards and 14 groups that can
+change st; with per-run guards Piano goes from 6-8 to 67 FPS on an M4 Pro
+(same picture), with no change to the other GpuTest scenes.
+---
+ hw/display/ati-evergreen-shader.c | 23 ++++++++++++++++++++++-
+ 1 file changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 9d1558ba9..793d6cb36 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -434,6 +434,10 @@ static void alu_clause(Ctx *c, uint32_t addr, uint32_t count, const int kb[2], c
+     size_t p = (size_t)addr * 8, end = (size_t)(addr + count) * 8;
+     uint32_t g0[5], g1[5];
+     int ng = 0;
++    /* one `if (st == 0u) {` per run of groups: inside a clause st only goes 0 -> 1 (an UPDATE_EXEC_MASK group),
++     * so the guard is reopened only after such a group.  Per-group guards (1502 in GpuTest PixMark Piano's PS,
++     * 14 groups that can change st) kept the Metal compiler from scheduling across groups */
++    int open = 0;
+ 
+     while (p < end && !c->err) {
+         uint32_t w0 = w32(c, p), w1 = w32(c, p + 4);
+@@ -525,6 +529,10 @@ static void alu_clause(Ctx *c, uint32_t addr, uint32_t count, const int kb[2], c
+                 fail(c, "GROUP_BARRIER outside the HS");
+                 return;
+             }
++            if (open) {
++                bp(c->o, "    }\n");
++                open = 0;
++            }
+             if (c->open) {
+                 fail(c, "GROUP_BARRIER inside a loop");
+                 return;
+@@ -551,7 +559,12 @@ static void alu_clause(Ctx *c, uint32_t addr, uint32_t count, const int kb[2], c
+                      c->nseg);
+             break;
+         }
+-        bp(c->o, "    if (st == 0u) { float r[5] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };\n");
++        if (!open) {
++            bp(c->o, "    if (st == 0u) {\n");
++            open = 1;
++        }
++        bp(c->o, "    { float r[5] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };\n");
++        int stw = 0;        /* the group can set st (UPDATE_EXEC_MASK) */
+         int dot = 0, cube = 0;      /* slots holding DOT4 / CUBE */
+         for (int i = 0; i < ng; i++) {
+             const Op *op = ops[i];
+@@ -748,11 +761,19 @@ static void alu_clause(Ctx *c, uint32_t addr, uint32_t count, const int kb[2], c
+             }
+             if (upd & 1) {
+                 bp(c->o, "      if (r[%d] == 0.0f) st = 1u;\n", slot_of[i]);
++                stw = 1;
+             }
+         }
+         bp(c->o, "      pv = float4(r[0], r[1], r[2], r[3]); ps = r[4]; }\n");
++        if (stw) {
++            bp(c->o, "    }\n");
++            open = 0;
++        }
+         ng = 0;
+     }
++    if (open) {
++        bp(c->o, "    }\n");
++    }
+ }
+ 
+ /* ---- fetch ---------------------------------------------------------------------------------------------------- */
+-- 
+2.54.0
+
