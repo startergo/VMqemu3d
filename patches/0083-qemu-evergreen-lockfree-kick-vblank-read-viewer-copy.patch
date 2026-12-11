@@ -1,0 +1,94 @@
+From ba8509e5c6a1d882381a37deb2ec8127247423ed Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 10:11:45 -0500
+Subject: [PATCH] ati-evergreen: lock-free ring kick through the index window,
+ vblank-status read, viewer copy outside the locks
+
+Apple's AMDRadeonX3000 writes CP_RB_WPTR through MM_INDEX / MM_DATA, so the
+lock-free kick for a direct CP_RB_WPTR write never fired. With mmio-lockless on
+and register logging off, a full MM_INDEX write is a plain store and an MM_DATA
+write to CP_RB_WPTR stores and kicks without the BQL or the device lock.
+D1_VBLANK_STATUS reads (two per page flip) are one aligned load. The viewer's
+VRAM -> fb_copy row copy runs with the device lock and the BQL released.
+GpuTest triangle, interleaved boots: +14 % (kick), +15 % mean (read, noisy),
++5 % (copy).
+---
+ hw/display/ati-evergreen-stub.c | 45 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 44 insertions(+), 1 deletion(-)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 7f2b2ad81..9db7a8661 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -7457,6 +7457,13 @@ static uint64_t eg_mmio_read(void *opaque, hwaddr off, unsigned size)
+ {
+     AtiEgStub *s = opaque;
+     uint64_t v;
++    if (off == D1_VBLANK_STATUS && size == 4 && qatomic_read(&s->mmio_lockless) && !eg_on(s, EGD_REGS)) {
++        /* read on every page flip (AMDAccelDisplayMachine::scheduleVblankFlip -> AMDFramebuffer::setInterruptState
++         * -> IOFBInterrupt::acknowledge, ~2 per frame): guest dtrace during GpuTest triangle put 185 samples on that
++         * load, ~45 us each behind the BQL and the device lock.  The word has no read side effect; one atomic load */
++        qatomic_inc(&s->rcount[off / 4]);
++        return ldl_le_p(&s->regs[off]);     /* an aligned 32-bit load: single-copy atomic on the host */
++    }
+     bool bql = !bql_locked();
+ 
+     if (bql) {
+@@ -7493,6 +7500,26 @@ static void eg_mmio_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+         qatomic_inc(&s->st_wptr_lockless);
+         return;
+     }
++    if (size == 4 && (off == MM_INDEX || off == MM_DATA) && qatomic_read(&s->mmio_lockless) && !eg_on(s, EGD_REGS)) {
++        /* Apple's AMDRadeonX3000 kicks the ring through the index window (AMDHWChannel::submitCommandBuffer ->
++         * AMDHWRegisters::write: MM_INDEX = CP_RB_WPTR, then MM_DATA), and the display machine reaches the flip
++         * registers the same way.  Guest dtrace during GpuTest triangle: 322 of ~5900 busy samples on that one
++         * MM_DATA store, ~26 us of vCPU per kick behind the BQL and the device lock the CP thread holds while it
++         * works.  The index is a plain store (the guest serialises its index / data pairs, as on the chip); an
++         * MM_DATA write to CP_RB_WPTR takes the direct write's path above. */
++        if (off == MM_INDEX) {
++            qatomic_set(&s->mm_index, (uint32_t)val);
++            return;
++        }
++        uint32_t ix = qatomic_read(&s->mm_index) & (EG_MMIO_SIZE - 1) & ~3u;
++        if (s->cp_started && ix == CP_RB_WPTR) {
++            qatomic_inc(&s->mwcount[ix / 4]);
++            qatomic_set((uint32_t *)&s->regs[CP_RB_WPTR], cpu_to_le32(val));
++            eg_cp_kick(s);
++            qatomic_inc(&s->st_wptr_lockless);
++            return;
++        }
++    }
+     bool bql = !bql_locked();
+     if (bql) {
+         bql_lock();
+@@ -7748,10 +7775,26 @@ static void eg_gfx_update1(AtiEgStub *s)
+ #endif
+             s->st_view_copies++;
+             s->st_view_unfinished += unfinished;
++            /* the copy runs with the device lock and the BQL let go: it reads VRAM as a display controller does
++             * (racing the guest's stores, as on the chip) into fb_copy, which only this main-loop function replaces.
++             * Held, it was ~8 % of the main loop (host sample during GpuTest triangle, staging125: 313 ticks in this
++             * memmove), and every guest register access that went for the BQL meanwhile waited for it (guest dtrace:
++             * ~45 us per vblank-status read or write on each page flip) */
++            uint8_t *dst0 = s->fb_copy;
++            uint32_t fbw = s->fb_w;
++            bool hb = bql_locked();
++            eg_unlock(s);
++            if (hb) {
++                bql_unlock();
++            }
+             for (int32_t y = u[1]; y < u[3]; y++) {
+-                memcpy(s->fb_copy + ((uint64_t)y * s->fb_w + u[0]) * 4, src + (uint64_t)y * pitch + (uint64_t)u[0] * 4,
++                memcpy(dst0 + ((uint64_t)y * fbw + u[0]) * 4, src + (uint64_t)y * pitch + (uint64_t)u[0] * 4,
+                        (size_t)(u[2] - u[0]) * 4);
+             }
++            if (hb) {
++                bql_lock();
++            }
++            eg_lock(s);
+             if (eg_on(s, EGD_FRAMES)) {
+                 uint64_t h = 0xcbf29ce484222325ull;
+                 for (int32_t y = u[1]; y < u[3]; y++) {
+-- 
+2.54.0
+
