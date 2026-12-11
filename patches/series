@@ -131,3 +131,5 @@
 0074-qemu-evergreen-ls-constants-vport-scissor.patch
 # 0075 2026-12-10: QEMU 798cf723d: evergreen SMC_STOP_MODE after PPSMC_MSG_Halt (no 2 s halt polls at sleep / wake) — applies after 0074
 0075-qemu-evergreen-smc-stop-mode.patch
+# 0076 2026-12-10: QEMU d8d3b43f1: evergreen LDS_OQ_A / LDS_OQ_B pop the LDS return queue (GpuTest TessMark geometry) — applies after 0075
+0076-qemu-evergreen-lds-oq-pop.patch

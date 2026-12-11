@@ -1,0 +1,48 @@
+From d8d3b43f157a95a84ad572415cc7e6f0223fb607 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 23:27:53 -0500
+Subject: [PATCH] evergreen: LDS_OQ_A / LDS_OQ_B pop the LDS return queue
+
+The four LDS return-queue sources (LDS_OQ_A 219, LDS_OQ_B 220, LDS_OQ_A_POP
+221, LDS_OQ_B_POP 222) all take the head and pop it. Apple's GpuTest TessMark
+HS reads queue A as 10 x A_POP + 1 x OQ_A after 11 pushes in one clause and
+9 + 2 after 11 in the next: balanced only if OQ_A pops. With OQ_A as a peek
+the leftovers shifted every later read, the HS's pass-through copy of the
+control points came out scrambled (5352 of 5400 off the sphere) and TessMark
+drew shards at every level. With it: 5400 / 5400 HS output control points
+exact copies of the LS's, TessMark X8..X64 the tiled sphere of the real
+HD 5770. Inferred from Apple's compiled HS, not from AMD documentation.
+piglit tessellation list: 1811 / 1811 statuses unchanged.
+---
+ hw/display/ati-evergreen-shader.c | 14 +++++++++-----
+ 1 file changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 61919897c..6e1a3201c 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -234,12 +234,16 @@ static void src_expr(Ctx *c, char *out, size_t n, int sel, int chan, int neg, in
+     } else if (sel == 253) {
+         snprintf(e, sizeof(e), "as_type<float>(0x%08xu)", lit[chan]);
+     } else if (sel >= 219 && sel <= 222 && c->ring >= 4) {
+-        /* LDS_OQ_A (219) / _B (220) peek, LDS_OQ_A_POP (221) / _B_POP (222) pop (Mesa sfn_alu_defines.h): the LDS
+-         * return queues an LDS_*_RET filled (r600_isa.c) - READ_RET returns through A, READ2_RET its first
+-         * dword through A and its second through B */
++        /* LDS_OQ_A (219) / _B (220), LDS_OQ_A_POP (221) / _B_POP (222) (Mesa sfn_alu_defines.h): the LDS return
++         * queues an LDS_*_RET filled (r600_isa.c) - READ_RET returns through A, READ2_RET its first dword through
++         * A and its second through B.  Every one of the four takes the head and pops it: Apple's TessMark HS (GpuTest
++         * 0.7.0, 2026-12-10) reads queue A as 10 x A_POP + 1 x OQ_A after 11 pushes in one clause and 9 + 2 after 11
++         * in the next — balanced only if OQ_A pops too; with OQ_A as a peek the leftovers shifted every later read
++         * and the HS's pass-through copy of the control points came out scrambled (the shards; tools/eg-shader/
++         * hs-eval.py on the LS's LDS: an exact copy with popping OQ_A).  Inferred from that program, not from AMD's
++         * documentation. */
+         int qb = sel == 220 || sel == 222;
+-        snprintf(e, sizeof(e), sel >= 221 ? "as_type<float>(%s[(%s++) & 15u])" : "as_type<float>(%s[%s & 15u])",
+-                 qb ? "oqb" : "oqa", qb ? "oqbh" : "oqh");
++        snprintf(e, sizeof(e), "as_type<float>(%s[(%s++) & 15u])", qb ? "oqb" : "oqa", qb ? "oqbh" : "oqh");
+     } else if (sel == 254) {
+         snprintf(e, sizeof(e), "pv.%c", CH[chan]);
+     } else if (sel == 255) {
+-- 
+2.54.0
+
