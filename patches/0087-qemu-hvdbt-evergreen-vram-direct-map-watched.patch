@@ -1,0 +1,181 @@
+From 10fea88c159c1ef10dc561046fead74dda3f7e53 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 13:52:46 -0500
+Subject: [PATCH] hvdbt, ati-evergreen: map the HD 5870 VRAM into the hybrid
+ engine with its stores logged there (sync_dirty)
+
+ati-evergreen.vram is direct-mapped (engine_watch_direct before engine_map_direct) instead of exiting per store; TcgHandoffOps.sync_dirty moves the engine's harvested frames into DIRTY_MEMORY_VGA, called by eg_cpu_dirty_scan_span before its peek and by log_sync. region_del hands over what is left and marks the region written. The tally notes the watch counters at exit. Needs patches/hybrid-engine/0002.
+---
+ hw/display/ati-evergreen-stub.c |  5 +++
+ include/accel/tcg/handoff.h     |  5 +++
+ target/i386/tcg/system/hvdbt.c  | 75 ++++++++++++++++++++++++++++++---
+ 3 files changed, 80 insertions(+), 5 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 178919324..d10106923 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -55,6 +55,7 @@
+ #include "system/system.h"
+ #include "hw/boards.h"
+ #include "exec/address-spaces.h"
++#include "accel/tcg/handoff.h"     /* tcg_handoff->sync_dirty: the hybrid engine's log of VRAM stores */
+ #include "hw/i2c/bitbang_i2c.h"
+ #include "hw/display/i2c-ddc.h"
+ #include "hw/display/ramfb.h"
+@@ -1878,6 +1879,10 @@ static void eg_cpu_dirty_scan_span(AtiEgStub *s, uint64_t lo, uint64_t hi)
+     }
+     struct eg_scan_ctx c = { s, ch, base, UINT64_MAX, 0 };
+ 
++    /* under the hybrid engine VRAM is mapped into its VM and the guest's stores to it are logged there, not by TCG */
++    if (unlikely(tcg_handoff) && tcg_handoff->sync_dirty) {
++        tcg_handoff->sync_dirty();
++    }
+     /* the peek: a span with no dirty page is left untouched — no clear, so no TLB reset (see above) */
+     if (cpu_physical_memory_next_dirty(&s->vram, lo, hi - lo, DIRTY_MEMORY_VGA, base + lo) >= base + hi) {
+         return;
+diff --git a/include/accel/tcg/handoff.h b/include/accel/tcg/handoff.h
+index 33ae0d3e5..9b84e44ff 100644
+--- a/include/accel/tcg/handoff.h
++++ b/include/accel/tcg/handoff.h
+@@ -31,6 +31,11 @@ typedef struct TcgHandoffOps {
+     /* Deliver a local APIC vector directly into the engine's in-VM APIC when
+      * the target vCPU currently owns its local APIC inside the engine. */
+     bool (*apic_set_irq)(CPUState *cpu, int vector, int trigger_mode);
++    /* The engine maps some device RAM into its VM and logs the guest's stores
++     * to it itself (engine_watch_direct): move that log into QEMU's dirty
++     * bitmap (DIRTY_MEMORY_VGA). Any thread, BQL or not; NULL if none. A
++     * reader of that bitmap calls it first. */
++    void (*sync_dirty)(void);
+ } TcgHandoffOps;
+ 
+ extern const TcgHandoffOps *tcg_handoff;
+diff --git a/target/i386/tcg/system/hvdbt.c b/target/i386/tcg/system/hvdbt.c
+index 05836d90f..12ccdea71 100644
+--- a/target/i386/tcg/system/hvdbt.c
++++ b/target/i386/tcg/system/hvdbt.c
+@@ -133,7 +133,8 @@ static bool hvdbt_direct_section(MemoryRegionSection *section)
+     const char *name = memory_region_name(section->mr);
+ 
+     if (!name || (strcmp(name, "vga.vram") && strcmp(name, "vmsvga.fifo") &&
+-                  strcmp(name, "vim-gl-headless-mailbox")) || !memory_region_is_ram(section->mr)) {
++                  strcmp(name, "vim-gl-headless-mailbox") && strcmp(name, "ati-evergreen.vram")) ||
++        !memory_region_is_ram(section->mr)) {
+         return false;
+     }
+     /* Whole, aligned and at its BAR: the low VGA window is an alias of the same RAM, and it keeps its device path. */
+@@ -142,14 +143,55 @@ static bool hvdbt_direct_section(MemoryRegionSection *section)
+            QEMU_IS_ALIGNED(section->offset_within_address_space | int128_get64(section->size), qemu_real_host_page_size());
+ }
+ 
++/*
++ * Watched: the engine logs the guest's stores itself (a write fault per page inside its VM, after each harvest), and sync_dirty moves
++ * that log into DIRTY_MEMORY_VGA. ati-evergreen.vram: its CP thread reads that bitmap directly (eg_cpu_dirty_scan) for the mip cache,
++ * Optics' CPU-written runs and the viewer's rows, so the everything-is-written shortcut below would throw all of them away each batch.
++ */
++static bool hvdbt_direct_watched(MemoryRegionSection *section)
++{
++    return !strcmp(memory_region_name(section->mr), "ati-evergreen.vram");
++}
++
++/* The watched ranges, for sync_dirty from any thread: n is published after the entry it counts, and an entry is only removed under the
++ * BQL by region_del, which first moves its log over. */
++static struct { uint64_t gpa, bytes; ram_addr_t ram; } hvdbt_watch[4];
++static unsigned hvdbt_nwatch;
++
++static void hvdbt_watch_run(void *opaque, uint64_t gpa, uint64_t bytes)
++{
++    unsigned i = (uintptr_t)opaque;
++    cpu_physical_memory_set_dirty_range(hvdbt_watch[i].ram + (gpa - hvdbt_watch[i].gpa), bytes, 1 << DIRTY_MEMORY_VGA);
++}
++
++static void hvdbt_sync_dirty(void)
++{
++    unsigned n = qatomic_load_acquire(&hvdbt_nwatch);
++    for (unsigned i = 0; i < n; i++) {
++        engine_take_direct_dirty(hv.engine, hvdbt_watch[i].gpa, hvdbt_watch[i].bytes, hvdbt_watch_run, (void *)(uintptr_t)i);
++    }
++}
++
+ static void hvdbt_direct_add(MemoryListener *listener, MemoryRegionSection *section)
+ {
+     if (hvdbt_direct_section(section)) {
++        bool watched = hvdbt_direct_watched(section) && hvdbt_nwatch < ARRAY_SIZE(hvdbt_watch);
++        if (watched) {      /* before the map: no page of it is writable in a shadow, so the first store to each one is seen */
++            engine_watch_direct(hv.engine, section->offset_within_address_space, int128_get64(section->size));
++        }
+         bool done = engine_map_direct(hv.engine, section->offset_within_address_space,
+                                       memory_region_get_ram_ptr(section->mr), int128_get64(section->size));
++        if (watched && done) {
++            unsigned i = hvdbt_nwatch;
++            hvdbt_watch[i].gpa = section->offset_within_address_space;
++            hvdbt_watch[i].bytes = int128_get64(section->size);
++            hvdbt_watch[i].ram = memory_region_get_ram_addr(section->mr);
++            qatomic_store_release(&hvdbt_nwatch, i + 1);
++        }
+         char line[120];
+-        snprintf(line, sizeof(line), "direct map of '%s' at 0x%llx: %s", memory_region_name(section->mr),
+-                 (unsigned long long)section->offset_within_address_space, done ? "done" : "refused");
++        snprintf(line, sizeof(line), "direct map of '%s' at 0x%llx: %s%s", memory_region_name(section->mr),
++                 (unsigned long long)section->offset_within_address_space, done ? "done" : "refused",
++                 watched && done ? ", stores logged" : "");
+         engine_tally_note(hv.engine, line);
+     }
+ }
+@@ -157,14 +199,28 @@ static void hvdbt_direct_add(MemoryListener *listener, MemoryRegionSection *sect
+ static void hvdbt_direct_del(MemoryListener *listener, MemoryRegionSection *section)
+ {
+     if (hvdbt_direct_section(section)) {
+-        engine_unmap_direct(hv.engine, section->offset_within_address_space, int128_get64(section->size));
++        uint64_t gpa = section->offset_within_address_space, bytes = int128_get64(section->size);
++        unsigned n = hvdbt_nwatch;
++        for (unsigned i = 0; i < n; i++) {
++            if (hvdbt_watch[i].gpa == gpa && hvdbt_watch[i].bytes == bytes) {
++                /* stores the monitor has not harvested yet are not known: all of it counts as written */
++                hvdbt_sync_dirty();
++                cpu_physical_memory_set_dirty_range(hvdbt_watch[i].ram, bytes, 1 << DIRTY_MEMORY_VGA);
++                hvdbt_watch[i] = hvdbt_watch[n - 1];
++                qatomic_store_release(&hvdbt_nwatch, n - 1);
++                break;
++            }
++        }
++        engine_unmap_direct(hv.engine, gpa, bytes);
+     }
+ }
+ 
+ /* shortcut: everything counts as written at each sync, so legacy VGA redraws whole frames. It is only the boot screens; narrow it with write protection if they ever matter. */
+ static void hvdbt_direct_sync(MemoryListener *listener, MemoryRegionSection *section)
+ {
+-    if (hvdbt_direct_section(section)) {
++    if (hvdbt_direct_section(section) && hvdbt_direct_watched(section)) {
++        hvdbt_sync_dirty();
++    } else if (hvdbt_direct_section(section)) {
+         cpu_physical_memory_set_dirty_range(memory_region_get_ram_addr(section->mr), int128_get64(section->size),
+                                         1 << DIRTY_MEMORY_VGA);
+     }
+@@ -1051,6 +1107,14 @@ static bool hvdbt_mark_device(Int128 start, Int128 len, const MemoryRegion *mr,
+ 
+ static void hvdbt_write_tally_at_exit(void)
+ {
++    if (hv.engine) {
++        uint64_t st[3];
++        char line[160];
++        engine_direct_watch_stats(hv.engine, st);
++        snprintf(line, sizeof(line), "watched direct memory: %llu write faults, %llu harvests with pages, %llu pages harvested",
++                 (unsigned long long)st[0], (unsigned long long)st[1], (unsigned long long)st[2]);
++        engine_tally_note(hv.engine, line);
++    }
+     for (int i = 0; i < HVDBT_MAX_CPUS; i++) {
+         if (hv_cpus[i].engine) {
+             engine_tally_write(hv_cpus[i].engine);
+@@ -1662,6 +1726,7 @@ static const TcgHandoffOps hvdbt_ops = {
+     .kick = hvdbt_kick,
+     .note_write = hvdbt_note_write,
+     .apic_set_irq = hvdbt_apic_try_inject,
++    .sync_dirty = hvdbt_sync_dirty,
+ };
+ 
+ static void __attribute__((constructor)) hvdbt_init(void)
+-- 
+2.54.0
+

@@ -13,13 +13,12 @@ SRC=src/hybrid-hypervisor
 if [ ! -d "$SRC/.git" ]; then
     git clone -q --no-checkout https://github.com/startergo/VirtualIntelMacOnAppleSilicon.git "$SRC"
     git -C "$SRC" checkout -q -b vmqemu3d "$PIN"
+    # this repo's changes to the engine, one commit each (patches/hybrid-engine/, from git format-patch on the vmqemu3d branch)
+    for P in patches/hybrid-engine/*.patch; do
+        [ -f "$P" ] || continue
+        git -C "$SRC" -c user.name=vmqemu3d -c user.email=vmqemu3d@localhost am -q "$PWD/$P"
+    done
 fi
-# this repo's changes to the engine (patches/hybrid-engine/, applied to the working tree once, in order)
-for P in patches/hybrid-engine/*.patch; do
-    [ -f "$P" ] || continue
-    if git -C "$SRC" apply --check "$PWD/$P" 2>/dev/null; then git -C "$SRC" apply "$PWD/$P"
-    elif ! git -C "$SRC" apply --reverse --check "$PWD/$P" 2>/dev/null; then echo "build-hybrid-engine: $P does not apply" >&2; exit 1; fi
-done
 OUT=$PWD/$SRC/Source/Build/HybridEngine
 zsh "$SRC/Source/scripts/build-hybrid-engine" "$OUT" --library-only >&2
 [ -f "$OUT/Package/.build/release/libEngine.a" ] || { echo "build-hybrid-engine: no libEngine.a" >&2; exit 1; }

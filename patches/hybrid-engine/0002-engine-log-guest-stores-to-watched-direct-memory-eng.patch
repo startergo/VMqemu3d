@@ -1,0 +1,380 @@
+From 20d01e2394d06d7748994b24d41fb69c933d2446 Mon Sep 17 00:00:00 2001
+From: startergo <startergo@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 13:52:26 -0500
+Subject: [PATCH 2/2] engine: log guest stores to watched direct memory
+ (engine_watch_direct, engine_take_direct_dirty)
+
+A watched frame is writable in a shadow only while its W bit is set; the first store after a harvest faults inside the VM, sets the bit and gets an rmap-held writable entry. dw_harvest (before every device store and OUT, and at most once a millisecond from exit_check) write-protects those frames again and moves the bits to H for the host. Hybrid harness: command 13 watches the direct buffer, command 14 checks the log reports the one written page once.
+---
+ Source/HybridHypervisor/Monitor/monitor.c     | 74 +++++++++++++++++--
+ .../Sources/CEngine/api_atomics.c             | 55 ++++++++++++++
+ .../Sources/CEngine/include/engine_abi.h      | 12 +++
+ .../Sources/CEngine/include/engine_api.h      | 11 +++
+ .../Sources/Engine/Engine.swift               | 15 +++-
+ .../Sources/Engine/EngineAPI.swift            | 15 ++++
+ .../Sources/engine-run/HybridHarness.swift    | 14 ++++
+ 7 files changed, 190 insertions(+), 6 deletions(-)
+
+diff --git a/Source/HybridHypervisor/Monitor/monitor.c b/Source/HybridHypervisor/Monitor/monitor.c
+index f554a6e1..d09f21ea 100644
+--- a/Source/HybridHypervisor/Monitor/monitor.c
++++ b/Source/HybridHypervisor/Monitor/monitor.c
+@@ -399,6 +399,28 @@ static inline u32 pool_index(const void *p) { return (u32)(((u64)p - POOL_VA) >>
+ static inline bool is_ram(u64 gpa) { return gpa < c->ram_size && (page_info[gpa >> 12] & PI_RAM); }
+ static inline bool is_direct(u64 gpa) { return gpa < c->ram_size && (page_info[gpa >> 12] & PI_DIRECT); }
+ 
++// ---- Watched direct memory (PI_DWATCH): the host's dirty log for device RAM mapped into the VM ----
++// A watched frame is writable in a shadow only while its W bit is set, and then the rmap holds that entry. The first store after a
++// harvest faults (a permission fault inside the VM, no exit), sets the bit and gets a writable entry. dw_harvest write-protects every
++// frame with a W bit again and moves the bits to H, where the host takes them (engine_take_direct_dirty). A frame written through a
++// writable entry always has its W or H bit set: the bit is set before the entry becomes writable, and cleared only after
++// write_protect_frame's TLB invalidation has completed on every PE.
++#define dw_w ((u64 *)PRIV(OFF_DWATCH_W))
++#define dw_h ((u64 *)PRIV(OFF_DWATCH_H))
++#define dw_hdr ((DWatchHdr *)PRIV(OFF_DWATCH_HDR))
++static inline bool dw_written(u64 gpa) {
++    u64 fr = gpa >> 12;
++    return (__atomic_load_n(&dw_w[fr >> 6], __ATOMIC_RELAXED) >> (fr & 63)) & 1;
++}
++// Under mon_lock, before the entry it makes writable is stored.
++static inline void dw_mark(u64 gpa) {
++    u64 fr = gpa >> 12, bit = 1ULL << (fr & 63);
++    if (!(__atomic_fetch_or(&dw_w[fr >> 6], bit, __ATOMIC_RELAXED) & bit)) {
++        __atomic_store_n(&dw_hdr->pending, 1, __ATOMIC_RELEASE);
++        __atomic_fetch_add(&dw_hdr->faults, 1, __ATOMIC_RELAXED);
++    }
++}
++
+ 
+ static u32 pool_alloc(u32 view, u32 level, u64 guest_table, u64 va_base) {
+     LOCK_REQUIRED();
+@@ -715,6 +737,29 @@ static void write_protect_frame(u64 gpa) {
+     }
+ }
+ 
++// Every frame with a W bit: write-protected again, then its bit moved to H for the host. Not under mon_lock (it takes it).
++static void dw_harvest(void) {
++    if (!__atomic_load_n(&dw_hdr->pending, __ATOMIC_ACQUIRE))
++        return;
++    mon_lock();
++    if (__atomic_exchange_n(&dw_hdr->pending, 0, __ATOMIC_ACQ_REL)) {
++        u64 lo = dw_hdr->lo >> 6, hi = (dw_hdr->hi + 63) >> 6, n = 0;
++        for (u64 i = lo; i < hi; i++) {
++            if (!__atomic_load_n(&dw_w[i], __ATOMIC_RELAXED))
++                continue;
++            u64 x = __atomic_exchange_n(&dw_w[i], 0, __ATOMIC_ACQ_REL);
++            for (u64 b = x; b; b &= b - 1, n++)
++                write_protect_frame(((i << 6) + (u64)__builtin_ctzll(b)) << 12);
++            __atomic_fetch_or(&dw_h[i], x, __ATOMIC_RELEASE); // after the invalidations: the host reads the bytes once it sees the bit
++        }
++        if (n) {
++            __atomic_fetch_add(&dw_hdr->harvests, 1, __ATOMIC_RELAXED);
++            __atomic_fetch_add(&dw_hdr->pages, n, __ATOMIC_RELAXED);
++        }
++    }
++    mon_unlock();
++}
++
+ // ---- Boundary lookup: ARM pc to x86 rip ----
+ static inline u64 capture_code_word(u64 pc) {
+     u64 w = engine_capture_code_fault(pc, PRIV_VA + OFF_CC, PRIV_VA + OFF_CC + CC_SIZE, CC_SIZE);
+@@ -1608,12 +1653,18 @@ static u64 *shadow_install_slot(u64 *slot, const Walk *w, bool want_write) {
+     u8 pi = gpa < c->ram_size ? page_info[gpa >> 12] : 0;
+     if (writable && (pi & (PI_CODE | PI_PT)))
+         writable = false;
++    if (writable && (pi & PI_DWATCH)) {
++        if (want_write)
++            dw_mark(gpa);
++        else if (!dw_written(gpa))
++            writable = false;
++    }
+     pte |= writable ? AP_RW : AP_RO;
+     if ((old & 1) && (old & AP_RO) == AP_RW && (!writable || (old & PTE_ADDR) != gpa))
+         rmap_remove(old & PTE_ADDR, slot);
+     bool was_rw = (old & 1) && (old & AP_RO) == AP_RW && (old & PTE_ADDR) == gpa;
+     *slot = pte;
+-    if (writable && !was_rw && gpa < c->ram_size && !(pi & PI_DIRECT)) // nothing write-protects these, and there can be far more than rmap holds
++    if (writable && !was_rw && gpa < c->ram_size && (!(pi & PI_DIRECT) || (pi & PI_DWATCH))) // unwatched direct frames: nothing write-protects these, and there can be far more than rmap holds
+         rmap_add(gpa, slot);
+     return slot;
+ }
+@@ -1652,9 +1703,9 @@ static void shadow_prefill_neighbors(u64 *slot, const Walk *w, bool want_write)
+                 continue;
+             u8 pij = gj < ram_size ? page_info[gj >> 12] : 0;
+             bool in8 = (j >= base8 && j < base8 + 8);
+-            bool rwj = in8 && can_rw && !(pij & (PI_CODE | PI_PT));
++            bool rwj = in8 && can_rw && !(pij & (PI_CODE | PI_PT)) && !((pij & PI_DWATCH) && !dw_written(gj));
+             leaf[j] = gj | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (rwj ? AP_RW : AP_RO);
+-            if (rwj && gj < ram_size && !(pij & PI_DIRECT)) {
++            if (rwj && gj < ram_size && (!(pij & PI_DIRECT) || (pij & PI_DWATCH))) {
+                 __builtin_prefetch(&rmap_head[gj >> 12], 1, 0);
+                 __builtin_prefetch(&pte_rmap[leaf_slot0 + j], 1, 0);
+                 rmap_gpas[rmap_cnt] = gj;
+@@ -1694,9 +1745,9 @@ static void shadow_prefill_neighbors(u64 *slot, const Walk *w, bool want_write)
+         if (!is_ram(gj) && !is_direct(gj))
+             continue;
+         u8 pij = gj < ram_size ? page_info[gj >> 12] : 0;
+-        bool rwj = in8 && allow_w && (ge & X_D) && rmap_room && !(pij & (PI_CODE | PI_PT));
++        bool rwj = in8 && allow_w && (ge & X_D) && rmap_room && !(pij & (PI_CODE | PI_PT)) && !((pij & PI_DWATCH) && !dw_written(gj));
+         leaf[j] = gj | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (rwj ? AP_RW : AP_RO);
+-        if (rwj && gj < ram_size && !(pij & PI_DIRECT)) {
++        if (rwj && gj < ram_size && (!(pij & PI_DIRECT) || (pij & PI_DWATCH))) {
+             __builtin_prefetch(&rmap_head[gj >> 12], 1, 0);
+             __builtin_prefetch(&pte_rmap[leaf_slot0 + j], 1, 0);
+             rmap_gpas[rmap_cnt] = gj;
+@@ -3576,6 +3627,7 @@ static void handle_data_abort(bool lower) {
+                 (w.gpa & ~0xfffULL) != c->hybrid_apic_page && !vapic_owns(w.gpa)) {
+                 u64 gpa = (w.gpa & ~0xfffULL) | (vea & 0xfff);
+                 u8 buf[16] = {0};
++                dw_harvest(); // a store to a device can start work that reads watched memory: what was written before it is the host's first
+                 if (!va.load)
+                     vreg_get(va.vt, buf);
+                 for (u32 off = 0; off < va.bytes; off += 8) {
+@@ -3637,6 +3689,8 @@ static void handle_data_abort(bool lower) {
+             }
+             c->stat_mmio_vm++;
+         } else {
++            if (!a.load)
++                dw_harvest(); // a store to a device can start work that reads watched memory: what was written before it is the host's first
+             c->req_a[0] = w.gpa;
+             c->req_a[1] = a.bytes;
+             c->req_a[2] = !a.load;
+@@ -4383,6 +4437,14 @@ again:
+     }
+     if (c->hybrid)
+         notes_drain();
++    if (__atomic_load_n(&dw_hdr->pending, __ATOMIC_RELAXED)) { // for the display: at most once a millisecond across vCPUs (cntvct 24 MHz)
++        static u64 dw_last;
++        u64 now = RSR(cntvct_el0);
++        if (now - __atomic_load_n(&dw_last, __ATOMIC_RELAXED) >= 24000) {
++            __atomic_store_n(&dw_last, now, __ATOMIC_RELAXED);
++            dw_harvest();
++        }
++    }
+     bool stop_now = c->stop_requested;
+     u32 apic_vector = 0;
+     bool if_open = c->rflags_sys & RF_IF;
+@@ -6508,6 +6570,8 @@ void mon_sync(void) {
+                 c->req_a[3] = c->x[R_S2];
+                 if (c->hybrid) // who wrote a port, for the host to report
+                     c->req_a[4] = rip_here(c->elr - 4);
++                if (n == SVC_OUT)
++                    dw_harvest(); // as for a device store: an OUT can start work that reads watched memory
+                 hostcall(HC_PORT);
+                 if (n == SVC_IN)
+                     c->x[R_S0] = c->req_r[0];
+diff --git a/Source/HybridHypervisor/Sources/CEngine/api_atomics.c b/Source/HybridHypervisor/Sources/CEngine/api_atomics.c
+index 537eb31c..629f795c 100644
+--- a/Source/HybridHypervisor/Sources/CEngine/api_atomics.c
++++ b/Source/HybridHypervisor/Sources/CEngine/api_atomics.c
+@@ -174,3 +174,58 @@ void *engine_test_shared_ram(uint64_t bytes) {
+     close(fd);
+     return p == MAP_FAILED ? NULL : p;
+ }
++
++// Watched direct memory (PI_DWATCH, OFF_DWATCH_*). Call before engine_map_direct for the range: no frame of it is writable in a shadow
++// then, so the first store to each frame after the map faults into the monitor's dirty log.
++void engine_ctx_watch_direct(void *ctx, unsigned char *page_info, uint64_t gpa, uint64_t bytes) {
++    uint8_t *priv = (uint8_t *)ctx - OFF_CTX;
++    uint64_t *w = (uint64_t *)(priv + OFF_DWATCH_W), *h = (uint64_t *)(priv + OFF_DWATCH_H);
++    DWatchHdr *hdr = (DWatchHdr *)(priv + OFF_DWATCH_HDR);
++    uint64_t lo = gpa >> 12, hi = (gpa + bytes + 4095) >> 12;
++    for (uint64_t fr = lo; fr < hi; fr++) {
++        __atomic_fetch_and(&w[fr >> 6], ~(1ULL << (fr & 63)), __ATOMIC_RELAXED);
++        __atomic_fetch_and(&h[fr >> 6], ~(1ULL << (fr & 63)), __ATOMIC_RELAXED);
++        __atomic_fetch_or(&page_info[fr], (unsigned char)PI_DWATCH, __ATOMIC_RELEASE);
++    }
++    uint64_t olo = __atomic_load_n(&hdr->lo, __ATOMIC_RELAXED), ohi = __atomic_load_n(&hdr->hi, __ATOMIC_RELAXED);
++    __atomic_store_n(&hdr->lo, ohi && olo < lo ? olo : lo, __ATOMIC_RELAXED);
++    __atomic_store_n(&hdr->hi, ohi > hi ? ohi : hi, __ATOMIC_RELEASE);
++}
++
++// Frames of [gpa, gpa + bytes) the guest wrote since the last call, from the monitor's harvests, as merged runs to cb. Returns the frame count.
++uint64_t engine_ctx_take_direct_dirty(void *ctx, uint64_t gpa, uint64_t bytes, void (*cb)(void *, uint64_t, uint64_t), void *opaque) {
++    uint8_t *priv = (uint8_t *)ctx - OFF_CTX;
++    uint64_t *h = (uint64_t *)(priv + OFF_DWATCH_H);
++    uint64_t lo = gpa >> 12, hi = (gpa + bytes + 4095) >> 12, n = 0, run = 0, run_end = 0;
++    for (uint64_t i = lo >> 6; i < (hi + 63) >> 6; i++) {
++        uint64_t mask = ~0ULL;
++        if (i == lo >> 6)
++            mask &= ~0ULL << (lo & 63);
++        if (i == (hi - 1) >> 6 && (hi & 63))
++            mask &= ~0ULL >> (64 - (hi & 63));
++        if (!(__atomic_load_n(&h[i], __ATOMIC_RELAXED) & mask))
++            continue;
++        uint64_t x = __atomic_fetch_and(&h[i], ~mask, __ATOMIC_ACQUIRE) & mask;
++        for (; x; x &= x - 1, n++) {
++            uint64_t fr = (i << 6) + (uint64_t)__builtin_ctzll(x);
++            if (run_end && fr == run_end) {
++                run_end++;
++                continue;
++            }
++            if (run_end)
++                cb(opaque, run << 12, (run_end - run) << 12);
++            run = fr;
++            run_end = fr + 1;
++        }
++    }
++    if (run_end)
++        cb(opaque, run << 12, (run_end - run) << 12);
++    return n;
++}
++
++void engine_ctx_direct_watch_stats(void *ctx, uint64_t out[3]) {
++    DWatchHdr *hdr = (DWatchHdr *)((uint8_t *)ctx - OFF_CTX + OFF_DWATCH_HDR);
++    out[0] = __atomic_load_n(&hdr->faults, __ATOMIC_RELAXED);
++    out[1] = __atomic_load_n(&hdr->harvests, __ATOMIC_RELAXED);
++    out[2] = __atomic_load_n(&hdr->pages, __ATOMIC_RELAXED);
++}
+diff --git a/Source/HybridHypervisor/Sources/CEngine/include/engine_abi.h b/Source/HybridHypervisor/Sources/CEngine/include/engine_abi.h
+index a99bafa0..38548d8a 100644
+--- a/Source/HybridHypervisor/Sources/CEngine/include/engine_abi.h
++++ b/Source/HybridHypervisor/Sources/CEngine/include/engine_abi.h
+@@ -52,6 +52,17 @@
+ // Exact per-frame DMA/TCG write overflow bitmaps (128..146 MB, lazily paged; 16 MB L0 = 1 bit/frame up to 512 GB, 256 KB L1 = 1 bit/64 L0 words).
+ #define OFF_NOTE_BITMAP (128ULL << 20)
+ #define OFF_NOTE_L1 (144ULL << 20)
++// Watched direct memory (engine_watch_direct): 1 bit per frame up to 512 GB each, lazily paged. W: the guest has written the frame since
++// it was last write-protected (set by the monitor's write fault, under mon_lock). H: harvested W bits, write-protected again, for the
++// host to take (engine_take_direct_dirty). DWatchHdr: the monitor's pending flag and the watched frame span.
++#define OFF_DWATCH_W (160ULL << 20)
++#define OFF_DWATCH_H (176ULL << 20)
++#define OFF_DWATCH_HDR (192ULL << 20)
++typedef struct {
++    uint64_t pending; // a W bit was set since the last harvest
++    uint64_t lo, hi; // frames [lo, hi) hold every watched frame (hi 0: none)
++    uint64_t faults, harvests, pages; // for the tally: W bits set, harvests that found any, frames harvested
++} DWatchHdr;
+ #define HASH_ENTRIES (1ULL << 15)
+ #define HASH_BYTES (HASH_ENTRIES * 16)
+ // The region where XNU nests its shared libraries (dyld shared cache), whatever process maps it.
+@@ -163,6 +174,7 @@ static inline uint64_t engine_off_rstacks(uint32_t cpu) { return OFF_RSTACKS + (
+ #define PI_PT 2 // a shadow page tracks this frame as a guest page table
+ #define PI_RAM 4 // RAM, as opposed to a device hole
+ #define PI_DIRECT 8 // device memory mapped straight into the VM: shadows may point at it, and nothing else about RAM holds
++#define PI_DWATCH 16 // with PI_DIRECT: writable only while its W bit is set (OFF_DWATCH_W); the first store after a harvest faults and sets it
+ 
+ // svc immediates from translated code and stubs. Translator requests come first, then x86 events and helpers.
+ enum {
+diff --git a/Source/HybridHypervisor/Sources/CEngine/include/engine_api.h b/Source/HybridHypervisor/Sources/CEngine/include/engine_api.h
+index 3ff1bced..73c8e6d3 100644
+--- a/Source/HybridHypervisor/Sources/CEngine/include/engine_api.h
++++ b/Source/HybridHypervisor/Sources/CEngine/include/engine_api.h
+@@ -115,6 +115,14 @@ bool engine_map_direct(EngineHandle *engine, uint64_t gpa, void *host, uint64_t
+ // Takes it out again, while no guest code is running on the vCPU.
+ void engine_unmap_direct(EngineHandle *engine, uint64_t gpa, uint64_t bytes);
+ void engine_mark_device(EngineHandle *engine, uint64_t gpa, uint64_t bytes);
++// Before engine_map_direct of the same range: the guest's stores to it are logged (a write fault per frame inside the VM after each harvest,
++// no exit). The monitor harvests before every store to a device and at most once a millisecond otherwise.
++void engine_watch_direct(EngineHandle *engine, uint64_t gpa, uint64_t bytes);
++// The watched frames of [gpa, gpa + bytes) written since the last call, as merged runs (gpa, bytes) to cb; their bytes are final for every
++// store before the harvest that reported them. Any thread. Returns the frame count.
++uint64_t engine_take_direct_dirty(EngineHandle *engine, uint64_t gpa, uint64_t bytes, void (*cb)(void *opaque, uint64_t gpa, uint64_t bytes), void *opaque);
++// Write faults that set a frame's bit, harvests that found any, frames harvested.
++void engine_direct_watch_stats(EngineHandle *engine, uint64_t out[3]);
+ // Runs until something needs the host's attention. The first call starts at state.rip after engine_set_state.
+ EngineRunResult engine_run(EngineHandle *engine);
+ const char *engine_error_text(EngineHandle *engine);
+@@ -181,6 +189,9 @@ void engine_ctx_set_stop(void *ctx);
+ void engine_ctx_set_irq_line(void *ctx, bool level);
+ void engine_spin_hint(void);
+ bool engine_ctx_note_write(void *ctx, const unsigned char *page_info, uint64_t gpa, uint64_t bytes);
++void engine_ctx_watch_direct(void *ctx, unsigned char *page_info, uint64_t gpa, uint64_t bytes);
++uint64_t engine_ctx_take_direct_dirty(void *ctx, uint64_t gpa, uint64_t bytes, void (*cb)(void *, uint64_t, uint64_t), void *opaque);
++void engine_ctx_direct_watch_stats(void *ctx, uint64_t out[3]);
+ // True if this vCPU has an interrupt due: QEMU's line, a posted APIC vector, or an expired APIC timer deadline.
+ bool engine_ctx_irq_due(void *ctx, uint64_t guest_cnt);
+ // True if the host posted a vector into apic_host_irr/apic_host_level.
+diff --git a/Source/HybridHypervisor/Sources/Engine/Engine.swift b/Source/HybridHypervisor/Sources/Engine/Engine.swift
+index 019c4ddc..28561d38 100644
+--- a/Source/HybridHypervisor/Sources/Engine/Engine.swift
++++ b/Source/HybridHypervisor/Sources/Engine/Engine.swift
+@@ -1152,13 +1152,26 @@ public final class Engine {
+ 
+     public func unmapDirect(gpa: UInt64, bytes: UInt64) {
+         let pageInfo = (priv + Int(kOffPageInfo)).assumingMemoryBound(to: UInt8.self)
+-        for frame in stride(from: gpa >> 12, to: (gpa + bytes) >> 12, by: 1) { pageInfo[Int(frame)] &= ~UInt8(PI_DIRECT) }
++        for frame in stride(from: gpa >> 12, to: (gpa + bytes) >> 12, by: 1) { pageInfo[Int(frame)] &= ~UInt8(PI_DIRECT | PI_DWATCH) }
+         gate.condition.lock()
+         for engine in gate.engines { engine.ctx.pointee.direct_flush = 1 }
+         gate.condition.unlock()
+         hv_vm_unmap(gpa, Int(bytes))
+     }
+ 
++    /// Logs the guest's stores to a range about to be mapped with `mapDirect` (see engine_watch_direct).
++    public func watchDirect(gpa: UInt64, bytes: UInt64) {
++        guard gpa + bytes <= ramTop else { return }
++        engine_ctx_watch_direct(firstContext, (priv + Int(kOffPageInfo)).assumingMemoryBound(to: UInt8.self), gpa, bytes)
++    }
++
++    public func takeDirectDirty(gpa: UInt64, bytes: UInt64, _ cb: @convention(c) (UnsafeMutableRawPointer?, UInt64, UInt64) -> Void,
++                                _ opaque: UnsafeMutableRawPointer?) -> UInt64 {
++        engine_ctx_take_direct_dirty(firstContext, gpa, bytes, cb, opaque)
++    }
++
++    public func directWatchStats(_ out: UnsafeMutablePointer<UInt64>) { engine_ctx_direct_watch_stats(firstContext, out) }
++
+     /// Before the first run: a device answers for this range, whatever RAM lies behind it.
+     public func markDevice(gpa: UInt64, bytes: UInt64) {
+         let pageInfo = (priv + Int(kOffPageInfo)).assumingMemoryBound(to: UInt8.self)
+diff --git a/Source/HybridHypervisor/Sources/Engine/EngineAPI.swift b/Source/HybridHypervisor/Sources/Engine/EngineAPI.swift
+index 485c6dcc..c96fea0f 100644
+--- a/Source/HybridHypervisor/Sources/Engine/EngineAPI.swift
++++ b/Source/HybridHypervisor/Sources/Engine/EngineAPI.swift
+@@ -192,6 +192,21 @@ public func engine_unmap_direct(_ h: OpaquePointer, _ gpa: UInt64, _ bytes: UInt
+     handle(h).engine.unmapDirect(gpa: gpa, bytes: bytes)
+ }
+ 
++@_cdecl("engine_watch_direct")
++public func engine_watch_direct(_ h: OpaquePointer, _ gpa: UInt64, _ bytes: UInt64) { handle(h).engine.watchDirect(gpa: gpa, bytes: bytes) }
++
++@_cdecl("engine_take_direct_dirty")
++public func engine_take_direct_dirty(_ h: OpaquePointer, _ gpa: UInt64, _ bytes: UInt64,
++                                     _ cb: @convention(c) (UnsafeMutableRawPointer?, UInt64, UInt64) -> Void,
++                                     _ opaque: UnsafeMutableRawPointer?) -> UInt64 {
++    handle(h).engine.takeDirectDirty(gpa: gpa, bytes: bytes, cb, opaque)
++}
++
++@_cdecl("engine_direct_watch_stats")
++public func engine_direct_watch_stats(_ h: OpaquePointer, _ out: UnsafeMutablePointer<UInt64>) {
++    handle(h).engine.directWatchStats(out)
++}
++
+ @_cdecl("engine_mark_device")
+ public func engine_mark_device(_ h: OpaquePointer, _ gpa: UInt64, _ bytes: UInt64) { handle(h).engine.markDevice(gpa: gpa, bytes: bytes) }
+ 
+diff --git a/Source/HybridHypervisor/Sources/engine-run/HybridHarness.swift b/Source/HybridHypervisor/Sources/engine-run/HybridHarness.swift
+index d665bcec..7366f718 100644
+--- a/Source/HybridHypervisor/Sources/engine-run/HybridHarness.swift
++++ b/Source/HybridHypervisor/Sources/engine-run/HybridHarness.swift
+@@ -59,6 +59,7 @@ final class HybridHarness {
+             buffer!.storeBytes(of: 0x0123_4567_89AB_CDEF as UInt64, as: UInt64.self)
+             (buffer! + 8191 * 8).storeBytes(of: 0xFEDC_BA98_7654_3210 as UInt64, as: UInt64.self)
+             direct = buffer
++            engine_watch_direct(handle, 0xC000_0000, 1 << 16)
+             if !engine_map_direct(handle, 0xC000_0000, buffer!, 1 << 16) {
+                 failed = "could not map device memory directly"
+             }
+@@ -69,6 +70,19 @@ final class HybridHarness {
+             {
+                 failed = "the guest's writes are not in the directly mapped memory"
+             }
++            // The guest wrote only the first page (qwords 1, 2, 64..79) and read the others: the watch reports that page, once.
++            var runs: [UInt64] = []
++            let n = withUnsafeMutablePointer(to: &runs) { r in
++                engine_take_direct_dirty(handle, 0xC000_0000, 1 << 16, { opaque, gpa, bytes in
++                    opaque!.assumingMemoryBound(to: [UInt64].self).pointee += [gpa, bytes]
++                }, r)
++            }
++            if failed == nil && (n != 1 || runs != [0xC000_0000, 4096]) {
++                failed = "the dirty log of the watched direct memory reported \(n) frames: \(runs.map { String($0, radix: 16) })"
++            }
++            if failed == nil && engine_take_direct_dirty(handle, 0xC000_0000, 1 << 16, { _, _, _ in }, nil) != 0 {
++                failed = "the dirty log reported the written page twice"
++            }
+             engine_unmap_direct(handle, 0xC000_0000, 1 << 16)
+         case 15:
+             let target = handle!
+-- 
+2.54.0
+

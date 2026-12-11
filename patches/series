@@ -153,3 +153,5 @@
 0085-qemu-hvdbt-pt-agent-cpuid-leaf-fallback.patch
 # 0086 2026-12-11: QEMU 1d39be12b: evergreen acknowledges UPLL control requests (boot poll of 0x718 gone) — applies after 0085
 0086-qemu-evergreen-upll-ctlreq-ack.patch
+# 0087 2026-12-11: QEMU 10fea88c1: HD 5870 VRAM direct-mapped into the hybrid engine, stores logged there (needs patches/hybrid-engine/0002) — applies after 0086
+0087-qemu-hvdbt-evergreen-vram-direct-map-watched.patch
