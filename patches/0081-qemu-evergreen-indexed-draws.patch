@@ -1,0 +1,164 @@
+From 9c4b3509cc620ce43583d061e7a4a3d071fbb39d Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 08:31:15 -0500
+Subject: [PATCH] ati-evergreen: Metal indexed draws for plain indexed triangle
+ lists
+
+vmain ran the vertex program once per corner, reading the index itself, so
+Metal never saw an index buffer and could not reuse a transformed vertex.
+GpuTest GiMark draws 600 16-bit indices x 100000 instances per draw, and the
+vertex stage took 872 ms of every second of GPU time.
+
+The translator now also emits vmain_ix, the same vertex stage entered with
+vertex_id = index + VGT_INDX_OFFSET.  The executor uses it, through
+drawIndexedPrimitives with baseVertex = VGT_INDX_OFFSET, for an indexed
+triangle list with the identity corner map, no quad corners, no line stipple,
+no line / point / polygon-line fill, no GS or tessellation and a 4-byte index
+offset; programs with flat rotation or a polygon-mode gate have no vmain_ix.
+Every other draw keeps vmain.
+
+GiMark 553 -> 1429-1550, FurMark ~1480 -> 2029; pictures unchanged.
+---
+ hw/display/ati-evergreen-metal.m  | 42 +++++++++++++++++++++++++++++--
+ hw/display/ati-evergreen-shader.c | 20 +++++++++++++++
+ 2 files changed, 60 insertions(+), 2 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index aa727450d..23423abe9 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -10,6 +10,7 @@
+ #include <time.h>
+ #include <os/lock.h>
+ #import <Metal/Metal.h>
++#import <objc/runtime.h>
+ #include "ati-evergreen-metal.h"
+ 
+ #define EGM_VIS_SLOTS 4096
+@@ -2228,11 +2229,29 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                 mfold = (mfold ^ ((uint64_t)(uint32_t)d->mrt[i].fmt << 32 | d->mrt_blend[i])) * 0x100000001b3ull;
+             }
+         }
++        /* a Metal indexed draw through vmain_ix (ati-evergreen-shader.c): an indexed triangle list with the identity
++         * corner map, no rect / quad corners, no line stipple, no line / point / polygon-line fill, no GS / tess, no
++         * split target, an index buffer that is a Metal buffer at a 4-byte offset, and a program that has the entry
++         * (none for flat or polygon-mode-gated programs) — the vertex stage then runs per distinct vertex */
++        bool ixf = (d->va.idx[0] == 1 || d->va.idx[0] == 2) && d->va.prim[0] == 3 && d->va.prim[1] == 0 &&
++                   d->va.prim[2] == 3 && d->va.prim[3] == 0 && d->va.map[0] == 0 && d->va.map[1] == 1 &&
++                   d->va.map[2] == 2 && !d->va.lstip[0] && !d->lines && !d->plines && !d->gs && !d->ts &&
++                   !d->xshift && (d->ix_buf || d->ix_vram || d->ix_len) && (d->va.idx[2] & 3) == 0;
++        if (ixf) {
++            static char has_ix_key;
++            NSNumber *h = objc_getAssociatedObject(lib, &has_ix_key);
++            if (!h) {
++                h = @([[lib functionNames] containsObject:@"vmain_ix"]);
++                objc_setAssociatedObject(lib, &has_ix_key, h, OBJC_ASSOCIATION_RETAIN);
++            }
++            ixf = h.boolValue;
++        }
+         const uint64_t pkb[6] = { 3 | volk << 8, d->key, (uint64_t)(uint32_t)d->rt.fmt << 32 | (uint32_t)d->blend |
+                                       (uint64_t)(d->degamma != 0) << 60,       /* 60: DEGAMMA (encoded store) */
+                                   ((uint64_t)(uint32_t)(d->write_mask | d->mrt_mask) << 32 | (d->zkey != 0) |
+                                       (uint64_t)samples << 1 | (uint64_t)st_use << 12) ^ mfold,
+-                                  imask, (uint64_t)posaddr << 32 | (uint64_t)ffw << 44 | (uint32_t)d->rop };
++                                  imask, (uint64_t)posaddr << 32 | (uint64_t)ffw << 44 | (uint32_t)d->rop |
++                                      (uint64_t)ixf << 62 };
+         NSString *pk = kstr(pkb, ^{
+             NSMutableString *s = [NSMutableString stringWithFormat:@"%llx/%d/%x/%x/%d/%llx/%x/%x/f%x/%llx/s%u/dg%u",
+                                   (unsigned long long)d->key, d->rt.fmt, d->blend, d->write_mask | d->mrt_mask,
+@@ -2243,12 +2262,15 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                     [s appendFormat:@"/m%d:%d/%x", i, d->mrt[i].fmt, d->mrt_blend[i]];
+                 }
+             }
++            if (ixf) {
++                [s appendString:@"/ix"];
++            }
+             return s;
+         });
+         id<MTLRenderPipelineState> pipe = [m->pipes objectForKey:pk];
+         if (!pipe) {
+             MTLRenderPipelineDescriptor *pd = [[[MTLRenderPipelineDescriptor alloc] init] autorelease];
+-            id<MTLFunction> vf = [[lib newFunctionWithName:@"vmain"] autorelease];
++            id<MTLFunction> vf = [[lib newFunctionWithName:ixf ? @"vmain_ix" : @"vmain"] autorelease];
+             MTLFunctionConstantValues *cv = [[[MTLFunctionConstantValues alloc] init] autorelease];
+             [cv setConstantValue:&posaddr type:MTLDataTypeUInt atIndex:0];
+             [cv setConstantValue:&ffw type:MTLDataTypeUInt atIndex:1];
+@@ -2680,14 +2702,24 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             [enc setVertexBytes:d->vb_len ? d->vb : zero length:d->vb_len ? d->vb_len : 16 atIndex:2];
+         }
+         [enc setVertexBytes:&d->va length:sizeof(d->va) atIndex:3];
++        id<MTLBuffer> ixmb = nil;      /* the index buffer as a Metal buffer (vmain_ix's indexed draw) */
+         if (d->ix_buf) {
++            ixmb = (id<MTLBuffer>)d->ix_buf;
+             [enc setVertexBuffer:(id<MTLBuffer>)d->ix_buf offset:0 atIndex:4];
+         } else if (d->ix_vram) {
++            ixmb = m->vram;
+             [enc setVertexBuffer:m->vram offset:0 atIndex:4];
+         } else if (d->ix_len > 4096) {
+             id<MTLBuffer> b = [[m->dev newBufferWithBytes:d->ix length:d->ix_len options:MTLResourceStorageModeShared]
+                                autorelease];
++            ixmb = b;
+             [enc setVertexBuffer:b offset:0 atIndex:4];
++        } else if (ixf && d->ix_len) {
++            /* small index data (GpuTest GiMark: 600 16-bit indices x 100000 instances) still needs a buffer for
++             * the indexed draw */
++            ixmb = [[m->dev newBufferWithBytes:d->ix length:d->ix_len options:MTLResourceStorageModeShared]
++                    autorelease];
++            [enc setVertexBuffer:ixmb offset:0 atIndex:4];
+         } else {
+             [enc setVertexBytes:d->ix_len ? d->ix : zero length:d->ix_len ? d->ix_len : 16 atIndex:4];
+         }
+@@ -2743,6 +2775,12 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         if (d->ts) {
+             [enc drawPatches:0 patchStart:0 patchCount:d->ta[4] patchIndexBuffer:nil patchIndexBufferOffset:0
+                  instanceCount:1 baseInstance:0];
++        } else if (ixf && ixmb) {
++            /* vmain_ix: the guest's indices drive Metal's vertex fetch; VGT_INDX_OFFSET is the base vertex */
++            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:d->nverts
++                             indexType:d->va.idx[0] == 2 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
++                           indexBuffer:ixmb indexBufferOffset:d->va.idx[2] instanceCount:MAX(d->ninst, 1)
++                            baseVertex:(NSInteger)(int32_t)d->va.idx[1] baseInstance:0];
+         } else if (!d->xshift) {
+             [enc drawPrimitives:d->lines == 2 ? MTLPrimitiveTypePoint : d->lines ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle vertexStart:0
+                     vertexCount:d->nverts instanceCount:MAX(d->ninst, 1)];
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 8c7c00a33..d7837198a 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -2931,6 +2931,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+            "    o = egvs(eg_ix(base + corner, ix, va), cf, kc, vb, va%s);\n"
+            "  }\n", va_.s);
+     }
++    size_t tail0 = o.n;     /* vmain from here on is shared with vmain_ix (below) */
+     if (vsb->wind) {
+         /* polygon mode: a line or point side of a dual-mode draw is a Metal line or point list, which Metal
+          * culls neither, so the polygons of the other face degenerate — every corner to one point outside
+@@ -3029,6 +3030,25 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     }
+     }
+     bp(&o, "  return r;\n}\n");
++    if (!g && !vsb->wind && !psb->flat && o.s && o.n > tail0) {
++        /* vmain_ix: the same vertex stage for a Metal indexed draw of a plain triangle list — vertex_id is the
++         * guest's index plus VGT_INDX_OFFSET (Metal's baseVertex), so the program runs once per distinct vertex
++         * and Metal's post-transform cache reuses it, instead of once per corner through eg_ix (GpuTest GiMark:
++         * 600 indices x 100000 instances per draw, vertex stage 872 ms / s of GPU time).  The host takes it only
++         * for an indexed triangle list with the identity corner map, no quad corners, no line stipple and no
++         * polygon-mode gate (ati-evergreen-metal.m); every other draw keeps vmain.  No flat rotation here: Metal's
++         * [[flat]] takes a triangle's first index, so flat programs never get this entry. */
++        size_t tn = o.n - tail0;
++        char *tail = malloc(tn + 1);
++        memcpy(tail, o.s + tail0, tn);
++        tail[tn] = 0;
++        bp(&o, "vertex VOC vmain_ix(uint vid [[vertex_id]], uint iid_ [[instance_id]], constant float4 *cf [[buffer(0)]],"
++               " constant float4 *kc [[buffer(1)]], constant uchar *vb [[buffer(2)]],"
++               " constant EgxVArgs &va [[buffer(3)]], constant uchar *ix [[buffer(4)]]%s) {\n"
++               "  uint prim = 0u, corner = 0u, base = 0u; (void)prim; (void)corner; (void)base; (void)ix;\n"
++               "  VO o = egvs(vid, cf, kc, vb, va%s);\n%s", ve.s, va_.s, tail);
++        free(tail);
++    }
+     free(vp.s); free(va_.s); free(ve.s);
+     if (psb->pld) {     /* LD in the pixel shader (tex_fetch): 0 outside the level, as the vertex stage's egv_ld2 */
+         bp(&o, "static float4 egp_ld2(texture2d<float> t, int x, int y, int l) {\n"
+-- 
+2.54.0
+

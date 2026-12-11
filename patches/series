@@ -141,3 +141,5 @@
 0079-qemu-evergreen-gprs-as-locals.patch
 # 0080 2026-12-11: QEMU dfcb0161c: evergreen page flip keeps the console surface (no surface rebuild per guest frame) — applies after 0079
 0080-qemu-evergreen-page-flip-keeps-surface.patch
+# 0081 2026-12-11: QEMU 9c4b3509c: evergreen Metal indexed draws for plain indexed triangle lists (GiMark x2.8) — applies after 0080
+0081-qemu-evergreen-indexed-draws.patch
