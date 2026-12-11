@@ -23,6 +23,7 @@
 !/scripts/env.sh
 !/scripts/prepare-qemu.sh
 !/scripts/build-qemu.sh
+!/scripts/build-hybrid-engine.sh
 !/scripts/build-epoxy.sh
 !/scripts/build-virgl.sh
 !/scripts/build-angle.sh

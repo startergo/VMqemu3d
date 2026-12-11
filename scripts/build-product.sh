@@ -58,6 +58,18 @@ plutil -replace LSMinimumSystemVersion -string "$MINOS" "$APP/Contents/Info.plis
 echo "build-product: needs macOS $MINOS"
 # sign inside out: every dylib and engine binary, then the app
 find "$APP/Contents/Frameworks" "$APP/Contents/Resources/qemu/bin" -type f -perm +111 -exec codesign --force --sign - {} \;
+# a QEMU linked with the hybrid x86 engine (build-qemu.sh HVDBT_ENGINE) creates a Hypervisor.framework VM: it needs
+# com.apple.security.hypervisor (an ad-hoc signature carries it on Apple silicon)
+X86=$APP/Contents/Resources/qemu/bin/qemu-system-x86_64
+if [ -f "$X86" ] && nm "$X86" 2>/dev/null | grep -q ' _engine_create$'; then
+    ENT=$(mktemp -t hvdbt-ent).plist
+    printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+        '<plist version="1.0"><dict><key>com.apple.security.hypervisor</key><true/></dict></plist>' > "$ENT"
+    codesign --force --sign - --entitlements "$ENT" "$X86"
+    rm -f "$ENT"
+    echo "build-product: qemu-system-x86_64 carries the hybrid engine: signed with com.apple.security.hypervisor"
+fi
 codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 echo "build-product: $APP ($(du -sh "$APP" | cut -f1))"

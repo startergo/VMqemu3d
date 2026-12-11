@@ -147,3 +147,5 @@
 0082-qemu-evergreen-border-step-per-slot.patch
 # 0083 2026-12-11: QEMU ba8509e5c: lock-free kick through MM_INDEX/MM_DATA, vblank-status read, viewer copy outside the locks (triangle: staging123 7483-8152, staging126 8675-9737) — applies after 0082
 0083-qemu-evergreen-lockfree-kick-vblank-read-viewer-copy.patch
+# 0084 2026-12-11: QEMU 8070ceefd: hybrid x86 engine hooks + hvdbt.c (VirtualIntelMacOnAppleSilicon 8665de27, MIT); linked by build-qemu.sh HVDBT_ENGINE, on with LC_HVDBT=1 — applies after 0083
+0084-qemu-hybrid-x86-engine-hooks.patch

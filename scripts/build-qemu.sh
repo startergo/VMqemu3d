@@ -11,6 +11,9 @@
 #                executor; set as the r5xx_optics meson option.  Default empty: the app never creates that device, and
 #                its HD 5870 draws through ati-evergreen-metal.m.
 #   EG_OPTICS    with R5XX_OPTICS, true: ati-evergreen-stub draws on that library instead (default false)
+#   HVDBT_ENGINE the hybrid x86 engine package (VirtualIntelMacOnAppleSilicon HybridHypervisor, built by its
+#                scripts/build-hybrid-engine: the directory holding .build/release/libEngine.a); set as the
+#                hvdbt_engine meson option, switched on at run time by LC_HVDBT=1.  Default empty: not linked.
 set -e
 . "$(dirname "$0")/env.sh"
 [ -f "$VMQ/prefix/lib/pkgconfig/epoxy.pc" ] || { echo "no epoxy.pc in the prefix: run scripts/build-epoxy.sh"; exit 1; }
@@ -28,6 +31,10 @@ R5XX_OPTICS=${R5XX_OPTICS:-}
 if [ -n "$R5XX_OPTICS" ]; then
     [ -f "$R5XX_OPTICS" ] || { echo "build-qemu: no $R5XX_OPTICS"; exit 1; }
 fi
-./pyvenv/bin/meson configure -Dr5xx_optics="$R5XX_OPTICS" -Deg_optics="${EG_OPTICS:-false}" .
+HVDBT_ENGINE=${HVDBT_ENGINE:-}
+if [ -n "$HVDBT_ENGINE" ]; then
+    [ -f "$HVDBT_ENGINE/.build/release/libEngine.a" ] || { echo "build-qemu: no $HVDBT_ENGINE/.build/release/libEngine.a"; exit 1; }
+fi
+./pyvenv/bin/meson configure -Dr5xx_optics="$R5XX_OPTICS" -Deg_optics="${EG_OPTICS:-false}" -Dhvdbt_engine="$HVDBT_ENGINE" .
 ninja
 ninja install
