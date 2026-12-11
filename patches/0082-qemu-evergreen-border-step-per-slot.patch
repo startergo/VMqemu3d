@@ -1,0 +1,138 @@
+From 5dd314e1f1a58e3d43812812323b43ecf1521fb2 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 08:54:05 -0500
+Subject: [PATCH] ati-evergreen: compile egt_bc out of pixel texture slots that
+ need no border or sRGB step
+
+Each pixel-stage sample now goes through a per-slot macro EG_BCn, defaulting
+to egt_bc. The Metal library build defines it as the bare sample for slots
+whose flags word (tx[2i+1].y) has no sRGB decode bit and no border-clamp wrap
+mode, and keys the library and pipeline on that mask. The run-time branch in
+egt_bc kept GpuTest FurMark's 15-tap blur at 3.04 ms per 4096x2560 pass
+against 1.03 ms without it.
+---
+ hw/display/ati-evergreen-metal.m  | 23 ++++++++++++++++++++---
+ hw/display/ati-evergreen-shader.c | 27 +++++++++++++++++++--------
+ 2 files changed, 39 insertions(+), 11 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 23423abe9..f7c127e59 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -2112,11 +2112,21 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         for (int i = 0; i < d->nvtex && i < 12; i++) {
+             vkk |= (uint64_t)(d->vkind[i] & 31) << (5 * i);
+         }
+-        const uint64_t lkb[6] = { 2, d->key, imask, volk, d->npmask, vkk };
+-        NSString *lk = kstr(lkb, ^{ return [NSString stringWithFormat:@"%llx/%llx/%llx/%x/%llx", (unsigned long long)d->key,
++        /* pixel texture slots whose flags (tx[2i+1].y: [11] sRGB decode, [2:0] / [5:3] / [8:6] wrap modes, 4+ the
++         * border-colour clamps) need neither step of egt_bc: compiled to the bare sample (EG_BCn) */
++        uint32_t nobc = 0;
++        for (int i = 0; i < d->ntex && i < 8; i++) {
++            uint32_t f;
++            memcpy(&f, &d->tx[2 * i + 1][1], 4);
++            if (!(f & 0x800u) && (f & 7u) < 4u && ((f >> 3) & 7u) < 4u && ((f >> 6) & 7u) < 4u) {
++                nobc |= 1u << i;
++            }
++        }
++        const uint64_t lkb[6] = { 2 | (uint64_t)nobc << 8, d->key, imask, volk, d->npmask, vkk };
++        NSString *lk = kstr(lkb, ^{ return [NSString stringWithFormat:@"%llx/%llx/%llx/%x/%llx/bc%x", (unsigned long long)d->key,
+                                                                     (unsigned long long)imask,
+                                                                        (unsigned long long)volk, d->npmask,
+-                                                                       (unsigned long long)vkk]; });
++                                                                       (unsigned long long)vkk, nobc]; });
+         id<MTLLibrary> lib = d->key ? [m->libs objectForKey:lk] : nil;
+         if (!lib) {
+             NSMutableString *src = [NSMutableString string];
+@@ -2137,6 +2147,11 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                                          : "egv_ld2u(t, x, y, l)";
+                 [src appendFormat:@"#define EG_VT%d %s\n#define EG_VLD%d(t, x, y, z, l) %s\n", i, ty, i, ld];
+             }
++            for (int i = 0; i < 8; i++) {
++                if ((nobc >> i) & 1) {
++                    [src appendFormat:@"#define EG_BC%d(v, c, cz, d, bc, fl) (v)\n", i];
++                }
++            }
+             for (int i = 0; i < 32; i++) {    /* noperspective parameter slots (EgMetalDraw.npmask) */
+                 if ((d->npmask >> i) & 1) {
+                     [src appendFormat:@"#define EG_NP%d , center_no_perspective\n", i];
+@@ -2247,6 +2262,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             ixf = h.boolValue;
+         }
+         const uint64_t pkb[6] = { 3 | volk << 8, d->key, (uint64_t)(uint32_t)d->rt.fmt << 32 | (uint32_t)d->blend |
++                                      (uint64_t)nobc << 40 |                   /* 40: the library's EG_BCn */
+                                       (uint64_t)(d->degamma != 0) << 60,       /* 60: DEGAMMA (encoded store) */
+                                   ((uint64_t)(uint32_t)(d->write_mask | d->mrt_mask) << 32 | (d->zkey != 0) |
+                                       (uint64_t)samples << 1 | (uint64_t)st_use << 12) ^ mfold,
+@@ -2265,6 +2281,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             if (ixf) {
+                 [s appendString:@"/ix"];
+             }
++            [s appendFormat:@"/bc%x", nobc];
+             return s;
+         });
+         id<MTLRenderPipelineState> pipe = [m->pipes objectForKey:pk];
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index d7837198a..00a407c12 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -1108,6 +1108,12 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+     k = tex_slot(c, res, samp, unnorm, c->stage == 2 && (op == 0x18 || op == 0x1a || op == 0x1c));
+     c->bind->tex_rd |= 1u << k;
+     c->bind->tex_sm |= 1u << k;
++    /* the border / sRGB emulation after the sample: in the pixel stage the slot's macro EG_BCk, which the host
++     * compiles to the bare sample when the slot's flags (tx[2k+1].y) need neither (ati-evergreen-metal.m); egt_bc
++     * otherwise.  Called after every sample, its run-time branch kept GpuTest FurMark's 15-tap blur at 3.04 ms per
++     * 4096x2560 pass against 1.03 ms without it (vm/perf/mslbench, flags zero) */
++    char bcf[16];
++    snprintf(bcf, sizeof(bcf), c->stage == 2 ? "EG_BC%d" : "egt_bc", k);
+     /* the level of detail (r600_isa.c opcodes): SAMPLE implicit (pixel shader; derivatives), SAMPLE_L the level in
+      * the coordinate's W select, SAMPLE_LB implicit plus a bias in W, SAMPLE_LZ level 0, SAMPLE_C_LB implicit plus
+      * the W-select bias beside its Z-select reference (r600d.h:3756); a vertex shader has no derivatives, so
+@@ -1173,11 +1179,12 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+                 } else {
+                     snprintf(rf, sizeof(rf), "%s", ssel[3] == 5 ? "1.0f" : "0.0f");
+                 }
+-                bp(c->o, "      float4 t = tsw4(egt_bc(float4(EG_SMGC%d(t%d, s%d, tc, tdim[%d], %s, %s, %s, %s)), tc, %s,"
+-                   " tdim[%d], tx[%d], tx[%d]), tsw[%d]);\n", k, k, k, k, fz, rf, gh, gv, fz, k, 2 * k, 2 * k + 1, k);
++                bp(c->o, "      float4 t = tsw4(%s(float4(EG_SMGC%d(t%d, s%d, tc, tdim[%d], %s, %s, %s, %s)), tc, %s,"
++                   " tdim[%d], tx[%d], tx[%d]), tsw[%d]);\n", bcf, k, k, k, k, fz, rf, gh, gv, fz, k, 2 * k, 2 * k + 1,
++                   k);
+             } else {
+-                bp(c->o, "      float4 t = tsw4(egt_bc(EG_SMG%d(t%d, s%d, tc, tdim[%d], %s, %s, %s), tc, %s, tdim[%d],"
+-                   " tx[%d], tx[%d]), tsw[%d]);\n", k, k, k, k, fz, gh, gv, fz, k, 2 * k, 2 * k + 1, k);
++                bp(c->o, "      float4 t = tsw4(%s(EG_SMG%d(t%d, s%d, tc, tdim[%d], %s, %s, %s), tc, %s, tdim[%d],"
++                   " tx[%d], tx[%d]), tsw[%d]);\n", bcf, k, k, k, k, fz, gh, gv, fz, k, 2 * k, 2 * k + 1, k);
+             }
+         } else if (op == 0x18 || op == 0x1a) {
+             /* SAMPLE_C (glfeat shadow_compare: "SAMPLE_C R0.x___, R0.xy0z"): the reference is the coordinate's W
+@@ -1198,11 +1205,11 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+                 snprintf(rf, sizeof(rf), "%s", rs == 5 ? "1.0f" : "0.0f");
+             }
+             const char *zf = op == 0x1a ? "0.0f" : fz;
+-            bp(c->o, "      float4 t = tsw4(egt_bc(float4(EG_SMC%d(t%d, s%d, tc, tdim[%d], %d, %s, %s, %s)), tc, %s,"
+-               " tdim[%d], tx[%d], tx[%d]), tsw[%d]);\n", k, k, k, k, m, lvb, zf, rf, zf, k, 2 * k, 2 * k + 1, k);
++            bp(c->o, "      float4 t = tsw4(%s(float4(EG_SMC%d(t%d, s%d, tc, tdim[%d], %d, %s, %s, %s)), tc, %s,"
++               " tdim[%d], tx[%d], tx[%d]), tsw[%d]);\n", bcf, k, k, k, k, m, lvb, zf, rf, zf, k, 2 * k, 2 * k + 1, k);
+         } else {
+-            bp(c->o, "      float4 t = tsw4(egt_bc(EG_SMP%d(t%d, s%d, tc, tdim[%d], %d, %s, %s), tc, %s, tdim[%d], tx[%d], tx[%d]),"
+-               " tsw[%d]);\n", k, k, k, k, m, lvb, fz, fz, k, 2 * k, 2 * k + 1, k);
++            bp(c->o, "      float4 t = tsw4(%s(EG_SMP%d(t%d, s%d, tc, tdim[%d], %d, %s, %s), tc, %s, tdim[%d], tx[%d], tx[%d]),"
++               " tsw[%d]);\n", bcf, k, k, k, k, m, lvb, fz, fz, k, 2 * k, 2 * k + 1, k);
+         }
+     }
+     dst_swizzle(c, dst, sel, "t");
+@@ -2517,6 +2524,10 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     for (int i = 0; i < (np > npi ? np : npi); i++) {
+         bp(&o, "#ifndef EG_NP%d\n#define EG_NP%d\n#endif\n", i, i);
+     }
++    /* each pixel texture slot's border / sRGB step: the full emulation unless the host specialised the slot */
++    for (int i = 0; i < EGX_MAX_TEX; i++) {
++        bp(&o, "#ifndef EG_BC%d\n#define EG_BC%d(v, c, cz, d, bc, fl) egt_bc(v, c, cz, d, bc, fl)\n#endif\n", i, i);
++    }
+     if (remap) {        /* VO is egvs's own result; VI is the fragment stage's input */
+         bp(&o, "struct VO { float4 pos;");
+         for (int i = 0; i < np; i++) {
+-- 
+2.54.0
+
