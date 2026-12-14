@@ -101,11 +101,19 @@ jobs:
           ANGLE_INC="$PWD/prefix-angle/include" scripts/build-epoxy.sh
           scripts/build-virgl.sh
 
-      - name: QEMU (UTM 10.0.12 + patches/series)
+      - name: Hybrid x86 engine (VirtualIntelMacOnAppleSilicon, pinned commit + patches/hybrid-engine)
+        run: |
+          HVDBT_ENGINE=$(sh scripts/build-hybrid-engine.sh)
+          [ -f "$HVDBT_ENGINE/.build/release/libEngine.a" ] || { echo "::error::no libEngine.a"; exit 1; }
+          echo "HVDBT_ENGINE=$HVDBT_ENGINE" >> "$GITHUB_ENV"
+
+      - name: QEMU (UTM 10.0.12 + patches/series, with the hybrid engine)
         run: |
           scripts/prepare-qemu.sh
           QEMU_PREFIX="$PWD/prefix-qemu" scripts/build-qemu.sh
           ls -la prefix-qemu/bin/qemu-system-x86_64 prefix-qemu/share/qemu/vgabios-ati-hd5870.bin
+          nm prefix-qemu/bin/qemu-system-x86_64 | grep -q ' _engine_create$' ||
+            { echo "::error::QEMU was linked without the hybrid engine"; exit 1; }
           # the app's display is cocoa gl=es (EGL on ANGLE): configure turns EGL off silently when <epoxy/egl.h> does
           # not compile, so fail here, not when a VM starts
           for f in EGL OPENGL; do
@@ -137,21 +145,27 @@ jobs:
           [ -f build/VMqemu3d.app/Contents/Resources/qemu/share/qemu/vgabios-ati-hd5870-mac.bin ] ||
             { echo "::error::the app has no Mac Edition ROM"; exit 1; }
           build/VMqemu3d.app/Contents/MacOS/VMqemu3d --check
-          plutil -p build/VMqemu3d.app/Contents/Info.plist | grep -E "Version|Minimum"
+          plutil -p build/VMqemu3d.app/Contents/Info.plist | grep -E "Version|Minimum|HybridEngine"
+          [ "$(plutil -extract VMqemu3dHybridEngine raw build/VMqemu3d.app/Contents/Info.plist)" = true ] ||
+            { echo "::error::the app does not offer the hybrid engine"; exit 1; }
+          codesign -d --entitlements - build/VMqemu3d.app/Contents/Resources/qemu/bin/qemu-system-x86_64 2>/dev/null |
+            grep -q com.apple.security.hypervisor || { echo "::error::QEMU lacks the hypervisor entitlement"; exit 1; }
 
       - name: Release notes
         run: |
           MINOS=$(plutil -extract LSMinimumSystemVersion raw build/VMqemu3d.app/Contents/Info.plist)
           {
-            echo "VMqemu3d $VERSION: Mac OS X 10.6.8 on QEMU with an emulated Radeon HD 5870 drawing through Metal."
+            echo "VMqemu3d $VERSION: Mac OS X 10.6.8 Snow Leopard and OS X 10.9 Mavericks on QEMU with an emulated Radeon HD 5870 drawing through Metal."
             echo
             echo "- Needs a Mac with Apple silicon and macOS $MINOS or later."
-            echo "- Bring your own never-booted Snow Leopard 10.6.8 image (client or Server) and your Mac's SMC key; VMqemu3d includes no Mac OS X."
+            echo "- Snow Leopard: bring your own never-booted 10.6.8 image (client or Server) or a 10.6 Install DVD. Mavericks: New Machine > From macOS Recovery downloads it from Apple."
+            echo "- Your Mac's SMC key is asked once and kept in your Keychain. VMqemu3d includes no Mac OS X."
+            echo "- Guest code runs through the hybrid x86 engine (VirtualIntelMacOnAppleSilicon's HybridHypervisor, MIT) by default; each machine can switch it off."
             echo "- Signed ad hoc, not notarized: the first time, open it with System Settings > Privacy & Security > Open Anyway,"
             echo "  or run \`xattr -dr com.apple.quarantine VMqemu3d.app\`."
             echo
             echo "Built by GitHub Actions from ${GITHUB_SHA::9} on $(sw_vers -productName) $(sw_vers -productVersion), $(xcodebuild -version | head -1)."
-            echo "QEMU: UTM 10.0.12 + $(awk '/^\[/{s=$0; next} s=="[qemu]" && NF && !/^#/{n++} END{print n}' patches/series) patches (patches/series [qemu]). Firmware: AppleOvmfPkg $FW_SRC (firmware/AppleOvmfPkg, firmware/README.md)."
+            echo "QEMU: UTM 10.0.12 + $(awk '/^\[/{s=$0; next} s=="[qemu]" && NF && !/^#/{n++} END{print n}' patches/series) patches (patches/series [qemu]), hybrid engine $(git -C src/hybrid-hypervisor rev-parse --short=8 HEAD) + $(ls patches/hybrid-engine/*.patch | wc -l | tr -d ' ') patches. Firmware: AppleOvmfPkg $FW_SRC (firmware/AppleOvmfPkg, firmware/README.md)."
           } > build/notes.md
           cat build/notes.md
 

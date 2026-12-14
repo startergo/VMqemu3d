@@ -532,6 +532,14 @@ struct MachineView: View {
                     .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             .disabled(isRunning)
+            if Engine.bundle.hasHybridEngine {
+                Section("Speed") {
+                    Toggle("Hybrid x86 engine", isOn: $cfg.hybridEngine)
+                    Text("Runs Mac OS X's own code through Hypervisor.framework instead of translating every instruction; roughly twice as fast for CPU-heavy work. Turn it off to run the machine on QEMU's translator alone, for example to tell whether a problem comes from the engine.")
+                        .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                .disabled(isRunning)
+            }
             Section("Sharing") {
                 Toggle("Attach the VMqemu3d Tools disk", isOn: $cfg.toolsDisk)
                 Text("Install the Tools once in Mac OS X: double-click the installer on the VMqemu3d Tools disk on its desktop. Then copy and paste text both ways; drop files onto the machine's window and they arrive on its Desktop; Machine > Get File from Guest copies a guest file to a folder on this Mac.")

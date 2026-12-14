@@ -31,6 +31,8 @@ struct Bundle3D {
     var firmwareVars: URL { resources.appendingPathComponent("firmware/OVMF_VARS.fd") }
     /// VMqemu3d Tools: the guest agent and its installer on a small HFS+ disk (scripts/build-tools.sh)
     var toolsDisk: URL { resources.appendingPathComponent("VMqemu3d-Tools.img") }
+    /// QEMU is linked with the hybrid x86 engine (build-product.sh sets VMqemu3dHybridEngine when it is)
+    var hasHybridEngine: Bool { Bundle.main.object(forInfoDictionaryKey: "VMqemu3dHybridEngine") as? Bool ?? false }
 
     func check() throws {
         for u in [qemu, qemuImg, firmwareCode, firmwareVars] where !FileManager.default.fileExists(atPath: u.path) {
@@ -117,6 +119,8 @@ struct MachineConfig: Codable, Equatable {
     var ssh: Bool = true
     var sshPort: Int = 2222
     var toolsDisk: Bool = true
+    /// Run guest code through the hybrid x86 engine (Hypervisor.framework) when QEMU carries it; off: TCG only
+    var hybridEngine: Bool = true
     var mac: String = MachineConfig.randomMAC()
     /// An Install DVD attached as the machine's optical drive (path), or nil
     var installer: String?
@@ -144,6 +148,7 @@ struct MachineConfig: Codable, Equatable {
         ssh = try c.decodeIfPresent(Bool.self, forKey: .ssh) ?? true
         sshPort = try c.decodeIfPresent(Int.self, forKey: .sshPort) ?? 2222
         toolsDisk = try c.decodeIfPresent(Bool.self, forKey: .toolsDisk) ?? true
+        hybridEngine = try c.decodeIfPresent(Bool.self, forKey: .hybridEngine) ?? true
         mac = try c.decodeIfPresent(String.self, forKey: .mac) ?? MachineConfig.randomMAC()
         installer = try c.decodeIfPresent(String.self, forKey: .installer)
         installerLabel = try c.decodeIfPresent(String.self, forKey: .installerLabel)
@@ -664,6 +669,8 @@ enum Engine {
     static func environment(for m: Machine) -> [String: String] {
         var env = bundle.environment
         if m.config.cpuCount > 1 { env["QEMU_VCPU_QOS"] = "1" }
+        // the hybrid x86 engine (patch 0084) takes over from TCG only with LC_HVDBT=1 in QEMU's environment
+        if m.config.hybridEngine && bundle.hasHybridEngine { env["LC_HVDBT"] = "1" } else { env.removeValue(forKey: "LC_HVDBT") }
         return env
     }
 

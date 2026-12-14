@@ -68,6 +68,10 @@ if [ -f "$X86" ] && nm "$X86" 2>/dev/null | grep -q ' _engine_create$'; then
         '<plist version="1.0"><dict><key>com.apple.security.hypervisor</key><true/></dict></plist>' > "$ENT"
     codesign --force --sign - --entitlements "$ENT" "$X86"
     rm -f "$ENT"
+    # the app offers the engine (a per-machine switch, on by default) only when this key is set
+    plutil -replace VMqemu3dHybridEngine -bool YES "$APP/Contents/Info.plist"
+    # the engine is MIT: its notice travels with the binary
+    [ -f src/hybrid-hypervisor/LICENSE ] && cp src/hybrid-hypervisor/LICENSE "$APP/Contents/Resources/HybridHypervisor-LICENSE.txt"
     echo "build-product: qemu-system-x86_64 carries the hybrid engine: signed with com.apple.security.hypervisor"
 fi
 codesign --force --sign - "$APP"

@@ -15,7 +15,7 @@ drawing runs on your Mac's GPU through Metal.
 
 <p align="center"><img src="product/assets/pixmark-piano.gif" alt="Mavericks running GpuTest's PixMark Piano on the emulated Radeon HD 5870" width="560"></p>
 <p align="center"><sub>GpuTest PixMark Piano in a Mavericks guest: 5540 points in 30 s, against 879 on a real Radeon HD 5770
-(1024x640; development build with the hybrid x86 engine, see <a href="#performance">performance</a>)</sub></p>
+(1024x640, with the hybrid x86 engine; see <a href="#performance">performance</a>)</sub></p>
 
 ## In short
 
@@ -23,6 +23,8 @@ drawing runs on your Mac's GPU through Metal.
   firmware inside the app starts Mac OS X the way a Mac's EFI does.
 - **3D on your GPU.** Mac OS X sees a Radeon HD 5870 and uses Apple's own ATI driver; its command streams and
   shaders are translated to Metal. OpenGL games, benchmarks and Quartz Extreme run on the Mac's GPU, not in software.
+- **Fast where it counts.** Mac OS X's own code runs through a hybrid x86 engine on Hypervisor.framework, and the
+  card's drawing on the Mac's GPU: the heavy GpuTest scenes run two to six times faster than on a real Radeon HD 5770.
 - **One app, nothing else to install.** QEMU, its libraries, the firmware and the HD 5870's video BIOS (the Mac
   Edition ROM, as on a real Mac Pro) are inside VMqemu3d.app. No Homebrew, no command line.
 - **Machines from a Snow Leopard image, an Install DVD or Apple's Internet Recovery.** Each machine has its own
@@ -49,9 +51,6 @@ You need:
 - Your Mac's **SMC key** (64 characters). Mac OS X checks it at boot; Apple-silicon Macs have no SMC to read it
   from, so VMqemu3d asks for it once and keeps it in your Keychain.
 - A Mac OS X to run (VMqemu3d does not include Mac OS X; see [which Mac OS X](#which-mac-os-x)).
-
-> **Release 0.1.5 runs Snow Leopard only.** Mavericks (Internet Recovery in the app), the OpenGL 3/4 work and the
-> speed-ups described below are on `main` and come with the next release; until then, [build from source](#building).
 
 ## Which Mac OS X
 
@@ -229,8 +228,8 @@ kernel's console, Apple's ATI driver taking the display, then the welcome movie 
 <br>
 
 Each scene runs 30 s at 1024x640; the score is the number of frames drawn. The real card is a Radeon HD 5770 in a
-Mac Pro 5,1 under Mavericks 10.9.5. The emulated HD 5870 runs on an M4 Pro, in a development build with the hybrid
-x86 engine (below), Mavericks with 2 processors of 4 cores. Pictures match the real card's in every scene.
+Mac Pro 5,1 under Mavericks 10.9.5. The emulated HD 5870 runs on an M4 Pro with the hybrid x86 engine (below, on by
+default), Mavericks with 2 processors of 4 cores. Pictures match the real card's in every scene.
 
 | Scene | Real HD 5770 | Emulated HD 5870 | |
 |---|---:|---:|---:|
@@ -247,8 +246,8 @@ x86 engine (below), Mavericks with 2 processors of 4 cores. Pictures match the r
 
 The heavy shader scenes are bound by the Mac's GPU and run well ahead of the real card. The triangle scene draws a
 few thousand frames a second and is bound by the per-frame work of the guest and the emulated command processor.
-Without the hybrid engine (the release builds so far) CPU-bound scenes are slower: measured before the latest
-command-processor changes, triangle about 10000 under TCG against about 20000 with the engine.
+With the engine switched off, CPU-bound scenes are slower: measured before the latest command-processor changes,
+triangle about 10000 under TCG against about 20000 with the engine.
 
 </details>
 
@@ -270,14 +269,15 @@ scaling, the close button as the power button).
 </details>
 
 <details>
-<summary><b>The hybrid x86 engine (optional)</b></summary>
+<summary><b>The hybrid x86 engine</b></summary>
 
 QEMU's TCG translates every guest instruction. The hybrid engine from
 [VirtualIntelMacOnAppleSilicon](https://github.com/startergo/VirtualIntelMacOnAppleSilicon) (HybridHypervisor, MIT)
 runs the guest's x86 code through Hypervisor.framework with its own binary translator, and hands device accesses back
 to QEMU (patch 0084). The HD 5870's VRAM is mapped into the engine directly; the engine logs the guest's stores to it
 by write faults so the card still sees them (patch 0087, `patches/hybrid-engine/`). It roughly doubles CPU-bound
-scenes. It is a build option, switched on at run time with `LC_HVDBT=1`; release builds do not carry it yet.
+scenes. Releases carry it and every machine uses it by default; a machine's *Speed > Hybrid x86 engine* switch turns
+it off (QEMU's translator alone), for example to tell whether a problem comes from the engine.
 
 </details>
 
@@ -366,8 +366,10 @@ HVDBT_ENGINE=$(sh scripts/build-hybrid-engine.sh) QEMU_BUILD=build-hvdbt QEMU_PR
     bash scripts/build-qemu.sh
 ```
 
-Build the app from `prefix-qemu-hvdbt`; `scripts/build-product.sh` signs that QEMU with the
-`com.apple.security.hypervisor` entitlement. The engine runs only with `LC_HVDBT=1` in VMqemu3d's environment.
+Build the app from `prefix-qemu-hvdbt` (`QEMU_PREFIX=prefix-qemu-hvdbt` for `scripts/build-product.sh`, as releases do).
+The script signs that QEMU with the `com.apple.security.hypervisor` entitlement, copies the engine's licence into the
+app and marks the app as carrying the engine; the app then offers each machine's switch (on by default) and starts
+QEMU with `LC_HVDBT=1` when it is on.
 
 </details>
 
@@ -375,7 +377,7 @@ Build the app from `prefix-qemu-hvdbt`; `scripts/build-product.sh` signs that QE
 <summary><b>Releases (GitHub Actions)</b></summary>
 
 Actions > Release > Run workflow, with a version number. The workflow (`.github/workflows/release.yml`) builds
-everything above on macOS 15 and publishes the zip as a release. Its *runner* choice is `self-hosted` (default: a Tart
+everything above, the hybrid engine included, on macOS 15 and publishes the zip as a release. Its *runner* choice is `self-hosted` (default: a Tart
 macOS 15 VM registered as a runner with the label `vmq3d`, so the build uses no GitHub minutes) or `github` (GitHub's
 `macos-15`). The Mac Edition ROM comes from three repository secrets, `VGABIOS_MAC_1`..`3` (the ROM gzipped, base64,
 split because a secret holds at most 48 KB); the build stops if they are missing or the md5 differs.
@@ -427,7 +429,8 @@ split because a secret holds at most 48 KB); the build stops if they are missing
 ## License
 
 GPL-2.0-or-later, as QEMU: see [LICENSE](LICENSE). The firmware is edk2/OpenCorePkg code (BSD). The hybrid x86 engine
-is MIT and is not part of this repository (it is cloned at build time). The HD 5870 PC video BIOS in patch 0051 is
+is MIT (its notice ships in the app as `HybridHypervisor-LICENSE.txt`) and is not part of this repository (it is cloned
+at build time). The HD 5870 PC video BIOS in patch 0051 is
 AMD's. The HD 5870 Mac Edition video BIOS that release builds bundle is AMD's and Apple's (its EFI driver); it is not
 part of this repository. The app icon is made from a photograph of snow leopard cubs. Mac OS X, OS X and macOS are
 trademarks of Apple Inc.; VMqemu3d is not affiliated with Apple or AMD.
