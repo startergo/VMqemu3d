@@ -10,7 +10,8 @@ through Metal.
 [Download](#download) · [using it](#using-vmqemu3d) · [what works](#what-works) · [how it works](#how-it-works) ·
 [building](#building)
 
-<p align="center"><img src="product/assets/screenshot-guest.png" alt="Snow Leopard running glmark2's jellyfish scene on the emulated Radeon HD 5870" width="760"></p>
+<p align="center"><img src="product/assets/pixmark-piano.gif" alt="Mavericks running GpuTest's PixMark Piano on the emulated Radeon HD 5870" width="560"></p>
+<p align="center"><sub>GpuTest PixMark Piano in a Mavericks guest: 5540 points, against 879 on a real Radeon HD 5770 (1024x640, 30 s)</sub></p>
 
 ## In short
 
