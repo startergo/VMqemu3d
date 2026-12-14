@@ -62,6 +62,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
+      - name: Xcode 26 (the hybrid engine calls Hypervisor.framework API from the macOS 26 SDK)
+        run: |
+          X=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          [ -n "$X" ] || { echo "::error::no /Applications/Xcode_26*.app on this runner"; exit 1; }
+          echo "DEVELOPER_DIR=$X/Contents/Developer" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$X/Contents/Developer" xcodebuild -version
+
       - name: Tools
         run: |
           brew install meson ninja pkg-config glib pixman libslirp capstone libusb libssh libgcrypt
