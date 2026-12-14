@@ -19,10 +19,10 @@ on:
         type: boolean
         default: false
       runner:
-        description: "Where to build: the self-hosted Tart VM (free) or GitHub's macos-15 runner (billed minutes)"
+        description: "Where to build: GitHub's macos-15 runner, or the self-hosted Tart VM labelled vmq3d"
         type: choice
-        options: [self-hosted, github]
-        default: self-hosted
+        options: [github, self-hosted]
+        default: github
 
 permissions:
   contents: write
@@ -33,9 +33,9 @@ concurrency:
 
 jobs:
   build:
-    # self-hosted: the Tart VM labelled vmq3d (macOS 15 + Xcode, the same image family as GitHub's runner; no minutes);
-    # github: macos-15. Either way the app's minimum macOS is the one its Homebrew bottles target.
-    runs-on: ${{ inputs.runner == 'github' && 'macos-15' || fromJSON('["self-hosted", "vmq3d"]') }}
+    # github (default): macos-15; self-hosted: the Tart VM labelled vmq3d (macOS 15 + Xcode 26). Either way the app's
+    # minimum macOS is the one its Homebrew bottles target.
+    runs-on: ${{ inputs.runner == 'self-hosted' && fromJSON('["self-hosted", "vmq3d"]') || 'macos-15' }}
     timeout-minutes: 330
     env:
       VERSION: ${{ inputs.version }}

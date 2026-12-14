@@ -377,9 +377,9 @@ QEMU with `LC_HVDBT=1` when it is on.
 <summary><b>Releases (GitHub Actions)</b></summary>
 
 Actions > Release > Run workflow, with a version number. The workflow (`.github/workflows/release.yml`) builds
-everything above, the hybrid engine included, on macOS 15 and publishes the zip as a release. Its *runner* choice is `self-hosted` (default: a Tart
-macOS 15 VM registered as a runner with the label `vmq3d`, so the build uses no GitHub minutes) or `github` (GitHub's
-`macos-15`). The Mac Edition ROM comes from three repository secrets, `VGABIOS_MAC_1`..`3` (the ROM gzipped, base64,
+everything above, the hybrid engine included, on macOS 15 and publishes the zip as a release. Its *runner* choice is `github` (default: GitHub's
+`macos-15`, built with its newest Xcode 26) or `self-hosted` (a Tart macOS 15 VM with Xcode 26, registered as a runner
+with the label `vmq3d`). The Mac Edition ROM comes from three repository secrets, `VGABIOS_MAC_1`..`3` (the ROM gzipped, base64,
 split because a secret holds at most 48 KB); the build stops if they are missing or the md5 differs.
 
 </details>
