@@ -168,6 +168,11 @@ of your own instead (it is copied into the machine; an ATI/AMD PCI option ROM is
 <details open>
 <summary><b>Snow Leopard 10.6.8</b></summary>
 
+<p align="center"><img src="product/assets/snow-leopard-boot.gif" alt="A never-booted Snow Leopard 10.6.8 machine starting: firmware, kernel, the ATI driver taking over, the welcome movie and Setup Assistant" width="560"></p>
+<p align="center"><sub>A new machine on the never-booted 10.6.8 image, from power-on to Setup Assistant: the firmware, the
+kernel's console, Apple's ATI driver taking the display, then the welcome movie on the card (about 117 s, shown about
+6× faster)</sub></p>
+
 - Boots to the desktop with Apple's own CPU power management (AppleIntelCPUPowerManagement), with 1 processor of 1,
   2, 4 or 8 cores or 2 processors of 1, 2, 4 or 6 cores each.
 - The HD 5870 runs Apple's ATI5000Controller and ATIRadeonX3000 drivers: the ATI framebuffer, Quartz Extreme and
