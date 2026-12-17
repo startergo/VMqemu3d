@@ -1,0 +1,190 @@
+From 8ea1642399e1e761af07e7fe9d2b5943adad2b25 Mon Sep 17 00:00:00 2001
+From: startergo <startergo@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 20:43:39 +0100
+Subject: [PATCH] engine: fsqrt, fld1, fldz and fcompp at EL0
+
+emit_x87.c: fsqrt through arith_inline (host fsqrt, error x - d * d by
+fmsub; negative operands other than -0 take the monitor), fld1 and fldz as
+exact constant pushes, fcompp as compare_inline with two pops.
+
+Tests/x86/t_x87_arith.c: those four forms added (2,790,000 cases, equal to
+the build without them; with fsqrt's error term forced to zero, fsqrt
+differs under PC 53, PC 64 and the reserved PC).
+
+3DMark2000 (Wine, Mavericks guest, vsync off): 6223 -> 6326.
+---
+ .../Sources/CEngine/emit_x87.c                | 65 +++++++++++++++----
+ .../HybridHypervisor/Tests/x86/t_x87_arith.c  |  3 +
+ 2 files changed, 56 insertions(+), 12 deletions(-)
+
+diff --git a/Source/HybridHypervisor/Sources/CEngine/emit_x87.c b/Source/HybridHypervisor/Sources/CEngine/emit_x87.c
+index c532b613..d20f12e9 100644
+--- a/Source/HybridHypervisor/Sources/CEngine/emit_x87.c
++++ b/Source/HybridHypervisor/Sources/CEngine/emit_x87.c
+@@ -612,7 +612,7 @@ static unsigned ordinary(int m, int se, u32 **slow) {
+ // The compares, as f_cmp orders two ordinary values: ST0 in S0 and S4 against the other in AD and S5 gives S0 one
+ // when ST0 is less and AD one when they are equal. fucomi and its kin put those in CF and ZF with the other flags
+ // clear, as set_rflags_cmp does; fcom and fucom put them in C0 and C3 and keep EFLAGS.
+-static u32 *compare_inline(const Insn *in, bool eflags, bool pop) {
++static u32 *compare_inline(const Insn *in, bool eflags, int pops) {
+     u32 *slow[9];
+     unsigned n = modes(slow, false);
+     st_index(S2, 0);
+@@ -663,8 +663,12 @@ static u32 *compare_inline(const Insn *in, bool eflags, bool pop) {
+         logic_sh(0, 1, 0, S3, S3, AD, 0, 30);
+         st_index(S2, 0);
+     }
+-    if (pop)
++    if (pops)
+         st_pop(); // TOP is in S2 again
++    if (pops == 2) { // fcompp
++        st_index(S2, 0);
++        st_pop();
++    }
+     bfi(0, S3, XZR, 25, 1);
+     return finish(in, false, true, slow, n);
+ }
+@@ -819,10 +823,10 @@ static void mem_double(const Insn *in, u32 **slow, unsigned *pn) {
+     *pn = n;
+ }
+ 
+-// x = ST(xi), y = ST(yi) or the memory operand (S0, of the form in->sub gives) when yi < 0; ST(dest) = x op y, kind as
+-// arith's: 0 add, 1 mul, 4 sub, 5 subr, 6 div, 7 divr. Then a pop for DE.
++// x = ST(xi), y = ST(yi), the memory operand (S0, of the form in->sub gives) when yi is -1, or none when -2;
++// ST(dest) = x op y, kind as arith's: 0 add, 1 mul, 4 sub, 5 subr, 6 div, 7 divr; 8 is fsqrt of x. Then a pop for DE.
+ static u32 *arith_inline(const Insn *in, int kind, int xi, int yi, int dest, bool pop) {
+-    bool mem = yi < 0;
++    bool mem = yi == -1, unary = yi == -2;
+     u32 *slow[40];
+     if (mem)
+         E(H_FMOV_DX | S0 << 5 | VR);
+@@ -838,13 +842,25 @@ static u32 *arith_inline(const Insn *in, int kind, int xi, int yi, int dest, boo
+         st_double(xi, VX, slow, &n);
+     } else {
+         st_double(xi, VX, slow, &n);
+-        st_double(yi, VY, slow, &n);
++        if (!unary)
++            st_double(yi, VY, slow, &n);
++    }
++    if (unary) { // the square root of a negative number other than -0 is invalid
++        fp2(H_FMOV_XD, S1, VX, 0);
++        u32 *positive = tr_cc; tbz(0, S1, 63, 0);
++        lsl_imm(1, S1, S1, 1);
++        slow[n++] = tr_cc; cbz(1, 1, S1, 0);
++        x87_land(positive);
+     }
+ 
+     // The host operations, between saving FPSR and putting it back: VD the result, VE its error, VT it as binary32.
+     E(H_MRS_FPSR | S5);
+     int a = VX, b = VY;
+     switch (kind) {
++        case 8:
++            fp2(0x1E61C000u, VD, VX, 0); // fsqrt
++            fp3(H_FMSUB, VE, VD, VD, VX); // x - d * d, exactly: positive when the root is above d
++            break;
+         case 1:
+             fp2(H_FMUL, VD, VX, VY);
+             fp3(H_FNMSUB, VE, VX, VY, VD); // x * y - d, exactly
+@@ -877,7 +893,7 @@ static u32 *arith_inline(const Insn *in, int kind, int xi, int yi, int dest, boo
+ 
+     fp2(H_FMOV_XD, S0, VD, 0);
+     fp2(H_FMOV_XD, S2, VE, 0);
+-    if (kind >= 6) {
++    if (kind == 6 || kind == 7) {
+         fp2(H_FMOV_XD, S4, b, 0);
+         lsr_imm(1, S4, S4, 63);
+         logic_sh(1, 2, 0, S2, S2, S4, 0, 63);
+@@ -919,9 +935,11 @@ static u32 *arith_inline(const Insn *in, int kind, int xi, int yi, int dest, boo
+     fp2(H_FMOV_XD, S1, VX, 0);
+     ubfx(1, S1, S1, 0, 29);
+     slow[n++] = tr_cc; cbz(1, 1, S1, 0);
+-    fp2(H_FMOV_XD, S1, VY, 0);
+-    ubfx(1, S1, S1, 0, 29);
+-    slow[n++] = tr_cc; cbz(1, 1, S1, 0);
++    if (!unary) {
++        fp2(H_FMOV_XD, S1, VY, 0);
++        ubfx(1, S1, S1, 0, 29);
++        slow[n++] = tr_cc; cbz(1, 1, S1, 0);
++    }
+     fp2(H_FMOV_WS, S4, VT, 0);
+     lsl_imm(0, S1, S4, 1);
+     u32 *zero24 = tr_cc; cbz(0, 0, S1, 0);
+@@ -976,7 +994,7 @@ static u32 *arith_inline(const Insn *in, int kind, int xi, int yi, int dest, boo
+         lsl_imm(1, S1, S1, 1);
+         slow[n++] = tr_cc; cbz(1, 1, S1, 0);
+         x87_land(factor);
+-    } else if (kind >= 6) {
++    } else if (kind == 6 || kind == 7) {
+         fp2(H_FMOV_XD, S1, a, 0);
+         lsl_imm(1, S1, S1, 1);
+         slow[n++] = tr_cc; cbz(1, 1, S1, 0);
+@@ -1027,6 +1045,21 @@ static u32 *fcom_mem_inline(const Insn *in, bool pop) {
+     return done;
+ }
+ 
++// fld1 and fldz: an exact constant pushed when there is room, as RC leaves these two alone.
++static u32 *const_inline(const Insn *in, u64 m, u32 se) {
++    u32 *slow[4];
++    unsigned n = modes(slow, false);
++    st_index(S2, 7);
++    slow[n++] = tag_test(S2, true);
++    movimm(S0, m);
++    movimm(S4, se);
++    st_reg(0, S0, S4, S2, S5);
++    tag_set(S2, true);
++    bfi(0, S3, S2, 0, 3);
++    bfi(0, S3, XZR, 25, 1);
++    return finish(in, false, true, slow, n);
++}
++
+ // fnclex: the exception flags, ES and B clear; only TS and EM stop it, and as a control instruction it keeps C1 and
+ // the pointers.
+ static u32 *fnclex_inline(void) {
+@@ -1076,7 +1109,7 @@ void emit_x87(const Insn *in) {
+         else if ((in->sub == 3 || in->sub == 7) && m >= 0xE8 && m < 0xF8) // fucomi, fcomi, fucomip, fcomip
+             done = compare_inline(in, true, in->sub == 7);
+         else if ((in->sub == 0 && m >= 0xD0 && m < 0xE0) || (in->sub == 5 && m >= 0xE0 && m < 0xF0)) // fcom, fcomp, fucom, fucomp
+-            done = compare_inline(in, false, m & 8);
++            done = compare_inline(in, false, (m & 8) != 0);
+ #ifndef X87_NO_ARITH_INLINE
+         else if ((in->sub == 0 || in->sub == 4 || in->sub == 6) && (m >> 3 & 7) != 2 && (m >> 3 & 7) != 3) {
+             int reg = m >> 3 & 7, rm = m & 7;
+@@ -1085,6 +1118,14 @@ void emit_x87(const Insn *in) {
+             else // ST(i) = ST(i) op ST0, sub and div the other way round, popped for DE
+                 done = arith_inline(in, reg >= 4 ? reg ^ 1 : reg, rm, 0, rm, in->sub == 6);
+         }
++        else if (in->sub == 1 && m == 0xFA) // fsqrt
++            done = arith_inline(in, 8, 0, -2, 0, false);
++        else if (in->sub == 1 && m == 0xE8) // fld1
++            done = const_inline(in, 1ULL << 63, 0x3FFF);
++        else if (in->sub == 1 && m == 0xEE) // fldz
++            done = const_inline(in, 0, 0);
++        else if (in->sub == 6 && m == 0xD9) // fcompp
++            done = compare_inline(in, false, 2);
+         else if (in->sub == 3 && m == 0xE2) // fnclex
+             done = fnclex_inline();
+         else if (in->sub == 8) // fwait
+diff --git a/Source/HybridHypervisor/Tests/x86/t_x87_arith.c b/Source/HybridHypervisor/Tests/x86/t_x87_arith.c
+index bcdd4fdc..0e9caef4 100644
+--- a/Source/HybridHypervisor/Tests/x86/t_x87_arith.c
++++ b/Source/HybridHypervisor/Tests/x86/t_x87_arith.c
+@@ -37,6 +37,8 @@ STUB(ld64, "0xdd,0x00") STUB(st64, "0xdd,0x10") STUB(stp64, "0xdd,0x18")
+ STUB(c32, "0xd8,0x10") STUB(cp32, "0xd8,0x18") STUB(c64, "0xdc,0x10") STUB(cp64, "0xdc,0x18")
+ STUB(ci32, "0xda,0x10") STUB(cip32, "0xda,0x18") STUB(ci16, "0xde,0x10") STUB(cip16, "0xde,0x18")
+ STUB(clex, "0xdb,0xe2") STUB(fwt, "0x9b")
++// fsqrt, fld1, fldz, fcompp.
++STUB(sqr, "0xd9,0xfa") STUB(one, "0xd9,0xe8") STUB(zer, "0xd9,0xee") STUB(cpp, "0xde,0xd9")
+ typedef void (*Op)(Image *, Image *, const void *);
+ static const struct { Op op; const char *name; int mem; } ops[] = {
+ #define ROW6(p, tag, esc, kind) {p##tag##0, esc "/0", kind}, {p##tag##1, esc "/1", kind}, {p##tag##4, esc "/4", kind},         \
+@@ -48,6 +50,7 @@ static const struct { Op op; const char *name; int mem; } ops[] = {
+     {c32, "D8 m/2", 32}, {cp32, "D8 m/3", 32}, {c64, "DC m/2", 64}, {cp64, "DC m/3", 64},
+     {ci32, "DA m/2", 2}, {cip32, "DA m/3", 2}, {ci16, "DE m/2", 1}, {cip16, "DE m/3", 1},
+     {clex, "DB E2", 0}, {fwt, "fwait", 0},
++    {sqr, "D9 FA", 0}, {one, "D9 E8", 0}, {zer, "D9 EE", 0}, {cpp, "DE D9", 0},
+ };
+ 
+ // An 80-bit value of one of several kinds.
+-- 
+2.54.0
+
