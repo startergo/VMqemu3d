@@ -1,0 +1,584 @@
+From 68d6686399e13cc13cb4847652474020fa06b38a Mon Sep 17 00:00:00 2001
+From: startergo <startergo@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 22:21:53 +0100
+Subject: [PATCH] engine: x87 at PC 64 in integer registers; fcom m at any
+ precision; fsin/fcos of zero
+
+emit_x87.c:
+- ext_inline: under PC 64 (the x87's reset precision, which D3D's
+  FPU-preserve mode and Havok keep) fadd/fsub/fsubr/fmul, register forms of
+  D8/DC/DE and the m32/m64/m32int/m16int forms, in integer registers: the
+  128-bit product (mul, umulh) or the aligned sum with a sticky bit,
+  rounded to nearest even at 64 bits with PE and C1 as round_pack.
+  Operands zero or normal, results normal; the rest falls through to the
+  binary64 path and the monitor. The precision test comes first, so code
+  under PC 24 or 53 pays four instructions.
+- compare_inline takes the memory forms of fcom/fcomp/ficom/ficomp: the
+  operand made 80-bit as from_fp/from_int make it, then the integer
+  compare. Replaces the binary64 fcom, which needed ST0 within 53 bits.
+
+Monitor/x87.c: fsin and fcos of +-0 in the monitor (+-0 and +1, exact),
+not TCG; 3DMark2001's rotations pass zero angles thousands of times a
+second.
+
+Tests/x86/t_x87_arith.c: 11,160,000 cases equal to the build without
+these; fsin/fcos of +-0 (a1 = 1000) equal to Rosetta.
+
+3DMark2001 SE Car Chase High Detail (Wine, Mavericks guest): 0.3 -> 9.4 fps.
+---
+ Source/HybridHypervisor/Monitor/x87.c         |   5 +
+ .../Sources/CEngine/emit_x87.c                | 399 ++++++++++++++++--
+ .../HybridHypervisor/Tests/x86/t_x87_arith.c  |  24 +-
+ 3 files changed, 384 insertions(+), 44 deletions(-)
+
+diff --git a/Source/HybridHypervisor/Monitor/x87.c b/Source/HybridHypervisor/Monitor/x87.c
+index 0c252607..6c1a42ef 100644
+--- a/Source/HybridHypervisor/Monitor/x87.c
++++ b/Source/HybridHypervisor/Monitor/x87.c
+@@ -1291,6 +1291,11 @@ static bool x87_one(void) {
+                     // The result is rounded to 64 bits under RC: PC does not apply to transcendentals.
+                     trig_u128 mag;
+                     bool neg;
++                    if (!e0 && f_iszero(a)) { // exact: sin(+-0) = +-0 and cos(+-0) = +1, no flag, C2 and C1 clear
++                        st.fsw &= ~(u32)FC2;
++                        st_set(s, 0, m == 0xFE ? a : f_make(0, BIAS, BIT63));
++                        break;
++                    }
+                     if (e0 || f_isdenorm(a) || f_unsupported(a) || f_exp(a) == EXPMAX || f_iszero(a) ||
+                         !x87_trig_q127(a.m, (i32)f_exp(a) - BIAS, m == 0xFF, &mag, &neg))
+                         fp_cannot(rip, op, FB_X87, 20);
+diff --git a/Source/HybridHypervisor/Sources/CEngine/emit_x87.c b/Source/HybridHypervisor/Sources/CEngine/emit_x87.c
+index d20f12e9..aa6de196 100644
+--- a/Source/HybridHypervisor/Sources/CEngine/emit_x87.c
++++ b/Source/HybridHypervisor/Sources/CEngine/emit_x87.c
+@@ -609,18 +609,37 @@ static unsigned ordinary(int m, int se, u32 **slow) {
+     return 2;
+ }
+ 
++static void ext_mem(const Insn *in, u32 **out, unsigned *n);
++
+ // The compares, as f_cmp orders two ordinary values: ST0 in S0 and S4 against the other in AD and S5 gives S0 one
+ // when ST0 is less and AD one when they are equal. fucomi and its kin put those in CF and ZF with the other flags
+-// clear, as set_rflags_cmp does; fcom and fucom put them in C0 and C3 and keep EFLAGS.
+-static u32 *compare_inline(const Insn *in, bool eflags, int pops) {
+-    u32 *slow[9];
++// clear, as set_rflags_cmp does; fcom and fucom put them in C0 and C3 and keep EFLAGS. mem: fcom and fcomp (and ficom,
++// ficomp) with the operand in S0, made 80-bit as from_fp and from_int make it; AD, its address, is kept in a vector
++// register meanwhile, and both are put back for the monitor.
++static u32 *compare_inline(const Insn *in, bool eflags, int pops, bool mem) {
++    enum { VAD = 28, VS = 26, VRAW = 24 };
++    u32 *slow[24];
++    if (mem) {
++        E(0x9E670000u | S0 << 5 | VRAW);
++        E(0x9E670000u | AD << 5 | VAD);
++    }
+     unsigned n = modes(slow, false);
+-    st_index(S2, 0);
+-    slow[n++]=tag_test(S2, false);
+-    st_index(S1, in->opc & 7);
+-    slow[n++]=tag_test(S1, false);
+-    st_reg(1, S0, S4, S2, S5);
+-    st_reg(1, AD, S5, S1, S5);
++    if (mem) {
++        ext_mem(in, slow, &n); // to S4 and S5
++        mov_reg(1, AD, S4);
++        E(0x9E670000u | S5 << 5 | VS);
++        st_index(S2, 0);
++        slow[n++]=tag_test(S2, false);
++        st_reg(1, S0, S4, S2, S1);
++        E(0x9E660000u | VS << 5 | S5);
++    } else {
++        st_index(S2, 0);
++        slow[n++]=tag_test(S2, false);
++        st_index(S1, in->opc & 7);
++        slow[n++]=tag_test(S1, false);
++        st_reg(1, S0, S4, S2, S5);
++        st_reg(1, AD, S5, S1, S5);
++    }
+     n += ordinary(S0, S4, slow + n);
+     n += ordinary(AD, S5, slow + n);
+     if (!eflags)
+@@ -670,7 +689,14 @@ static u32 *compare_inline(const Insn *in, bool eflags, int pops) {
+         st_pop();
+     }
+     bfi(0, S3, XZR, 25, 1);
+-    return finish(in, false, true, slow, n);
++    if (mem)
++        E(0x9E660000u | VAD << 5 | AD);
++    u32 *done = finish(in, mem, true, slow, n);
++    if (mem) {
++        E(0x9E660000u | VRAW << 5 | S0);
++        E(0x9E660000u | VAD << 5 | AD);
++    }
++    return done;
+ }
+ 
+ // fnstcw and fnstsw, which only TS and EM stop. Leaves S0 the word, and S3 the state word as the stores expect it.
+@@ -1017,31 +1043,312 @@ static u32 *arith_inline(const Insn *in, int kind, int xi, int yi, int dest, boo
+     return done;
+ }
+ 
+-// fcom and fcomp with m32, m64, m32int or m16int: ST0, in use, against the operand, both exact in binary64 as above,
+-// so neither is a NaN and fcmp raises nothing. C0 less, C3 equal, C2 and C1 clear, as set_cc and f_cmp give them.
+-// fcmp's NZCV is the guest's EFLAGS: saved in S2 around it.
+-static u32 *fcom_mem_inline(const Insn *in, bool pop) {
+-    u32 *slow[24];
+-    fp2(H_FMOV_DX, VR, S0, 0);
+-    unsigned n = modes(slow, false);
+-    mem_double(in, slow, &n);
+-    st_double(0, VX, slow, &n);
+-    mrs_nzcv(S2);
+-    E(0x1E602000u | VY << 16 | VX << 5); // fcmp dX, dY
+-    cset(S0, 4); // MI: less
+-    cset(S4, 0); // EQ
+-    msr_nzcv(S2);
+-    movimm(S1, 0x45000000); // C0, C2, C3
+-    logic_reg(0, 0, 1, S3, S3, S1);
+-    logic_sh(0, 1, 0, S3, S3, S0, 0, 24);
+-    logic_sh(0, 1, 0, S3, S3, S4, 0, 30);
+-    bfi(0, S3, XZR, 25, 1);
++// ---- PC 64 (extended precision, as the x87 starts and as D3D's FPU-preserve mode and Havok leave it): fadd, fsub,
++// fsubr and fmul in integer registers, as f_add, f_mul and round_pack do them: the 128-bit product (mul, umulh) or the
++// aligned sum with a sticky bit, normalised and rounded to nearest even at 64 bits, PE and C1 from the bits dropped.
++// Operands zero or normal; results normal (exponent 1 to 0x7FFE), or a zero that needs no sign rule. RC nearest. No
++// flag-setting instruction: guest EFLAGS live in NZCV. Anything else branches past this code to arith_inline, which
++// takes exact results and gives the rest to the monitor.
++
++// An 80-bit value in m and se to the monitor unless zero or normal. t scratch.
++static void ext_check(int m, int se, int t, u32 **out, unsigned *n) {
++    u32 *nonzero = tr_cc; cbz(1, 1, m, 0);
++    ubfx(0, t, se, 0, 15);
++    out[(*n)++] = tr_cc; cbz(1, 0, t, 0); // a pseudo-zero
++    u32 *done = tr_cc; b_rel(0);
++    x87_land(nonzero);
++    out[(*n)++] = tr_cc; tbz(0, m, 63, 0); // denormal, pseudo-denormal, unnormal
++    ubfx(0, t, se, 0, 15);
++    add_imm(0, 1, 0, t, t, 1);
++    out[(*n)++] = tr_cc; tbz(1, t, 31, 0); // exponent 0
++    add_imm(0, 0, 0, t, t, 2);
++    out[(*n)++] = tr_cc; tbz(1, t, 15, 0); // exponent 0x7FFF
++    x87_land(done);
++}
++
++// The memory operand in S0 as an 80-bit value in S4 (significand) and S5 (sign and exponent), as from_fp and from_int
++// make it: a zero or normal m32 or m64 (denormals raise DE, the rest are not finite), or an m32int or m16int.
++static void ext_mem(const Insn *in, u32 **out, unsigned *n) {
++    if (in->sub == 0 || in->sub == 4) {
++        int f = in->sub ? 52 : 23, x = in->sub ? 11 : 8;
++        ubfx(1, S1, S0, f, x);
++        u32 *normal = tr_cc; cbz(1, 1, S1, 0);
++        ubfx(1, S2, S0, 0, f);
++        out[(*n)++] = tr_cc; cbz(1, 1, S2, 0);
++        movimm(S4, 0);
++        ubfx(1, S5, S0, f + x, 1);
++        lsl_imm(0, S5, S5, 15);
++        u32 *done = tr_cc; b_rel(0);
++        x87_land(normal);
++        add_imm(0, 0, 0, S2, S1, 1);
++        out[(*n)++] = tr_cc; tbz(1, S2, x, 0);
++        movimm(S2, 16383 - ((1 << (x - 1)) - 1));
++        add_reg(0, 0, 0, S5, S1, S2, 0);
++        ubfx(1, S2, S0, f + x, 1);
++        bfi(0, S5, S2, 15, 1);
++        lsl_imm(1, S4, S0, 63 - f);
++        movimm(S2, 1ULL << 63);
++        logic_reg(1, 1, 0, S4, S4, S2);
++        x87_land(done);
++    } else {
++        sbfx(1, S4, S0, 0, in->sub == 2 ? 32 : 16);
++        asr_imm(1, S2, S4, 63);
++        logic_reg(1, 2, 0, S4, S4, S2);
++        add_reg(1, 1, 0, S4, S4, S2, 0); // |v|
++        movimm(S5, 0); // zero is +0
++        u32 *zero = tr_cc; cbz(0, 1, S4, 0);
++        clz(1, S1, S4);
++        var_shift(1, 0, S4, S4, S1);
++        movimm(S5, 16383 + 63);
++        add_reg(0, 1, 0, S5, S5, S1, 0);
++        bfi(0, S5, S2, 15, 1);
++        x87_land(zero);
++    }
++}
++
++// x = ST(xi), y = ST(yi) or the memory operand (yi -1); ST(dest) = x op y, kind 0 add, 1 mul, 4 sub, 5 subr. Returns
++// the branch over the monitor call; what it cannot do falls through to the code emitted after it.
++static u32 *ext_inline(const Insn *in, int kind, int xi, int yi, int dest, bool pop) {
++    enum { VS = 26, VAD = 28 };
++    bool mem = yi < 0;
++    u32 *out[48];
++    // PC 64 and RC nearest only, tested first: code under PC 24 or 53 pays these four instructions and goes on.
++    ldst(1, 2, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fcw)});
++    ubfx(0, S1, S1, 8, 4);
++    add_imm(0, 1, 0, S1, S1, 3);
++    u32 *other = tr_cc; cbz(1, 0, S1, 0);
++    if (mem) {
++        fp2(H_FMOV_DX, VR, S0, 0);
++        fp2(H_FMOV_DX, VAD, AD, 0);
++    }
++    unsigned n = modes(out, false);
++    if (mem)
++        ext_mem(in, out, &n);
++    else {
++        st_index(S2, yi);
++        out[n++] = tag_test(S2, false);
++        st_reg(1, S4, S5, S2, S1);
++        ext_check(S4, S5, S1, out, &n);
++    }
++    fp2(H_FMOV_DX, VS, S5, 0);
++    st_index(S2, xi);
++    out[n++] = tag_test(S2, false);
++    st_reg(1, S0, S1, S2, S5);
++    ext_check(S0, S1, S5, out, &n);
++    fp2(H_FMOV_XD, S5, VS, 0);
++    // x: S0, S1; y: S4, S5. Subtraction is addition of the negated subtrahend.
++    bfi(0, S3, XZR, 25, 1); // C1
++    if (kind == 4 || kind == 5) {
++        int r = kind == 4 ? S5 : S1;
++        movimm(S2, 0x8000);
++        logic_reg(0, 2, 0, r, r, S2);
++    }
++    u32 *to_round, *xres = NULL, *yres = NULL, *zres;
++    if (kind == 1) {
++        ubfx(0, S2, S1, 0, 15);
++        ubfx(0, AD, S5, 0, 15);
++        add_reg(0, 0, 0, S2, S2, AD, 0);
++        logic_reg(0, 2, 0, S1, S1, S5); // the sign in bit 15
++        u32 *z1 = tr_cc; cbz(0, 1, S0, 0);
++        u32 *z2 = tr_cc; cbz(0, 1, S4, 0);
++        add_imm_sh(0, 1, 0, S2, S2, 3, 1);
++        add_imm(0, 1, 0, S2, S2, 4094); // ex + ey - 16382, for a product with bit 127 set
++        umulh(AD, S0, S4);
++        mul(1, S0, S0, S4);
++        u32 *top = tr_cc; tbz(1, AD, 63, 0);
++        lsl_imm(1, AD, AD, 1);
++        logic_sh(1, 1, 0, AD, AD, S0, 1, 63);
++        lsl_imm(1, S0, S0, 1);
++        add_imm(0, 1, 0, S2, S2, 1);
++        x87_land(top);
++        to_round = tr_cc; b_rel(0);
++        x87_land(z1);
++        x87_land(z2); // a zero of the product's sign
++        ubfx(0, S4, S1, 15, 1);
++        lsl_imm(0, S4, S4, 15);
++        movimm(S0, 0);
++        zres = tr_cc; b_rel(0);
++    } else {
++        u32 *ynz = tr_cc; cbz(1, 1, S4, 0);
++        out[n++] = tr_cc; cbz(0, 1, S0, 0); // two zeros: the sign rule is the monitor's
++        xres = tr_cc; b_rel(0); // x + 0 is x
++        x87_land(ynz);
++        u32 *xnz = tr_cc; cbz(1, 1, S0, 0);
++        mov_reg(1, S0, S4); // 0 + y is y
++        mov_reg(0, S4, S5);
++        yres = tr_cc; b_rel(0);
++        x87_land(xnz);
++        // A, the greater magnitude, to S0 and S1; B to S4 and S5; S2 = eA - eB.
++        ubfx(0, S2, S1, 0, 15);
++        ubfx(0, AD, S5, 0, 15);
++        add_reg(0, 1, 0, S2, S2, AD, 0);
++        u32 *swap = tr_cc; tbz(1, S2, 31, 0);
++        u32 *keep = tr_cc; cbz(1, 0, S2, 0);
++        add_reg(1, 1, 0, AD, S0, S4, 0); // equal exponents: both significands have bit 63 set
++        u32 *keep2 = tr_cc; tbz(0, AD, 63, 0);
++        x87_land(swap);
++        logic_reg(1, 2, 0, S0, S0, S4);
++        logic_reg(1, 2, 0, S4, S4, S0);
++        logic_reg(1, 2, 0, S0, S0, S4);
++        logic_reg(0, 2, 0, S1, S1, S5);
++        logic_reg(0, 2, 0, S5, S5, S1);
++        logic_reg(0, 2, 0, S1, S1, S5);
++        add_reg(0, 1, 0, S2, XZR, S2, 0);
++        x87_land(keep);
++        x87_land(keep2);
++        logic_reg(0, 2, 0, AD, S1, S5); // signs differ: bit 16 of S1
++        ubfx(0, AD, AD, 15, 1);
++        bfi(0, S1, AD, 16, 1);
++        // B shifted right by d: S5 high, AD low, what falls off as a sticky bit 0.
++        lsr_imm(0, AD, S2, 7);
++        u32 *far = tr_cc; cbz(1, 0, AD, 0);
++        u32 *mid = tr_cc; tbz(1, S2, 6, 0);
++        u32 *none = tr_cc; cbz(0, 0, S2, 0);
++        var_shift(1, 1, S5, S4, S2);
++        add_reg(0, 1, 0, S2, XZR, S2, 0);
++        var_shift(1, 0, AD, S4, S2); // 64 - d
++        u32 *s1 = tr_cc; b_rel(0);
++        x87_land(mid); // 64 to 127
++        var_shift(1, 1, AD, S4, S2);
++        lsl_imm(1, S4, S4, 1);
++        logic_reg(0, 1, 1, S2, XZR, S2); // 63 - (d - 64), as the shift takes it
++        var_shift(1, 0, S4, S4, S2);
++        movimm(S5, 0);
++        u32 *kept = tr_cc; cbz(0, 1, S4, 0);
++        movimm(S4, 1);
++        logic_reg(1, 1, 0, AD, AD, S4);
++        x87_land(kept);
++        u32 *s2 = tr_cc; b_rel(0);
++        x87_land(far); // 128 and up: sticky only
++        movimm(S5, 0);
++        movimm(AD, 1);
++        u32 *s3 = tr_cc; b_rel(0);
++        x87_land(none);
++        mov_reg(1, S5, S4);
++        movimm(AD, 0);
++        x87_land(s1);
++        x87_land(s2);
++        x87_land(s3);
++        u32 *differ = tr_cc; tbz(1, S1, 16, 0);
++        // Alike: A + B, the carry out found from the halves.
++        lsr_imm(1, S2, S0, 1);
++        add_reg_sh(1, 0, 0, S2, S2, S5, 1, 1);
++        logic_reg(1, 0, 0, S4, S0, S5);
++        ubfx(1, S4, S4, 0, 1);
++        add_reg(1, 0, 0, S2, S2, S4, 0);
++        add_reg(1, 0, 0, S4, S0, S5, 0);
++        ubfx(0, S5, S1, 0, 15);
++        u32 *nocarry = tr_cc; tbz(0, S2, 63, 0);
++        ubfx(1, S2, AD, 0, 1);
++        lsr_imm(1, AD, AD, 1);
++        logic_sh(1, 1, 0, AD, AD, S4, 0, 63);
++        logic_reg(1, 1, 0, AD, AD, S2);
++        lsr_imm(1, S4, S4, 1);
++        movimm(S2, 1ULL << 63);
++        logic_reg(1, 1, 0, S4, S4, S2);
++        add_imm(0, 0, 0, S5, S5, 1);
++        x87_land(nocarry);
++        mov_reg(1, S0, AD);
++        mov_reg(1, AD, S4);
++        mov_reg(0, S2, S5);
++        u32 *alike = tr_cc; b_rel(0);
++        x87_land(differ); // A - B, borrowing from the high half
++        add_reg(1, 1, 0, S4, XZR, AD, 0);
++        logic_reg(1, 1, 0, S2, AD, S4);
++        lsr_imm(1, S2, S2, 63);
++        add_reg(1, 1, 0, S0, S0, S5, 0);
++        add_reg(1, 1, 0, S0, S0, S2, 0);
++        ubfx(0, S5, S1, 0, 15);
++        logic_reg(1, 1, 0, S2, S0, S4);
++        u32 *nonzero = tr_cc; cbz(1, 1, S2, 0);
++        movimm(S0, 0); // cancelled exactly: +0 under RC nearest
++        movimm(S4, 0);
++        zres = tr_cc; b_rel(0);
++        x87_land(nonzero);
++        u32 *high = tr_cc; cbz(1, 1, S0, 0);
++        mov_reg(1, S0, S4);
++        movimm(S4, 0);
++        add_imm(0, 1, 0, S5, S5, 64);
++        x87_land(high);
++        clz(1, AD, S0);
++        u32 *normed = tr_cc; cbz(0, 1, AD, 0);
++        add_reg(1, 1, 0, S2, XZR, AD, 0);
++        var_shift(1, 1, S2, S4, S2);
++        var_shift(1, 0, S0, S0, AD);
++        logic_reg(1, 1, 0, S0, S0, S2);
++        var_shift(1, 0, S4, S4, AD);
++        add_reg(0, 1, 0, S5, S5, AD, 0);
++        x87_land(normed);
++        mov_reg(1, AD, S0);
++        mov_reg(1, S0, S4);
++        mov_reg(0, S2, S5);
++        x87_land(alike);
++        to_round = tr_cc; b_rel(0);
++    }
++
++    // Round: H in AD, L in S0, e in S2 (signed), the sign in bit 15 of S1. Normal results only.
++    x87_land(to_round);
++    add_imm(0, 1, 0, S5, S2, 1);
++    out[n++] = tr_cc; tbz(1, S5, 31, 0); // tiny
++    add_imm(0, 0, 0, S5, S2, 1);
++    lsr_imm(0, S5, S5, 15);
++    out[n++] = tr_cc; cbz(1, 0, S5, 0); // overflow
++    u32 *exact = tr_cc; cbz(0, 1, S0, 0);
++    movimm(S5, 1u << 21); // PE
++    logic_reg(0, 1, 0, S3, S3, S5);
++    u32 *down = tr_cc; tbz(0, S0, 63, 0);
++    mov_reg(1, S5, AD);
++    add_imm(1, 0, 0, AD, AD, 1);
++    u32 *nocarry = tr_cc; cbz(1, 1, AD, 0);
++    movimm(AD, 1ULL << 63);
++    add_imm(0, 0, 0, S2, S2, 1);
++    add_imm(0, 0, 0, S4, S2, 1);
++    lsr_imm(0, S4, S4, 15);
++    out[n++] = tr_cc; cbz(1, 0, S4, 0); // rounded up to overflow
++    u32 *up = tr_cc; b_rel(0);
++    x87_land(nocarry);
++    lsl_imm(1, S4, S0, 1);
++    u32 *notie = tr_cc; cbz(1, 1, S4, 0);
++    movimm(S4, ~1ULL); // a tie: to even
++    logic_reg(1, 0, 0, AD, AD, S4);
++    logic_reg(1, 2, 0, S4, AD, S5);
++    u32 *same = tr_cc; cbz(0, 1, S4, 0);
++    x87_land(notie);
++    x87_land(up);
++    movimm(S5, 1u << 25); // C1: rounded up
++    logic_reg(0, 1, 0, S3, S3, S5);
++    x87_land(same);
++    x87_land(down);
++    x87_land(exact);
++    mov_reg(0, S4, S2);
++    ubfx(0, S5, S1, 15, 1);
++    bfi(0, S4, S5, 15, 1);
++    mov_reg(1, S0, AD);
++    u32 *rounded = tr_cc; b_rel(0);
++    if (xres) {
++        x87_land(xres);
++        mov_reg(0, S4, S1);
++        x87_land(yres);
++    }
++    x87_land(zres);
++    x87_land(rounded);
++    // The result in S0 and S4.
++    st_index(S2, dest);
++    st_reg(0, S0, S4, S2, S5);
+     if (pop) {
+         st_index(S2, 0);
+         st_pop();
+     }
+-    u32 *done = finish(in, true, true, slow, n);
+-    fp2(H_FMOV_XD, S0, VR, 0);
++    if (mem)
++        fp2(H_FMOV_XD, AD, VAD, 0);
++    u32 *done = finish(in, mem, true, out, 0);
++    for (unsigned i = 0; i < n; i++)
++        x87_land(out[i]);
++    if (mem) { // as they were for what follows
++        fp2(H_FMOV_XD, S0, VR, 0);
++        fp2(H_FMOV_XD, AD, VAD, 0);
++    }
++    x87_land(other);
+     return done;
+ }
+ 
+@@ -1092,7 +1399,7 @@ static u32 *fwait_inline(void) {
+ 
+ void emit_x87(const Insn *in) {
+     if (in->rm_reg) {
+-        u32 *done = NULL;
++        u32 *done = NULL, *ext = NULL;
+         int m = in->opc;
+         if (in->sub == 1 && m == 0xFC) // frndint
+             done = rndint_inline(in);
+@@ -1107,16 +1414,17 @@ void emit_x87(const Insn *in) {
+         else if (in->sub == 5 && m >= 0xD0 && m < 0xE0)
+             done = fst_st_inline(in);
+         else if ((in->sub == 3 || in->sub == 7) && m >= 0xE8 && m < 0xF8) // fucomi, fcomi, fucomip, fcomip
+-            done = compare_inline(in, true, in->sub == 7);
++            done = compare_inline(in, true, in->sub == 7, false);
+         else if ((in->sub == 0 && m >= 0xD0 && m < 0xE0) || (in->sub == 5 && m >= 0xE0 && m < 0xF0)) // fcom, fcomp, fucom, fucomp
+-            done = compare_inline(in, false, (m & 8) != 0);
++            done = compare_inline(in, false, (m & 8) != 0, false);
+ #ifndef X87_NO_ARITH_INLINE
+         else if ((in->sub == 0 || in->sub == 4 || in->sub == 6) && (m >> 3 & 7) != 2 && (m >> 3 & 7) != 3) {
+             int reg = m >> 3 & 7, rm = m & 7;
+-            if (in->sub == 0) // ST0 = ST0 op ST(i)
+-                done = arith_inline(in, reg, 0, rm, 0, false);
+-            else // ST(i) = ST(i) op ST0, sub and div the other way round, popped for DE
+-                done = arith_inline(in, reg >= 4 ? reg ^ 1 : reg, rm, 0, rm, in->sub == 6);
++            // D8: ST0 = ST0 op ST(i). DC, DE: ST(i) = ST(i) op ST0, sub and div the other way round, popped for DE.
++            int kind = in->sub == 0 ? reg : reg >= 4 ? reg ^ 1 : reg, x = in->sub == 0 ? 0 : rm, y = in->sub == 0 ? rm : 0;
++            if (kind < 2 || kind == 4 || kind == 5)
++                ext = ext_inline(in, kind, x, y, x, in->sub == 6);
++            done = arith_inline(in, kind, x, y, x, in->sub == 6);
+         }
+         else if (in->sub == 1 && m == 0xFA) // fsqrt
+             done = arith_inline(in, 8, 0, -2, 0, false);
+@@ -1125,7 +1433,7 @@ void emit_x87(const Insn *in) {
+         else if (in->sub == 1 && m == 0xEE) // fldz
+             done = const_inline(in, 0, 0);
+         else if (in->sub == 6 && m == 0xD9) // fcompp
+-            done = compare_inline(in, false, 2);
++            done = compare_inline(in, false, 2, false);
+         else if (in->sub == 3 && m == 0xE2) // fnclex
+             done = fnclex_inline();
+         else if (in->sub == 8) // fwait
+@@ -1134,6 +1442,8 @@ void emit_x87(const Insn *in) {
+         call_monitor(in);
+         if (done)
+             x87_land(done);
++        if (ext)
++            x87_land(ext);
+         if (in->sub == 7 && in->opc == 0xE0)
+             gpr_write(0, 2, false, S0);
+         return;
+@@ -1195,7 +1505,7 @@ void emit_x87(const Insn *in) {
+         load_inline(in, false, in->sub==3 ? 4 : reg==0 ? 2 : 8);
+         return;
+     }
+-    u32 *fast = NULL;
++    u32 *fast = NULL, *ext = NULL;
+     if((in->sub==1 || in->sub==5) && (reg==2 || reg==3)) // fst, fstp m32 and m64
+         fast = store_inline(in, false, reg==3);
+     else if(in->sub==3 && reg==7) // fstp m80
+@@ -1207,14 +1517,19 @@ void emit_x87(const Insn *in) {
+     else if((in->sub==1 || in->sub==5) && reg==7) // fnstcw, fnstsw
+         fast = control_store_inline(in->sub==5);
+ #ifndef X87_NO_ARITH_INLINE
+-    else if(!(in->sub&1) && reg!=2 && reg!=3) // the arithmetic group with m32, m64, m32int and m16int
++    else if(!(in->sub&1) && reg!=2 && reg!=3) { // the arithmetic group with m32, m64, m32int and m16int
++        if (reg < 2 || reg == 4 || reg == 5)
++            ext = ext_inline(in, reg, 0, -1, 0, false);
+         fast = arith_inline(in, reg, 0, -1, 0, false);
++    }
+     else if(!(in->sub&1)) // fcom, fcomp, ficom, ficomp with them
+-        fast = fcom_mem_inline(in, reg==3);
++        fast = compare_inline(in, false, reg==3, true);
+ #endif
+     call_monitor(in);
+     if (fast)
+         *fast|=(u32)(tr_cc-fast)&0x3FFFFFFu;
++    if (ext)
++        x87_land(ext);
+     if (kind < STORE16)
+         return;
+     switch (kind) {
+diff --git a/Source/HybridHypervisor/Tests/x86/t_x87_arith.c b/Source/HybridHypervisor/Tests/x86/t_x87_arith.c
+index 0e9caef4..1a5edcfb 100644
+--- a/Source/HybridHypervisor/Tests/x86/t_x87_arith.c
++++ b/Source/HybridHypervisor/Tests/x86/t_x87_arith.c
+@@ -38,7 +38,7 @@ STUB(c32, "0xd8,0x10") STUB(cp32, "0xd8,0x18") STUB(c64, "0xdc,0x10") STUB(cp64,
+ STUB(ci32, "0xda,0x10") STUB(cip32, "0xda,0x18") STUB(ci16, "0xde,0x10") STUB(cip16, "0xde,0x18")
+ STUB(clex, "0xdb,0xe2") STUB(fwt, "0x9b")
+ // fsqrt, fld1, fldz, fcompp.
+-STUB(sqr, "0xd9,0xfa") STUB(one, "0xd9,0xe8") STUB(zer, "0xd9,0xee") STUB(cpp, "0xde,0xd9")
++STUB(fsn, "0xd9,0xfe") STUB(fcs, "0xd9,0xff") STUB(sqr, "0xd9,0xfa") STUB(one, "0xd9,0xe8") STUB(zer, "0xd9,0xee") STUB(cpp, "0xde,0xd9")
+ typedef void (*Op)(Image *, Image *, const void *);
+ static const struct { Op op; const char *name; int mem; } ops[] = {
+ #define ROW6(p, tag, esc, kind) {p##tag##0, esc "/0", kind}, {p##tag##1, esc "/1", kind}, {p##tag##4, esc "/4", kind},         \
+@@ -115,7 +115,7 @@ static void set_reg(Image *im, int i, uint64_t sig, uint16_t se) { memcpy(im->re
+ 
+ int flat_main(unsigned long a0, unsigned long a1) {
+     (void)a1;
+-    unsigned pairs = a0 ? (unsigned)a0 : 400;
++    unsigned pairs = a1 == 1000 ? 0 : a0 ? (unsigned)a0 : 400;
+     static const uint16_t cws[] = {0x07F, 0x27F, 0x37F, 0x17F, 0x47F, 0x87F, 0xC7F, 0x67F, 0x2BF};
+     static const uint32_t mxcsrs[] = {0x1F80, 0x9FC0, 0x3F80};
+     unsigned long total = 0;
+@@ -154,6 +154,26 @@ int flat_main(unsigned long a0, unsigned long a1) {
+             }
+             printf("%s cw=%03x hash=%016llx\n", ops[o].name, cws[c], hash);
+         }
++    if (a1 == 1000) { // fsin and fcos of +-0 only (the other arguments leave the monitor), every control word
++        for (unsigned c = 0; c < sizeof cws / sizeof cws[0]; c++)
++            for (int op = 0; op < 2; op++)
++                for (int sign = 0; sign < 2; sign++)
++                    for (int pre = 0; pre < 2; pre++) {
++                        Image before = {0}, after = {0};
++                        unsigned top = 5;
++                        before.cw = cws[c];
++                        before.sw = (uint16_t)(top << 11 | (pre ? 0x0620 : 0));
++                        before.tags = (uint8_t)(1u << top);
++                        before.mxcsr = 0x1F80;
++                        set_reg(&before, 0, 0, (uint16_t)(sign << 15));
++                        (op ? fcs : fsn)(&before, &after, 0);
++                        uint64_t w[2];
++                        memcpy(w, after.regs[0], 16);
++                        printf("%s cw=%03x sign=%d pre=%d st0=%04x:%016llx sw=%04x tags=%02x\n", op ? "fcos" : "fsin", cws[c], sign,
++                               pre, (unsigned)(w[1] & 0xFFFF), w[0], after.sw, after.tags);
++                    }
++        return 0;
++    }
+     printf("cases %lu\n", total);
+     return 0;
+ }
+-- 
+2.54.0
+
