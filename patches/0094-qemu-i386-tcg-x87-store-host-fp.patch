@@ -1,0 +1,191 @@
+From 8fdd83ce02b8454836c90d30755337f19bf5cb4c Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 13:11:50 +0100
+Subject: [PATCH] i386/tcg: exact host fast paths for x87 FST m32/m64 and FIST
+ m16/m32/m64
+
+From VMvoodooW98 patch 0028 (int old_flags -> uint8_t in this tree). Stores of values a float/double holds exactly, rounding to float through the exact double, and rounding to an integer that fits, on the host when the result is SoftFloat's bit for bit; everything else through SoftFloat. 3DMark 2000 spent ~5 % of the vCPU thread in floatx80_to_float32 / floatx80_to_int64 under TCG.
+---
+ target/i386/tcg/fpu_helper.c | 122 +++++++++++++++++++++++++++++++----
+ 1 file changed, 110 insertions(+), 12 deletions(-)
+
+diff --git a/target/i386/tcg/fpu_helper.c b/target/i386/tcg/fpu_helper.c
+index 203abc7f0..4b9a2aaf2 100644
+--- a/target/i386/tcg/fpu_helper.c
++++ b/target/i386/tcg/fpu_helper.c
+@@ -386,6 +386,10 @@ void helper_fildll_ST0(CPUX86State *env, int64_t val)
+     set_floatx80_rounding_precision(old, &env->fp_status);
+ }
+ 
++static bool fx80_to_f32_fast(float_status *st, floatx80 a, uint32_t *out);
++static bool fx80_to_f64_fast(floatx80 a, uint64_t *out);
++static bool fx80_to_int_fast(float_status *st, floatx80 a, double lim, int64_t *out);
++
+ uint32_t helper_fsts_ST0(CPUX86State *env)
+ {
+     uint8_t old_flags = save_exception_flags(env);
+@@ -394,7 +398,9 @@ uint32_t helper_fsts_ST0(CPUX86State *env)
+         uint32_t i;
+     } u;
+ 
+-    u.f = floatx80_to_float32(ST0, &env->fp_status);
++    if (!fx80_to_f32_fast(&env->fp_status, ST0, &u.i)) {
++        u.f = floatx80_to_float32(ST0, &env->fp_status);
++    }
+     merge_exception_flags(env, old_flags);
+     return u.i;
+ }
+@@ -407,7 +413,9 @@ uint64_t helper_fstl_ST0(CPUX86State *env)
+         uint64_t i;
+     } u;
+ 
+-    u.f = floatx80_to_float64(ST0, &env->fp_status);
++    if (!fx80_to_f64_fast(ST0, &u.i)) {
++        u.f = floatx80_to_float64(ST0, &env->fp_status);
++    }
+     merge_exception_flags(env, old_flags);
+     return u.i;
+ }
+@@ -416,11 +424,16 @@ int32_t helper_fist_ST0(CPUX86State *env)
+ {
+     uint8_t old_flags = save_exception_flags(env);
+     int32_t val;
++    int64_t q;
+ 
+-    val = floatx80_to_int32(ST0, &env->fp_status);
+-    if (val != (int16_t)val) {
+-        set_float_exception_flags(float_flag_invalid, &env->fp_status);
+-        val = -32768;
++    if (fx80_to_int_fast(&env->fp_status, ST0, 32768.0, &q)) {
++        val = q;
++    } else {
++        val = floatx80_to_int32(ST0, &env->fp_status);
++        if (val != (int16_t)val) {
++            set_float_exception_flags(float_flag_invalid, &env->fp_status);
++            val = -32768;
++        }
+     }
+     merge_exception_flags(env, old_flags);
+     return val;
+@@ -430,10 +443,15 @@ int32_t helper_fistl_ST0(CPUX86State *env)
+ {
+     uint8_t old_flags = save_exception_flags(env);
+     int32_t val;
++    int64_t q;
+ 
+-    val = floatx80_to_int32(ST0, &env->fp_status);
+-    if (get_float_exception_flags(&env->fp_status) & float_flag_invalid) {
+-        val = 0x80000000;
++    if (fx80_to_int_fast(&env->fp_status, ST0, 2147483648.0, &q)) {
++        val = q;
++    } else {
++        val = floatx80_to_int32(ST0, &env->fp_status);
++        if (get_float_exception_flags(&env->fp_status) & float_flag_invalid) {
++            val = 0x80000000;
++        }
+     }
+     merge_exception_flags(env, old_flags);
+     return val;
+@@ -444,9 +462,11 @@ int64_t helper_fistll_ST0(CPUX86State *env)
+     uint8_t old_flags = save_exception_flags(env);
+     int64_t val;
+ 
+-    val = floatx80_to_int64(ST0, &env->fp_status);
+-    if (get_float_exception_flags(&env->fp_status) & float_flag_invalid) {
+-        val = 0x8000000000000000ULL;
++    if (!fx80_to_int_fast(&env->fp_status, ST0, 9223372036854775808.0, &val)) {
++        val = floatx80_to_int64(ST0, &env->fp_status);
++        if (get_float_exception_flags(&env->fp_status) & float_flag_invalid) {
++            val = 0x8000000000000000ULL;
++        }
+     }
+     merge_exception_flags(env, old_flags);
+     return val;
+@@ -743,6 +763,84 @@ static bool fx80_arith_fast(float_status *st, int op, floatx80 a, floatx80 b, fl
+     return true;
+ }
+ 
++/*
++ * FST/FSTP m32 and m64 and FIST/FISTP m16, m32 and m64 on the host when the result is SoftFloat's bit for bit. A
++ * value a float (a double) holds exactly - normal or zero - is stored as it is: no rounding, no exception. Rounding
++ * to a float is the host's conversion from the double that holds the value exactly (one rounding, to nearest-even)
++ * when the result is a normal float above the range's bottom binade - no overflow, no underflow, whichever way
++ * tininess is detected - with inexactness raised when the float differs. Rounding to an integer is the host's
++ * rint/trunc/floor/ceil of that double for the four rounding modes when the integer fits the destination; it is
++ * exact, and inexact when it differs from the value. Everything else - extended values, NaNs, infinities, results
++ * out of range - goes to SoftFloat. 3DMark 2000's transform loops stored with FSTP m32 and converted with FISTP m64
++ * (the C runtime's _ftol, in truncation) for ~5 % of the vCPU thread in SoftFloat (rsvga 2026-12-12).
++ */
++static bool fx80_to_f32_fast(float_status *st, floatx80 a, uint32_t *out)
++{
++    float f;
++    double d;
++    bool z;
++    uint32_t e;
++    if (fx80_as_f32(a, &f, &z)) {
++        memcpy(out, &f, 4);
++        return true;
++    }
++    if (get_float_rounding_mode(st) != float_round_nearest_even || !fx80_as_f64(a, &d, &z)) {
++        return false;
++    }
++    f = (float)d;
++    memcpy(out, &f, 4);
++    e = (*out >> 23) & 0xff;
++    if (e <= 1 || e == 0xff) {
++        return false;
++    }
++    if ((double)f != d) {
++        float_raise(float_flag_inexact, st);
++    }
++    return true;
++}
++static bool fx80_to_f64_fast(floatx80 a, uint64_t *out)
++{
++    double d;
++    bool z;
++    if (!fx80_as_f64(a, &d, &z)) {
++        return false;
++    }
++    memcpy(out, &d, 8);
++    return true;
++}
++static bool fx80_to_int_fast(float_status *st, floatx80 a, double lim, int64_t *out)
++{
++    double d, r;
++    bool z;
++    if (!fx80_as_f64(a, &d, &z)) {
++        return false;
++    }
++    switch (get_float_rounding_mode(st)) {
++    case float_round_nearest_even:
++        r = rint(d);
++        break;
++    case float_round_to_zero:
++        r = trunc(d);
++        break;
++    case float_round_down:
++        r = floor(d);
++        break;
++    case float_round_up:
++        r = ceil(d);
++        break;
++    default:
++        return false;
++    }
++    if (!(r >= -lim && r < lim)) {
++        return false;
++    }
++    *out = (int64_t)r;
++    if (r != d) {
++        float_raise(float_flag_inexact, st);
++    }
++    return true;
++}
++
+ void helper_fadd_ST0_FT0(CPUX86State *env)
+ {
+     uint8_t old_flags = save_exception_flags(env);
+-- 
+2.54.0
+

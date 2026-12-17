@@ -163,3 +163,11 @@
 0090-qemu-evergreen-eop-batch.patch
 # 0091 2026-12-11: QEMU 05c208983: staging ring for per-draw transient bytes (constants, copied vertex / index / pixel buffers) — applies after 0090
 0091-qemu-evergreen-metal-staging-ring.patch
+# 0092 2026-12-17: QEMU 163a3e913: FLD m32 of a normal number or zero without SoftFloat (VMvoodooW98 0025) — applies after 0091
+0092-qemu-i386-tcg-flds-exact-fast.patch
+# 0093 2026-12-17: QEMU da1d05296: x87 FADD/FSUB/FMUL at 24/53-bit precision on the host when exact (VMvoodooW98 0026) — applies after 0092
+0093-qemu-i386-tcg-x87-arith-host-fp.patch
+# 0094 2026-12-17: QEMU 8fdd83ce0: x87 FST m32/m64 and FIST on the host when exact (VMvoodooW98 0028) — applies after 0093
+0094-qemu-i386-tcg-x87-store-host-fp.patch
+# 0095 2026-12-17: QEMU 996b56768: the MMX entry as two TCG stores (VMvoodooW98 0027) — applies after 0094
+0095-qemu-i386-tcg-mmx-entry-inline.patch

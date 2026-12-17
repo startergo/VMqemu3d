@@ -1,0 +1,223 @@
+From da1d0529615051d9f15428f0ac2017d813589489 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 13:11:50 +0100
+Subject: [PATCH] i386/tcg: x87 FADD/FSUB/FMUL at 24/53-bit precision on the
+ host when exact
+
+From VMvoodooW98 patch 0026 (int old_flags -> uint8_t in this tree). With the precision control at 24 (53) bits and rounding to nearest-even, operands a float (double) holds exactly and a normal or exactly-zero result, the host's IEEE operation is SoftFloat's result; inexact is decided exactly (TwoSum, FMA). Everything else goes to SoftFloat. Direct3D 7 runs at 24 bits; 3DMark 2000 spent ~16 % of the vCPU thread in floatx80_mul / floatx80_addsub under TCG.
+---
+ target/i386/tcg/fpu_helper.c | 152 +++++++++++++++++++++++++++++++++--
+ 1 file changed, 144 insertions(+), 8 deletions(-)
+
+diff --git a/target/i386/tcg/fpu_helper.c b/target/i386/tcg/fpu_helper.c
+index f6946ebb8..203abc7f0 100644
+--- a/target/i386/tcg/fpu_helper.c
++++ b/target/i386/tcg/fpu_helper.c
+@@ -623,31 +623,159 @@ void helper_fucomi_ST0_FT0(CPUX86State *env)
+     merge_exception_flags(env, old_flags);
+ }
+ 
++/*
++ * FADD, FSUB, FSUBR and FMUL on the host when the result is SoftFloat's bit for bit: the precision control at 24 or
++ * 53 bits, rounding to nearest-even, both operands numbers that a float (a double) holds exactly - normal or zero -
++ * and the host's result a normal number or an exact zero. With the precision control at 24 (53) bits the x87 rounds
++ * the significand to 24 (53) bits and keeps its own exponent range; a result inside the float (double) range is then
++ * the host's IEEE operation. Inexactness, the one exception these can raise, is decided exactly (the error term of
++ * a sum by TwoSum, of a product by an FMA - products near the bottom of the range go to SoftFloat, where that term
++ * could underflow) and raised into fp_status, which merge_exception_flags turns into PE as before. Everything else
++ * - other precisions or rounding, denormals, infinities, NaNs, extended operands, results out of range - goes to
++ * SoftFloat. Direct3D 7 under Windows 98 runs with the precision control at 24 bits; 3DMark 2000's transform loops
++ * spent ~16 % of the vCPU thread in floatx80_mul and floatx80_addsub (rsvga 2026-12-12).
++ */
++static inline bool fx80_as_f32(floatx80 a, float *out, bool *zero)
++{
++    uint32_t e = a.high & 0x7fff, sign = (a.high >> 15) & 1;
++    uint32_t bits;
++    if (!e && !a.low) {
++        bits = sign << 31;
++        *zero = true;
++    } else if ((a.low >> 63) && !(a.low & ((1ULL << 40) - 1)) && e >= 16383 - 126 && e <= 16383 + 127) {
++        bits = sign << 31 | (e - 16383 + 127) << 23 | (uint32_t)((a.low >> 40) & 0x7fffff);
++        *zero = false;
++    } else {
++        return false;
++    }
++    memcpy(out, &bits, 4);
++    return true;
++}
++static inline bool fx80_as_f64(floatx80 a, double *out, bool *zero)
++{
++    uint64_t e = a.high & 0x7fff, sign = (a.high >> 15) & 1;
++    uint64_t bits;
++    if (!e && !a.low) {
++        bits = sign << 63;
++        *zero = true;
++    } else if ((a.low >> 63) && !(a.low & ((1ULL << 11) - 1)) && e >= 16383 - 1022 && e <= 16383 + 1023) {
++        bits = sign << 63 | (e - 16383 + 1023) << 52 | ((a.low >> 11) & ((1ULL << 52) - 1));
++        *zero = false;
++    } else {
++        return false;
++    }
++    memcpy(out, &bits, 8);
++    return true;
++}
++static bool fx80_arith_fast(float_status *st, int op, floatx80 a, floatx80 b, floatx80 *out)
++{
++    FloatX80RoundPrec prec = get_floatx80_rounding_precision(st);
++    bool za, zb, inexact;
++    if (get_float_rounding_mode(st) != float_round_nearest_even) {
++        return false;
++    }
++    if (prec == floatx80_precision_s) {
++        float fa, fb, r, err;
++        uint32_t bits, e;
++        if (!fx80_as_f32(a, &fa, &za) || !fx80_as_f32(b, &fb, &zb)) {
++            return false;
++        }
++        if (op == 1) {
++            fb = -fb;
++        }
++        if (op == 2) {
++            r = fa * fb;
++            err = fmaf(fa, fb, -r);
++        } else {
++            r = fa + fb;
++            float bb = r - fa;
++            err = (fa - (r - bb)) + (fb - bb);
++        }
++        memcpy(&bits, &r, 4);
++        e = (bits >> 23) & 0xff;
++        if (bits & 0x7fffffff) {
++            if (e == 0 || e == 0xff || (op == 2 && e < 127 - 100)) {
++                return false;
++            }
++        } else if (op == 2 && !za && !zb) {
++            return false;
++        }
++        inexact = err != 0;
++        *out = (bits & 0x7fffffff) ? make_floatx80((bits >> 31) << 15 | (e - 127 + 16383),
++                                                   1ULL << 63 | (uint64_t)(bits & 0x7fffff) << 40)
++                                   : make_floatx80((bits >> 31) << 15, 0);
++    } else if (prec == floatx80_precision_d) {
++        double fa, fb, r, err;
++        uint64_t bits, e;
++        if (!fx80_as_f64(a, &fa, &za) || !fx80_as_f64(b, &fb, &zb)) {
++            return false;
++        }
++        if (op == 1) {
++            fb = -fb;
++        }
++        if (op == 2) {
++            r = fa * fb;
++            err = fma(fa, fb, -r);
++        } else {
++            r = fa + fb;
++            double bb = r - fa;
++            err = (fa - (r - bb)) + (fb - bb);
++        }
++        memcpy(&bits, &r, 8);
++        e = (bits >> 52) & 0x7ff;
++        if (bits & ~(1ULL << 63)) {
++            if (e == 0 || e == 0x7ff || (op == 2 && e < 1023 - 960)) {
++                return false;
++            }
++        } else if (op == 2 && !za && !zb) {
++            return false;
++        }
++        inexact = err != 0;
++        *out = (bits & ~(1ULL << 63)) ? make_floatx80((bits >> 63) << 15 | (e - 1023 + 16383),
++                                                      1ULL << 63 | (bits & ((1ULL << 52) - 1)) << 11)
++                                      : make_floatx80((bits >> 63) << 15, 0);
++    } else {
++        return false;
++    }
++    if (inexact) {
++        float_raise(float_flag_inexact, st);
++    }
++    return true;
++}
++
+ void helper_fadd_ST0_FT0(CPUX86State *env)
+ {
+     uint8_t old_flags = save_exception_flags(env);
+-    ST0 = floatx80_add(ST0, FT0, &env->fp_status);
++    if (!fx80_arith_fast(&env->fp_status, 0, ST0, FT0, &ST0)) {
++        ST0 = floatx80_add(ST0, FT0, &env->fp_status);
++    }
+     merge_exception_flags(env, old_flags);
+ }
+ 
+ void helper_fmul_ST0_FT0(CPUX86State *env)
+ {
+     uint8_t old_flags = save_exception_flags(env);
+-    ST0 = floatx80_mul(ST0, FT0, &env->fp_status);
++    if (!fx80_arith_fast(&env->fp_status, 2, ST0, FT0, &ST0)) {
++        ST0 = floatx80_mul(ST0, FT0, &env->fp_status);
++    }
+     merge_exception_flags(env, old_flags);
+ }
+ 
+ void helper_fsub_ST0_FT0(CPUX86State *env)
+ {
+     uint8_t old_flags = save_exception_flags(env);
+-    ST0 = floatx80_sub(ST0, FT0, &env->fp_status);
++    if (!fx80_arith_fast(&env->fp_status, 1, ST0, FT0, &ST0)) {
++        ST0 = floatx80_sub(ST0, FT0, &env->fp_status);
++    }
+     merge_exception_flags(env, old_flags);
+ }
+ 
+ void helper_fsubr_ST0_FT0(CPUX86State *env)
+ {
+     uint8_t old_flags = save_exception_flags(env);
+-    ST0 = floatx80_sub(FT0, ST0, &env->fp_status);
++    if (!fx80_arith_fast(&env->fp_status, 1, FT0, ST0, &ST0)) {
++        ST0 = floatx80_sub(FT0, ST0, &env->fp_status);
++    }
+     merge_exception_flags(env, old_flags);
+ }
+ 
+@@ -666,28 +794,36 @@ void helper_fdivr_ST0_FT0(CPUX86State *env)
+ void helper_fadd_STN_ST0(CPUX86State *env, int st_index)
+ {
+     uint8_t old_flags = save_exception_flags(env);
+-    ST(st_index) = floatx80_add(ST(st_index), ST0, &env->fp_status);
++    if (!fx80_arith_fast(&env->fp_status, 0, ST(st_index), ST0, &ST(st_index))) {
++        ST(st_index) = floatx80_add(ST(st_index), ST0, &env->fp_status);
++    }
+     merge_exception_flags(env, old_flags);
+ }
+ 
+ void helper_fmul_STN_ST0(CPUX86State *env, int st_index)
+ {
+     uint8_t old_flags = save_exception_flags(env);
+-    ST(st_index) = floatx80_mul(ST(st_index), ST0, &env->fp_status);
++    if (!fx80_arith_fast(&env->fp_status, 2, ST(st_index), ST0, &ST(st_index))) {
++        ST(st_index) = floatx80_mul(ST(st_index), ST0, &env->fp_status);
++    }
+     merge_exception_flags(env, old_flags);
+ }
+ 
+ void helper_fsub_STN_ST0(CPUX86State *env, int st_index)
+ {
+     uint8_t old_flags = save_exception_flags(env);
+-    ST(st_index) = floatx80_sub(ST(st_index), ST0, &env->fp_status);
++    if (!fx80_arith_fast(&env->fp_status, 1, ST(st_index), ST0, &ST(st_index))) {
++        ST(st_index) = floatx80_sub(ST(st_index), ST0, &env->fp_status);
++    }
+     merge_exception_flags(env, old_flags);
+ }
+ 
+ void helper_fsubr_STN_ST0(CPUX86State *env, int st_index)
+ {
+     uint8_t old_flags = save_exception_flags(env);
+-    ST(st_index) = floatx80_sub(ST0, ST(st_index), &env->fp_status);
++    if (!fx80_arith_fast(&env->fp_status, 1, ST0, ST(st_index), &ST(st_index))) {
++        ST(st_index) = floatx80_sub(ST0, ST(st_index), &env->fp_status);
++    }
+     merge_exception_flags(env, old_flags);
+ }
+ 
+-- 
+2.54.0
+

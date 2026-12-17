@@ -1,0 +1,65 @@
+From 163a3e9138bd6b46de56aae7839d9da2343e476d Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 13:11:50 +0100
+Subject: [PATCH] i386/tcg: FLD m32 of a normal number or a zero without
+ SoftFloat
+
+From VMvoodooW98 patch 0025. helper_flds_ST0 and helper_flds_FT0 build the floatx80 of a normal float32 or a zero directly, which is what float32_to_floatx80 returns, raising nothing; denormals, infinities and NaNs go through SoftFloat at full precision as before. 3DMark 2000 spent ~8 % of the vCPU thread in float32_to_floatx80 under TCG (Windows 98, M4).
+---
+ target/i386/tcg/fpu_helper.c | 31 +++++++++++++++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/target/i386/tcg/fpu_helper.c b/target/i386/tcg/fpu_helper.c
+index 96622c40b..f6946ebb8 100644
+--- a/target/i386/tcg/fpu_helper.c
++++ b/target/i386/tcg/fpu_helper.c
+@@ -254,8 +254,31 @@ static FloatX80RoundPrec tmp_maximise_precision(float_status *st)
+  * single precision: AquaMark3's Lua 4 loader checks 314159265.358979 that
+  * way and read 314159264 ("glue.sco could not be loaded" under TCG only).
+  */
++/*
++ * A float32 that is a normal number or a zero as a floatx80: exactly what float32_to_floatx80 returns for it, which
++ * raises no exception for these. Denormals, infinities and NaNs: false, SoftFloat converts them. FLD m32 in the
++ * transform loops of Windows 98's 3DMark 2000 spent ~8 % of the vCPU thread in float32_to_floatx80 (rsvga
++ * 2026-12-12).
++ */
++static inline bool fx80_from_f32_exact(uint32_t v, floatx80 *out)
++{
++    uint32_t e = (v >> 23) & 0xff, f = v & 0x7fffff, sign = v >> 31;
++    if (!e && !f) {
++        *out = make_floatx80(sign << 15, 0);
++        return true;
++    }
++    if (!e || e == 0xff) {
++        return false;
++    }
++    *out = make_floatx80((sign << 15) | (e - 127 + 16383), (1ULL << 63) | ((uint64_t)f << 40));
++    return true;
++}
++
+ void helper_flds_FT0(CPUX86State *env, uint32_t val)
+ {
++    if (fx80_from_f32_exact(val, &FT0)) {
++        return;
++    }
+     FloatX80RoundPrec old = tmp_maximise_precision(&env->fp_status);
+     uint8_t old_flags = save_exception_flags(env);
+     union {
+@@ -293,6 +316,14 @@ void helper_fildl_FT0(CPUX86State *env, int32_t val)
+ 
+ void helper_flds_ST0(CPUX86State *env, uint32_t val)
+ {
++    floatx80 fast;
++    if (fx80_from_f32_exact(val, &fast)) {
++        int top = (env->fpstt - 1) & 7;
++        env->fpregs[top].d = fast;
++        env->fpstt = top;
++        env->fptags[top] = 0; /* validate stack entry */
++        return;
++    }
+     FloatX80RoundPrec old = tmp_maximise_precision(&env->fp_status);
+     uint8_t old_flags = save_exception_flags(env);
+     int new_fpstt;
+-- 
+2.54.0
+

@@ -1,0 +1,100 @@
+From 996b5676893d274f80a200ca1677770994d580a9 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 13:11:50 +0100
+Subject: [PATCH] i386/tcg: the MMX entry as two stores instead of a helper
+ call
+
+From VMvoodooW98 patch 0027, re-fitted (gen_enter_mmx before emit.c.inc; every gen_helper_enter_mmx in emit.c.inc and decode-new.c.inc). helper_enter_mmx only sets the x87 stack top to 0 and all tags valid; two TCG stores do the same. ~10 % of the vCPU thread in 3DMark 2000's MMX/3DNow! path under TCG.
+---
+ target/i386/tcg/decode-new.c.inc |  2 +-
+ target/i386/tcg/emit.c.inc       | 10 +++++-----
+ target/i386/tcg/translate.c      | 11 +++++++++++
+ 3 files changed, 17 insertions(+), 6 deletions(-)
+
+diff --git a/target/i386/tcg/decode-new.c.inc b/target/i386/tcg/decode-new.c.inc
+index ea03b18b9..88885f08b 100644
+--- a/target/i386/tcg/decode-new.c.inc
++++ b/target/i386/tcg/decode-new.c.inc
+@@ -2832,7 +2832,7 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
+ 
+     if (decode.e.special == X86_SPECIAL_MMX &&
+         !(s->prefix & (PREFIX_REPZ | PREFIX_REPNZ | PREFIX_DATA))) {
+-        gen_helper_enter_mmx(tcg_env);
++        gen_enter_mmx();
+     }
+ 
+     if (decode.e.special != X86_SPECIAL_NoLoadEA &&
+diff --git a/target/i386/tcg/emit.c.inc b/target/i386/tcg/emit.c.inc
+index af1cea92b..5b0ef39aa 100644
+--- a/target/i386/tcg/emit.c.inc
++++ b/target/i386/tcg/emit.c.inc
+@@ -529,7 +529,7 @@ static void gen_3dnow(DisasContext *s, X86DecodedInsn *decode)
+         return;
+     }
+ 
+-    gen_helper_enter_mmx(tcg_env);
++    gen_enter_mmx();
+     if (fn == FN_3DNOW_MOVE) {
+        tcg_gen_ld_i64(s->tmp1_i64, tcg_env, decode->op[1].offset);
+        tcg_gen_st_i64(s->tmp1_i64, tcg_env, decode->op[0].offset);
+@@ -1907,7 +1907,7 @@ static void gen_CRC32(DisasContext *s, X86DecodedInsn *decode)
+ 
+ static void gen_CVTPI2Px(DisasContext *s, X86DecodedInsn *decode)
+ {
+-    gen_helper_enter_mmx(tcg_env);
++    gen_enter_mmx();
+     if (s->prefix & PREFIX_DATA) {
+         gen_helper_cvtpi2pd(tcg_env, OP_PTR0, OP_PTR2);
+     } else {
+@@ -1917,7 +1917,7 @@ static void gen_CVTPI2Px(DisasContext *s, X86DecodedInsn *decode)
+ 
+ static void gen_CVTPx2PI(DisasContext *s, X86DecodedInsn *decode)
+ {
+-    gen_helper_enter_mmx(tcg_env);
++    gen_enter_mmx();
+     if (s->prefix & PREFIX_DATA) {
+         gen_helper_cvtpd2pi(tcg_env, OP_PTR0, OP_PTR2);
+     } else {
+@@ -1927,7 +1927,7 @@ static void gen_CVTPx2PI(DisasContext *s, X86DecodedInsn *decode)
+ 
+ static void gen_CVTTPx2PI(DisasContext *s, X86DecodedInsn *decode)
+ {
+-    gen_helper_enter_mmx(tcg_env);
++    gen_enter_mmx();
+     if (s->prefix & PREFIX_DATA) {
+         gen_helper_cvttpd2pi(tcg_env, OP_PTR0, OP_PTR2);
+     } else {
+@@ -2605,7 +2605,7 @@ static void gen_MOVQ(DisasContext *s, X86DecodedInsn *decode)
+ 
+ static void gen_MOVq_dq(DisasContext *s, X86DecodedInsn *decode)
+ {
+-    gen_helper_enter_mmx(tcg_env);
++    gen_enter_mmx();
+     /* Otherwise the same as any other movq.  */
+     return gen_MOVQ(s, decode);
+ }
+diff --git a/target/i386/tcg/translate.c b/target/i386/tcg/translate.c
+index 6c78b2132..c7cc48586 100644
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -2561,6 +2561,17 @@ static void gen_sty_env_A0(DisasContext *s, int offset, bool align)
+     tcg_gen_qemu_st_i128(t, s->tmp0, mem_index, mop);
+ }
+ 
++/*
++ * What helper_enter_mmx does - the x87 stack top to 0 and every tag valid - as two stores in the translated code: a
++ * helper call before each MMX instruction was ~10 % of the vCPU thread in Windows 98's 3DMark 2000 (3DNow! transform
++ * path) under TCG on an M4 (VMvoodooW98 patch 0027).
++ */
++static void gen_enter_mmx(void)
++{
++    tcg_gen_st_i32(tcg_constant_i32(0), tcg_env, offsetof(CPUX86State, fpstt));
++    tcg_gen_st_i64(tcg_constant_i64(0), tcg_env, offsetof(CPUX86State, fptags));
++}
++
+ #include "emit.c.inc"
+ 
+ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
+-- 
+2.54.0
+
