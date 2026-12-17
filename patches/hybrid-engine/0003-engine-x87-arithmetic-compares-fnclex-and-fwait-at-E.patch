@@ -1,0 +1,687 @@
+From 6e7d2dc8dbccc86e9458bf9b70198ea571656707 Mon Sep 17 00:00:00 2001
+From: startergo <startergo@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 20:20:38 +0100
+Subject: [PATCH] engine: x87 arithmetic, compares, fnclex and fwait at EL0;
+ census report
+
+emit_x87.c:
+- fadd/fmul/fsub/fsubr/fdiv/fdivr, register forms of D8/DC/DE and the m32,
+  m64, m32int and m16int forms, on the host FPU: operands exact in binary64,
+  the result's exact error (fnmsub/fmsub/two-sum) gives PE and C1; PC 53
+  direct, PC 24 through binary32 (operands of <= 24 bits), PC 64 exact
+  results only. RC nearest and FPCR RMode 0/FZ 0 required; FPSR saved and
+  restored. Tiny, huge, unordered and underflowed results take the monitor.
+- fcom/fcomp with the four memory types (fcmp, NZCV saved), fnclex, fwait.
+- fld and fst/fstp m32/m64 of a zero without the monitor.
+
+Tally.swift: the x87 monitor-entry census (VIM_HYBRID_HELPER_CENSUS=1) in the
+tally file.
+
+Tests/x86/t_x87_arith.c: 58 forms x 9 control words x MXCSR settings, one
+hash line per form and control word; equal to the build without these
+changes over 2,610,000 cases.
+
+3DMark2000 (Wine, Mavericks guest, vsync off): 2395 -> 6223.
+---
+ .../Sources/CEngine/emit_x87.c                | 400 +++++++++++++++++-
+ .../Sources/Engine/Tally.swift                |  19 +
+ .../HybridHypervisor/Tests/x86/t_x87_arith.c  | 156 +++++++
+ 3 files changed, 572 insertions(+), 3 deletions(-)
+ create mode 100644 Source/HybridHypervisor/Tests/x86/t_x87_arith.c
+
+diff --git a/Source/HybridHypervisor/Sources/CEngine/emit_x87.c b/Source/HybridHypervisor/Sources/CEngine/emit_x87.c
+index 9c8c0714..c532b613 100644
+--- a/Source/HybridHypervisor/Sources/CEngine/emit_x87.c
++++ b/Source/HybridHypervisor/Sources/CEngine/emit_x87.c
+@@ -45,7 +45,7 @@ static void call_monitor(const Insn *in) {
+ // whatever they hold.
+ static void load_inline(const Insn *in, bool raw80, int integer) {
+     int fraction = in->sub == 1 ? 23 : 52, exponent = in->sub == 1 ? 8 : 11;
+-    u32 *slow[6];
++    u32 *slow[6], *zero = NULL;
+     unsigned slows = raw80 || integer ? 4 : 6;
+     if (raw80)
+         mov_reg(0, S4, S1);
+@@ -84,7 +84,15 @@ static void load_inline(const Insn *in, bool raw80, int integer) {
+         x87_land(nonzero);
+     } else if (!raw80) {
+     ubfx(1, S4, S0, fraction, exponent);
+-    slow[4]=tr_cc; cbz(0, 0, S4, 0);
++    u32 *normal=tr_cc; cbz(1, 0, S4, 0);
++    // A zero widens to a zero, with no flag; a denormal (DE) is the monitor's.
++    ubfx(1, S5, S0, 0, fraction);
++    slow[4]=tr_cc; cbz(1, 1, S5, 0);
++    ubfx(1, S4, S0, fraction+exponent, 1);
++    lsl_imm(0, S4, S4, 15);
++    movimm(S0, 0);
++    zero=tr_cc; b_rel(0);
++    x87_land(normal);
+     movimm(S5, (1u<<exponent)-1);
+     logic_reg(0, 2, 0, S5, S5, S4);
+     slow[5]=tr_cc; cbz(0, 0, S5, 0);
+@@ -99,6 +107,8 @@ static void load_inline(const Insn *in, bool raw80, int integer) {
+     movimm(S5, 1ULL<<63);
+     logic_reg(1, 1, 0, S0, S0, S5);
+     }
++    if (zero)
++        x87_land(zero);
+     add_reg(1, 0, 0, S5, CTX, S2, 3);
+     ldst(0, 8, S0, (Addr){.base=S5,.imm=offsetof(EngineCtx, mm)});
+     add_reg(1, 0, 0, S5, CTX, S2, 1);
+@@ -154,8 +164,18 @@ static u32 *store_inline(const Insn *in, bool m80, bool pop) {
+     ldst(1, 8, S0, (Addr){.base=S5,.imm=offsetof(EngineCtx, mm)});
+     add_reg(1, 0, 0, S5, CTX, S2, 1);
+     ldst(1, 2, S4, (Addr){.base=S5,.imm=offsetof(EngineCtx, fp_exp)});
++    u32 *zero = NULL;
+     if (!m80) {
+-        slow[n++]=tr_cc; tbz(0, S0, 63, 0); // unnormal, denormal, zero, pseudo forms
++        // A zero, its exponent zero too, narrows to a zero of its sign with no flag.
++        u32 *nonzero=tr_cc; cbz(1, 1, S0, 0);
++        ubfx(0, S1, S4, 0, 15);
++        slow[n++]=tr_cc; cbz(1, 0, S1, 0);
++        ubfx(0, S1, S4, 15, 1);
++        lsl_imm(1, S0, S1, fraction+exponent);
++        movimm(S4, 0);
++        zero=tr_cc; b_rel(0);
++        x87_land(nonzero);
++        slow[n++]=tr_cc; tbz(0, S0, 63, 0); // unnormal, denormal, pseudo forms
+         // Exponent within the format's normal range, one short of the top so that rounding up cannot overflow,
+         // without touching NZCV (guest EFLAGS): for binary64, e-15361 below 2048 and below 2045.
+         ubfx(0, S5, S4, 0, 15);
+@@ -196,6 +216,7 @@ static u32 *store_inline(const Insn *in, bool m80, bool pop) {
+         ubfx(0, S5, S4, 15, 1);
+         bfi(1, S0, S5, fraction+exponent, 1);
+         mov_reg(0, S4, S1);
++        x87_land(zero);
+     }
+     movimm(S5, 1u<<25); // C1
+     logic_reg(0, 0, 1, S3, S3, S5);
+@@ -682,6 +703,360 @@ static void fldcw_inline(const Insn *in) {
+     x87_land(done);
+ }
+ 
++// ---- fadd, fmul, fsub, fsubr, fdiv and fdivr on the host FPU: the register forms of D8, DC and DE, and the m32, m64,
++// m32int and m16int forms. Both operands go to binary64, which holds each exactly when it is zero or a normal number of
++// at most 53 significant bits within 2^-767 to 2^767. The host result and its exact error (fnmsub or fmsub, or Knuth's
++// two-sum) give the value, PE, and C1 (rounded away from zero) as round_pack has them. PC 53 is the host's rounding;
++// PC 64, and the reserved PC that fcw_prec takes as 64, keep only an exact result; PC 24 rounds the binary64 result to
++// binary32, which is the correctly rounded result when both operands have at most 24 significant bits (53 >= 2 * 24 + 2,
++// Figueroa). RC must be nearest, and FPCR must round to nearest and not flush, as MXCSR's defaults leave it. A tiny,
++// out of range or unordered result, and every other case, is the monitor's. FPSR holds MXCSR's flags: it is saved
++// before the host operations and restored after them, before any branch. No flag-setting instruction: guest EFLAGS
++// live in NZCV.
++#ifndef X87_NO_ARITH_INLINE
++enum { VR = 24, VX = 25, VY = 26, VD = 27, VE = 28, VT = 29, VB = 31 }; // VR: the raw memory operand, for the monitor
++enum {
++    H_FADD = 0x1E602800u, H_FSUB = 0x1E603800u, H_FMUL = 0x1E600800u, H_FDIV = 0x1E601800u, H_FMSUB = 0x1F408000u,
++    H_FNMSUB = 0x1F608000u, H_FNEG = 0x1E614000u, H_FCVT_SD = 0x1E624000u, H_FCVT_DS = 0x1E22C000u,
++    H_FMOV_DX = 0x9E670000u, H_FMOV_XD = 0x9E660000u, H_FMOV_SW = 0x1E270000u, H_FMOV_WS = 0x1E260000u,
++    H_SCVTF_DW = 0x1E620000u, H_MRS_FPCR = 0xD53B4400u, H_MRS_FPSR = 0xD53B4420u, H_MSR_FPSR = 0xD51B4420u
++};
++static void fp2(u32 op, int d, int n, int m) { E(op | (u32)m << 16 | (u32)n << 5 | (u32)d); }
++static void fp3(u32 op, int d, int n, int m, int a) { E(op | (u32)m << 16 | (u32)a << 10 | (u32)n << 5 | (u32)d); }
++
++// The register in S0 (significand) and S4 (sign and exponent) as binary64 bits in S0. S1 and S5 scratch.
++static void to_double(u32 **slow, unsigned *n) {
++    u32 *nonzero = tr_cc; cbz(1, 1, S0, 0);
++    ubfx(0, S1, S4, 0, 15);
++    slow[(*n)++] = tr_cc; cbz(1, 0, S1, 0); // a significand of zero under a nonzero exponent
++    ubfx(0, S1, S4, 15, 1);
++    lsl_imm(1, S0, S1, 63);
++    u32 *done = tr_cc; b_rel(0);
++    x87_land(nonzero);
++    slow[(*n)++] = tr_cc; tbz(0, S0, 63, 0); // denormal, pseudo-denormal or unnormal
++    ubfx(1, S1, S0, 0, 11);
++    slow[(*n)++] = tr_cc; cbz(1, 1, S1, 0); // more than 53 significant bits
++    ubfx(0, S1, S4, 0, 15);
++    add_imm_sh(0, 1, 0, S1, S1, 3, 1);
++    add_imm(0, 1, 0, S1, S1, 3328); // e - (15360 + 256): binary64's exponent less 256
++    slow[(*n)++] = tr_cc; tbz(1, S1, 31, 0); // below 2^-767
++    add_imm(0, 0, 0, S5, S1, 4095 - 1534);
++    lsr_imm(0, S5, S5, 12);
++    slow[(*n)++] = tr_cc; cbz(1, 0, S5, 0); // 2^768 and up
++    add_imm(0, 0, 0, S1, S1, 256);
++    lsl_imm(1, S0, S0, 1);
++    lsr_imm(1, S0, S0, 12);
++    bfi(1, S0, S1, 52, 11);
++    ubfx(0, S1, S4, 15, 1);
++    bfi(1, S0, S1, 63, 1);
++    x87_land(done);
++}
++
++// ST(i), in use, as binary64 in v.
++static void st_double(int i, int v, u32 **slow, unsigned *n) {
++    st_index(S2, i);
++    slow[(*n)++] = tag_test(S2, false);
++    st_reg(1, S0, S4, S2, S5);
++    to_double(slow, n);
++    E(H_FMOV_DX | S0 << 5 | v);
++}
++
++// PE when the error in S2 is not zero, and C1 when it points the other way from the result in S0: rounded away.
++static void rounding_flags(void) {
++    lsl_imm(1, S1, S2, 1);
++    u32 *exact = tr_cc; cbz(0, 1, S1, 0);
++    movimm(S5, 1u << 21);
++    logic_reg(0, 1, 0, S3, S3, S5);
++    logic_reg(1, 2, 0, S1, S2, S0);
++    u32 *toward = tr_cc; tbz(0, S1, 63, 0);
++    movimm(S5, 1u << 25);
++    logic_reg(0, 1, 0, S3, S3, S5);
++    x87_land(exact);
++    x87_land(toward);
++}
++
++// The memory operand in S0, of the form in->sub gives, as binary64 in VY: an m32 zero or normal, an m64 zero or normal
++// within 2^-767 to 2^767, or an m32int or m16int. S1 and S5 scratch.
++static void mem_double(const Insn *in, u32 **slow, unsigned *pn) {
++    unsigned n = *pn;
++    switch (in->sub) {
++        case 0: { // m32: zero or normal
++            ubfx(0, S1, S0, 23, 8);
++            add_imm(0, 0, 0, S5, S1, 1);
++            slow[n++] = tr_cc; tbz(1, S5, 8, 0);
++            u32 *normal = tr_cc; cbz(1, 0, S1, 0);
++            ubfx(0, S5, S0, 0, 23);
++            slow[n++] = tr_cc; cbz(1, 0, S5, 0);
++            x87_land(normal);
++            fp2(H_FMOV_SW, VY, S0, 0);
++            fp2(H_FCVT_DS, VY, VY, 0);
++            break;
++        }
++        case 4: { // m64: zero, or normal within 2^-767 to 2^767
++            ubfx(1, S1, S0, 52, 11);
++            u32 *nonzero = tr_cc; cbz(1, 0, S1, 0);
++            ubfx(1, S5, S0, 0, 52);
++            slow[n++] = tr_cc; cbz(1, 1, S5, 0);
++            u32 *zero = tr_cc; b_rel(0);
++            x87_land(nonzero);
++            add_imm(0, 1, 0, S1, S1, 256);
++            slow[n++] = tr_cc; tbz(1, S1, 31, 0);
++            add_imm(0, 0, 0, S1, S1, 4095 - 1534);
++            lsr_imm(0, S1, S1, 12);
++            slow[n++] = tr_cc; cbz(1, 0, S1, 0);
++            x87_land(zero);
++            fp2(H_FMOV_DX, VY, S0, 0);
++            break;
++        }
++        case 2: // m32int
++            fp2(H_SCVTF_DW, VY, S0, 0);
++            break;
++        default: // m16int
++            sbfx(0, S1, S0, 0, 16);
++            fp2(H_SCVTF_DW, VY, S1, 0);
++            break;
++    }
++    *pn = n;
++}
++
++// x = ST(xi), y = ST(yi) or the memory operand (S0, of the form in->sub gives) when yi < 0; ST(dest) = x op y, kind as
++// arith's: 0 add, 1 mul, 4 sub, 5 subr, 6 div, 7 divr. Then a pop for DE.
++static u32 *arith_inline(const Insn *in, int kind, int xi, int yi, int dest, bool pop) {
++    bool mem = yi < 0;
++    u32 *slow[40];
++    if (mem)
++        E(H_FMOV_DX | S0 << 5 | VR);
++    unsigned n = modes(slow, false);
++    ldst(1, 2, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fcw)});
++    ubfx(0, S1, S1, 10, 2);
++    slow[n++] = tr_cc; cbz(1, 0, S1, 0); // RC not nearest
++    E(H_MRS_FPCR | S1);
++    ubfx(0, S1, S1, 22, 3);
++    slow[n++] = tr_cc; cbz(1, 0, S1, 0); // the host's RMode or FZ
++    if (mem) {
++        mem_double(in, slow, &n);
++        st_double(xi, VX, slow, &n);
++    } else {
++        st_double(xi, VX, slow, &n);
++        st_double(yi, VY, slow, &n);
++    }
++
++    // The host operations, between saving FPSR and putting it back: VD the result, VE its error, VT it as binary32.
++    E(H_MRS_FPSR | S5);
++    int a = VX, b = VY;
++    switch (kind) {
++        case 1:
++            fp2(H_FMUL, VD, VX, VY);
++            fp3(H_FNMSUB, VE, VX, VY, VD); // x * y - d, exactly
++            break;
++        case 6:
++        case 7:
++            if (kind == 7)
++                a = VY, b = VX;
++            fp2(H_FDIV, VD, a, b);
++            fp3(H_FMSUB, VE, VD, b, a); // a - d * b, exactly: its sign against b's is the error's
++            break;
++        default:
++            if (kind == 4)
++                fp2(H_FNEG, VY, VY, 0);
++            else if (kind == 5) {
++                fp2(H_FNEG, VX, VX, 0);
++                a = VY, b = VX;
++            }
++            fp2(H_FADD, VD, a, b); // two-sum
++            fp2(H_FSUB, VT, VD, a);
++            fp2(H_FSUB, VE, VD, VT);
++            fp2(H_FSUB, VE, a, VE);
++            fp2(H_FSUB, VT, b, VT);
++            fp2(H_FADD, VE, VE, VT);
++            break;
++    }
++    fp2(H_FCVT_SD, VT, VD, 0);
++    fp2(H_FCVT_DS, VB, VT, 0);
++    E(H_MSR_FPSR | S5);
++
++    fp2(H_FMOV_XD, S0, VD, 0);
++    fp2(H_FMOV_XD, S2, VE, 0);
++    if (kind >= 6) {
++        fp2(H_FMOV_XD, S4, b, 0);
++        lsr_imm(1, S4, S4, 63);
++        logic_sh(1, 2, 0, S2, S2, S4, 0, 63);
++    }
++    bfi(0, S3, XZR, 25, 1); // C1
++    ldst(1, 2, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fcw)});
++    ubfx(0, S1, S1, 8, 2);
++    u32 *low = tr_cc; tbz(0, S1, 1, 0);
++    u32 *double53 = tr_cc; tbz(0, S1, 0, 0);
++    u32 *exact = tr_cc; b_rel(0);
++    x87_land(low);
++    u32 *single = tr_cc; tbz(0, S1, 0, 0);
++    x87_land(exact); // PC 64 and the reserved PC: exact results only
++    lsl_imm(1, S1, S2, 1);
++    slow[n++] = tr_cc; cbz(1, 1, S1, 0);
++    x87_land(double53);
++    lsl_imm(1, S1, S0, 1);
++    u32 *nonzero = tr_cc; cbz(1, 1, S1, 0);
++    u32 *zero = tr_cc; b_rel(0);
++    x87_land(nonzero);
++    ubfx(1, S1, S0, 52, 11);
++    add_imm(0, 1, 0, S1, S1, 108);
++    slow[n++] = tr_cc; tbz(1, S1, 31, 0); // tiny: its error might not be exact
++    add_imm(0, 0, 0, S1, S1, 4095 - (2046 - 108));
++    lsr_imm(0, S1, S1, 12);
++    slow[n++] = tr_cc; cbz(1, 0, S1, 0); // infinite or NaN
++    rounding_flags();
++    ubfx(1, S4, S0, 52, 11);
++    add_imm_sh(0, 0, 0, S4, S4, 3, 1);
++    add_imm(0, 0, 0, S4, S4, 3072); // + 15360
++    ubfx(1, S1, S0, 63, 1);
++    bfi(0, S4, S1, 15, 1);
++    lsl_imm(1, S0, S0, 11);
++    movimm(S1, 1ULL << 63);
++    logic_reg(1, 1, 0, S0, S0, S1);
++    u32 *store = tr_cc; b_rel(0);
++
++    x87_land(single); // PC 24: operands of at most 24 significant bits
++    fp2(H_FMOV_XD, S1, VX, 0);
++    ubfx(1, S1, S1, 0, 29);
++    slow[n++] = tr_cc; cbz(1, 1, S1, 0);
++    fp2(H_FMOV_XD, S1, VY, 0);
++    ubfx(1, S1, S1, 0, 29);
++    slow[n++] = tr_cc; cbz(1, 1, S1, 0);
++    fp2(H_FMOV_WS, S4, VT, 0);
++    lsl_imm(0, S1, S4, 1);
++    u32 *zero24 = tr_cc; cbz(0, 0, S1, 0);
++    ubfx(0, S1, S4, 23, 8);
++    add_imm(0, 1, 0, S1, S1, 1);
++    slow[n++] = tr_cc; tbz(1, S1, 31, 0); // subnormal in binary32
++    add_imm(0, 0, 0, S1, S1, 4095 - 253);
++    lsr_imm(0, S1, S1, 12);
++    slow[n++] = tr_cc; cbz(1, 0, S1, 0); // infinite
++    fp2(H_FMOV_XD, S1, VB, 0);
++    logic_reg(1, 2, 0, S5, S1, S0);
++    u32 *same = tr_cc; cbz(0, 1, S5, 0);
++    // Rounded again: inexact, and away from zero when it grew.
++    ubfx(1, S5, S1, 0, 63);
++    ubfx(1, S2, S0, 0, 63);
++    add_reg(1, 1, 0, S2, S2, S5, 0);
++    movimm(S5, 1u << 21);
++    logic_reg(0, 1, 0, S3, S3, S5);
++    u32 *shrank = tr_cc; tbz(0, S2, 63, 0);
++    movimm(S5, 1u << 25);
++    logic_reg(0, 1, 0, S3, S3, S5);
++    u32 *flagged = tr_cc; b_rel(0);
++    x87_land(same);
++    rounding_flags();
++    x87_land(shrank);
++    x87_land(flagged);
++    ubfx(0, S1, S4, 23, 8);
++    add_imm_sh(0, 0, 0, S1, S1, 3, 1);
++    add_imm(0, 0, 0, S1, S1, 3968); // + 16256
++    ubfx(0, S5, S4, 31, 1);
++    bfi(0, S1, S5, 15, 1);
++    lsl_imm(1, S0, S4, 41);
++    lsr_imm(1, S0, S0, 1);
++    movimm(S5, 1ULL << 63);
++    logic_reg(1, 1, 0, S0, S0, S5);
++    mov_reg(0, S4, S1);
++    u32 *store24 = tr_cc; b_rel(0);
++
++    x87_land(zero);
++    x87_land(zero24); // zero: exact, or an underflow for the monitor
++    lsl_imm(1, S1, S0, 1);
++    slow[n++] = tr_cc; cbz(1, 1, S1, 0);
++    lsl_imm(1, S1, S2, 1);
++    slow[n++] = tr_cc; cbz(1, 1, S1, 0);
++    // A product or quotient is zero only from a zero operand (the dividend): otherwise it underflowed, and so did
++    // its error.
++    if (kind == 1) {
++        fp2(H_FMOV_XD, S1, VX, 0);
++        lsl_imm(1, S1, S1, 1);
++        u32 *factor = tr_cc; cbz(0, 1, S1, 0);
++        fp2(H_FMOV_XD, S1, VY, 0);
++        lsl_imm(1, S1, S1, 1);
++        slow[n++] = tr_cc; cbz(1, 1, S1, 0);
++        x87_land(factor);
++    } else if (kind >= 6) {
++        fp2(H_FMOV_XD, S1, a, 0);
++        lsl_imm(1, S1, S1, 1);
++        slow[n++] = tr_cc; cbz(1, 1, S1, 0);
++    }
++    ubfx(1, S4, S0, 63, 1);
++    lsl_imm(0, S4, S4, 15);
++    movimm(S0, 0);
++
++    x87_land(store);
++    x87_land(store24);
++    st_index(S2, dest);
++    st_reg(0, S0, S4, S2, S5);
++    if (pop) {
++        st_index(S2, 0);
++        st_pop();
++    }
++    u32 *done = finish(in, mem, true, slow, n);
++    if (mem)
++        fp2(H_FMOV_XD, S0, VR, 0); // the monitor reads the operand from S0
++    return done;
++}
++
++// fcom and fcomp with m32, m64, m32int or m16int: ST0, in use, against the operand, both exact in binary64 as above,
++// so neither is a NaN and fcmp raises nothing. C0 less, C3 equal, C2 and C1 clear, as set_cc and f_cmp give them.
++// fcmp's NZCV is the guest's EFLAGS: saved in S2 around it.
++static u32 *fcom_mem_inline(const Insn *in, bool pop) {
++    u32 *slow[24];
++    fp2(H_FMOV_DX, VR, S0, 0);
++    unsigned n = modes(slow, false);
++    mem_double(in, slow, &n);
++    st_double(0, VX, slow, &n);
++    mrs_nzcv(S2);
++    E(0x1E602000u | VY << 16 | VX << 5); // fcmp dX, dY
++    cset(S0, 4); // MI: less
++    cset(S4, 0); // EQ
++    msr_nzcv(S2);
++    movimm(S1, 0x45000000); // C0, C2, C3
++    logic_reg(0, 0, 1, S3, S3, S1);
++    logic_sh(0, 1, 0, S3, S3, S0, 0, 24);
++    logic_sh(0, 1, 0, S3, S3, S4, 0, 30);
++    bfi(0, S3, XZR, 25, 1);
++    if (pop) {
++        st_index(S2, 0);
++        st_pop();
++    }
++    u32 *done = finish(in, true, true, slow, n);
++    fp2(H_FMOV_XD, S0, VR, 0);
++    return done;
++}
++
++// fnclex: the exception flags, ES and B clear; only TS and EM stop it, and as a control instruction it keeps C1 and
++// the pointers.
++static u32 *fnclex_inline(void) {
++    u32 *slow[1];
++    modes(slow, true);
++    movimm(S5, 0x80FFu << 16);
++    logic_reg(0, 0, 1, S3, S3, S5);
++    ldst(0, 4, S3, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fp_top)});
++    u32 *done = tr_cc; b_rel(0);
++    x87_land(slow[0]);
++    return done;
++}
++
++// fwait: nothing, unless CR0.MP and TS are both set (#NM) or an exception is pending (ES), which are the monitor's.
++static u32 *fwait_inline(void) {
++    u32 *slow[2];
++    ldst(1, 8, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, cr0)});
++    movimm(S5, 0xA);
++    logic_reg(0, 0, 0, S1, S1, S5);
++    logic_reg(0, 2, 0, S1, S1, S5);
++    slow[0] = tr_cc; cbz(0, 0, S1, 0);
++    ldst(1, 4, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fp_top)});
++    slow[1] = tr_cc; tbz(1, S1, 23, 0);
++    u32 *done = tr_cc; b_rel(0);
++    x87_land(slow[0]);
++    x87_land(slow[1]);
++    return done;
++}
++#endif
++
+ void emit_x87(const Insn *in) {
+     if (in->rm_reg) {
+         u32 *done = NULL;
+@@ -702,6 +1077,19 @@ void emit_x87(const Insn *in) {
+             done = compare_inline(in, true, in->sub == 7);
+         else if ((in->sub == 0 && m >= 0xD0 && m < 0xE0) || (in->sub == 5 && m >= 0xE0 && m < 0xF0)) // fcom, fcomp, fucom, fucomp
+             done = compare_inline(in, false, m & 8);
++#ifndef X87_NO_ARITH_INLINE
++        else if ((in->sub == 0 || in->sub == 4 || in->sub == 6) && (m >> 3 & 7) != 2 && (m >> 3 & 7) != 3) {
++            int reg = m >> 3 & 7, rm = m & 7;
++            if (in->sub == 0) // ST0 = ST0 op ST(i)
++                done = arith_inline(in, reg, 0, rm, 0, false);
++            else // ST(i) = ST(i) op ST0, sub and div the other way round, popped for DE
++                done = arith_inline(in, reg >= 4 ? reg ^ 1 : reg, rm, 0, rm, in->sub == 6);
++        }
++        else if (in->sub == 3 && m == 0xE2) // fnclex
++            done = fnclex_inline();
++        else if (in->sub == 8) // fwait
++            done = fwait_inline();
++#endif
+         call_monitor(in);
+         if (done)
+             x87_land(done);
+@@ -777,6 +1165,12 @@ void emit_x87(const Insn *in) {
+         fast = fist_inline(in, 64, reg==1, true);
+     else if((in->sub==1 || in->sub==5) && reg==7) // fnstcw, fnstsw
+         fast = control_store_inline(in->sub==5);
++#ifndef X87_NO_ARITH_INLINE
++    else if(!(in->sub&1) && reg!=2 && reg!=3) // the arithmetic group with m32, m64, m32int and m16int
++        fast = arith_inline(in, reg, 0, -1, 0, false);
++    else if(!(in->sub&1)) // fcom, fcomp, ficom, ficomp with them
++        fast = fcom_mem_inline(in, reg==3);
++#endif
+     call_monitor(in);
+     if (fast)
+         *fast|=(u32)(tr_cc-fast)&0x3FFFFFFu;
+diff --git a/Source/HybridHypervisor/Sources/Engine/Tally.swift b/Source/HybridHypervisor/Sources/Engine/Tally.swift
+index 30e0fb50..4ce8d2e0 100644
+--- a/Source/HybridHypervisor/Sources/Engine/Tally.swift
++++ b/Source/HybridHypervisor/Sources/Engine/Tally.swift
+@@ -393,6 +393,25 @@ public final class Tally: @unchecked Sendable {
+             o += String(format: "%12d  ", site.count) + key + "  @\(hex(site.firstRIP)) \(hex(site.detail))\n"
+         }
+ 
++        if c.profile_x87_helpers != 0 {
++            // VIM_HYBRID_HELPER_CENSUS=1: monitor entries for x87 by encoding (x87_helper_profile.h's buckets)
++            o += "\n== x87 monitor entries (this vCPU): memory forms as D8+esc /reg, register forms as D8+esc modrm ==\n"
++            var counts = c.stat_x87_helpers
++            let rows: [(UInt64, String)] = withUnsafeBytes(of: &counts) { raw in
++                let v = raw.bindMemory(to: UInt64.self)
++                var r: [(UInt64, String)] = []
++                for i in 0..<577 where v[i] != 0 {
++                    let name: String
++                    if i == 576 { name = "fwait" }
++                    else if i < 64 { name = String(format: "%02X /%d (memory)", 0xD8 + i / 8, i % 8) }
++                    else { name = String(format: "%02X %02X", 0xD8 + (i - 64) / 64, 0xC0 + (i - 64) % 64) }
++                    r.append((v[i], name))
++                }
++                return r.sorted { $0.0 > $1.0 }
++            }
++            for (n, name) in rows { o += perSecond(n) + "  " + name + "\n" }
++            o += "unclassified " + perSecond(c.stat_x87_helpers_unclassified) + "\n"
++        }
+         o += "\n== page-table store rates, totals and per wall second since hand-off ==\n"
+         o += "page-table stores    " + perSecond(c.stat_pt_writes) + "\n"
+         o += "  frames found stale " + perSecond(c.stat_pt_stale) + "\n"
+diff --git a/Source/HybridHypervisor/Tests/x86/t_x87_arith.c b/Source/HybridHypervisor/Tests/x86/t_x87_arith.c
+new file mode 100644
+index 00000000..bcdd4fdc
+--- /dev/null
++++ b/Source/HybridHypervisor/Tests/x86/t_x87_arith.c
+@@ -0,0 +1,156 @@
++// The x87 arithmetic group, every register and memory form of add, mul, sub, subr, div and divr: random and edge
++// operands under each precision and rounding control, with C1 and PE set or clear beforehand, under three MXCSR
++// settings. One line per instruction and control word: a hash of the whole x87 state and MXCSR after each case.
++// Compared with Rosetta, and with the engine built without its inline x87 arithmetic.
++#include "flatlibc.h"
++
++typedef struct {
++    uint16_t cw, sw;
++    uint8_t tags, reserved;
++    uint16_t op;
++    uint64_t ip, dp;
++    uint32_t mxcsr, mask;
++    uint8_t regs[8][16], rest[352];
++} __attribute__((aligned(16))) Image;
++
++static uint64_t hash, rnd = 0x9e3779b97f4a7c15ULL;
++static void mix(uint64_t v) { hash = (hash ^ v) * 0x100000001b3ULL; hash ^= hash >> 31; }
++static uint64_t next(void) { rnd ^= rnd << 13; rnd ^= rnd >> 7; rnd ^= rnd << 17; return rnd; }
++
++// Each stub runs one instruction with the memory operand at (%rax), between the two images.
++#define STUB(name, bytes)                                                                                              \
++    static void name(Image *before, Image *after, const void *m) {                                                     \
++        __asm__ volatile("fxrstor64 (%0)\n .byte " bytes "\n fxsave64 (%1)\n fninit"                                  \
++                         : : "r"(before), "r"(after), "a"(m) : "memory", "cc");                                       \
++    }
++// The memory forms: modrm reg<<3 with (%rax).
++#define MEM(esc, tag) STUB(m##tag##0, #esc ",0x00") STUB(m##tag##1, #esc ",0x08") STUB(m##tag##4, #esc ",0x20")         \
++    STUB(m##tag##5, #esc ",0x28") STUB(m##tag##6, #esc ",0x30") STUB(m##tag##7, #esc ",0x38")
++#define REG(esc, tag) STUB(r##tag##0, #esc ",0xc1") STUB(r##tag##1, #esc ",0xc9") STUB(r##tag##4, #esc ",0xe1")          \
++    STUB(r##tag##5, #esc ",0xe9") STUB(r##tag##6, #esc ",0xf1") STUB(r##tag##7, #esc ",0xf9")
++MEM(0xd8, d8) MEM(0xdc, dc) MEM(0xda, da) MEM(0xde, de)
++REG(0xd8, d8) REG(0xdc, dc) REG(0xde, de)
++// fld, fst and fstp of m32 and m64.
++STUB(ld32, "0xd9,0x00") STUB(st32, "0xd9,0x10") STUB(stp32, "0xd9,0x18")
++STUB(ld64, "0xdd,0x00") STUB(st64, "0xdd,0x10") STUB(stp64, "0xdd,0x18")
++// fcom and fcomp of each memory type, fnclex, and fwait.
++STUB(c32, "0xd8,0x10") STUB(cp32, "0xd8,0x18") STUB(c64, "0xdc,0x10") STUB(cp64, "0xdc,0x18")
++STUB(ci32, "0xda,0x10") STUB(cip32, "0xda,0x18") STUB(ci16, "0xde,0x10") STUB(cip16, "0xde,0x18")
++STUB(clex, "0xdb,0xe2") STUB(fwt, "0x9b")
++typedef void (*Op)(Image *, Image *, const void *);
++static const struct { Op op; const char *name; int mem; } ops[] = {
++#define ROW6(p, tag, esc, kind) {p##tag##0, esc "/0", kind}, {p##tag##1, esc "/1", kind}, {p##tag##4, esc "/4", kind},         \
++    {p##tag##5, esc "/5", kind}, {p##tag##6, esc "/6", kind}, {p##tag##7, esc "/7", kind},
++    ROW6(m, d8, "D8 m", 32) ROW6(m, dc, "DC m", 64) ROW6(m, da, "DA m", 2) ROW6(m, de, "DE m", 1)
++    ROW6(r, d8, "D8 r", 0) ROW6(r, dc, "DC r", 0) ROW6(r, de, "DE r", 0)
++    {ld32, "D9 m/0", 32}, {st32, "D9 m/2", 0}, {stp32, "D9 m/3", 0},
++    {ld64, "DD m/0", 64}, {st64, "DD m/2", 0}, {stp64, "DD m/3", 0},
++    {c32, "D8 m/2", 32}, {cp32, "D8 m/3", 32}, {c64, "DC m/2", 64}, {cp64, "DC m/3", 64},
++    {ci32, "DA m/2", 2}, {cip32, "DA m/3", 2}, {ci16, "DE m/2", 1}, {cip16, "DE m/3", 1},
++    {clex, "DB E2", 0}, {fwt, "fwait", 0},
++};
++
++// An 80-bit value of one of several kinds.
++static void gen80(int kind, uint64_t *sig, uint16_t *se) {
++    static const int edges[] = {-1023, -1022, -1021, -916, -915, -914, -768, -767, -766, -149, -127, -126, -125,
++                                125, 126, 127, 128, 765, 766, 767, 768, 1022, 1023, 1024, 16000, -16000};
++    uint64_t r = next();
++    uint16_t s = (uint16_t)(r >> 63 << 15);
++    switch (kind) {
++        case 0: *sig = 1ULL << 63 | (r & 0x7FFFFFULL << 40); *se = s | (uint16_t)(16383 + (int)(next() % 61) - 30); return;
++        case 1: *sig = 1ULL << 63 | (r & 0xFFFFFFFFFFFFFULL << 11); *se = s | (uint16_t)(16383 + (int)(next() % 121) - 60); return;
++        case 2: *sig = 1ULL << 63 | next(); *se = s | (uint16_t)(16383 + (int)(next() % 41) - 20); return;
++        case 3: *sig = 0; *se = s; return;
++        case 4: *sig = 1ULL << 63 | (r & 0x7FFFFFULL << 40); *se = s | (uint16_t)(16383 + edges[next() % 26]); return;
++        case 5: {
++            static const uint64_t sigs[] = {1, 0x4000000000000000ULL, 0x8000000000000000ULL, 0xC000000000000000ULL,
++                                            0x8000000000000001ULL, 0x8000000000000000ULL};
++            static const uint16_t exps[] = {0, 0x3FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0};
++            unsigned k = (unsigned)(next() % 6);
++            *sig = sigs[k]; *se = s | exps[k]; return;
++        }
++        default: { // a small integer
++            int64_t v = (int64_t)(next() % 201) - 100;
++            if (!v) { *sig = 0; *se = s; return; }
++            uint64_t m = v < 0 ? (uint64_t)-v : (uint64_t)v;
++            int n = __builtin_clzll(m);
++            *sig = m << n; *se = (uint16_t)((v < 0) << 15 | (16383 + 63 - n)); return;
++        }
++    }
++}
++
++// The memory operand: its raw bits for that form, sometimes ST0's own value so that subtraction cancels.
++static uint64_t genmem(int mem, uint64_t sig0, uint16_t se0) {
++    uint64_t r = next();
++    unsigned k = (unsigned)(next() % 8);
++    uint64_t sign = r >> 63;
++    int e0 = (se0 & 0x7FFF) - 16383;
++    if (mem == 32) {
++        static const unsigned fields[] = {0, 1, 2, 126, 127, 128, 253, 254, 255};
++        if (k == 0 && sig0 >> 63 && !(sig0 << 1 << 23) && e0 > -127 && e0 < 128)
++            return (uint64_t)(se0 >> 15) << 31 | (uint64_t)(e0 + 127) << 23 | (sig0 << 1 >> 41);
++        if (k == 1) return sign << 31;
++        if (k == 2) return sign << 31 | fields[next() % 9] << 23 | (next() & 0x7FFFFF);
++        return sign << 31 | (uint64_t)(127 + (int)(next() % 61) - 30) << 23 | (r & 0x7FFFFF);
++    }
++    if (mem == 64) {
++        static const unsigned fields[] = {0, 1, 2, 255, 256, 257, 1789, 1790, 1791, 1023, 2045, 2046, 2047};
++        if (k == 0 && sig0 >> 63 && !(sig0 << 1 << 52) && e0 > -1023 && e0 < 1024)
++            return (uint64_t)(se0 >> 15) << 63 | (uint64_t)(e0 + 1023) << 52 | (sig0 << 1 >> 12);
++        if (k == 1) return sign << 63;
++        if (k == 2) return sign << 63 | (uint64_t)fields[next() % 13] << 52 | (next() & 0xFFFFFFFFFFFFFULL);
++        if (k == 3) return sign << 63 | (uint64_t)(1023 + (int)(next() % 61) - 30) << 52 | (r & 0xFFFFFE0000000ULL);
++        return sign << 63 | (uint64_t)(1023 + (int)(next() % 61) - 30) << 52 | (r & 0xFFFFFFFFFFFFFULL);
++    }
++    if (k == 0) return 0;
++    if (k == 1) return mem == 2 ? 0x80000000u : 0x8000u;
++    if (k < 5) return (uint64_t)((int64_t)(next() % 201) - 100);
++    return r;
++}
++
++static void set_reg(Image *im, int i, uint64_t sig, uint16_t se) { memcpy(im->regs[i], &sig, 8); memcpy(im->regs[i] + 8, &se, 2); }
++
++int flat_main(unsigned long a0, unsigned long a1) {
++    (void)a1;
++    unsigned pairs = a0 ? (unsigned)a0 : 400;
++    static const uint16_t cws[] = {0x07F, 0x27F, 0x37F, 0x17F, 0x47F, 0x87F, 0xC7F, 0x67F, 0x2BF};
++    static const uint32_t mxcsrs[] = {0x1F80, 0x9FC0, 0x3F80};
++    unsigned long total = 0;
++    for (unsigned o = 0; o < sizeof ops / sizeof ops[0]; o++)
++        for (unsigned c = 0; c < sizeof cws / sizeof cws[0]; c++) {
++            hash = 0xcbf29ce484222325ULL;
++            for (unsigned p = 0; p < pairs; p++) {
++                Image before = {0}, after = {0};
++                uint64_t s0, s1, s2;
++                uint16_t e0, e1, e2;
++                int k0 = (int)(next() % 7), k1 = (int)(next() % 8);
++                gen80(k0, &s0, &e0);
++                if (k1 == 7) { s1 = s0; e1 = e0 ^ (uint16_t)((next() & 1) << 15); } else gen80(k1, &s1, &e1);
++                gen80((int)(next() % 7), &s2, &e2);
++                unsigned top = (unsigned)(next() % 8);
++                before.cw = cws[c];
++                before.sw = (uint16_t)(top << 11 | ((p & 1) ? 0x0220 : 0) | ((p & 2) ? 0x4100 : 0) | ((p & 4) ? 0x003D : 0));
++                before.tags = (uint8_t)(1u << top | 1u << ((top + 1) & 7) | 1u << ((top + 2) & 7));
++                before.mxcsr = mxcsrs[p % 3];
++                set_reg(&before, 0, s0, e0);
++                set_reg(&before, 1, s1, e1);
++                set_reg(&before, 2, s2, e2);
++                uint64_t m = ops[o].mem ? genmem(ops[o].mem, s0, e0) : 0;
++                uint64_t m_in = m;
++                ops[o].op(&before, &after, &m);
++                if (a1 == o + 1) { // a1 = 1 + op index: every case, inputs and outputs
++                    uint64_t r0[2], r1[2], r2[2], r7[2];
++                    memcpy(r0, after.regs[0], 16); memcpy(r1, after.regs[1], 16); memcpy(r2, after.regs[2], 16); memcpy(r7, after.regs[7], 16);
++                    printf("%03x %u st0=%04x:%016llx st1=%04x:%016llx m=%llx mx=%x | %04x:%016llx %04x:%016llx %04x:%016llx sw=%04x tags=%02x mx=%x st7=%04x:%016llx\n",
++                        cws[c], p, e0, s0, e1, s1, m_in, before.mxcsr, (unsigned)(r0[1] & 0xFFFF), r0[0], (unsigned)(r1[1] & 0xFFFF), r1[0],
++                        (unsigned)(r2[1] & 0xFFFF), r2[0], after.sw, after.tags, after.mxcsr, (unsigned)(r7[1] & 0xFFFF), r7[0]);
++                }
++                for (int i = 0; i < 8; i++) { uint64_t w[2]; memcpy(w, after.regs[i], 16); mix(w[0]); mix(w[1] & 0xFFFF); }
++                mix(after.cw); mix(after.sw); mix(after.tags); mix(after.mxcsr); mix(m);
++                total++;
++            }
++            printf("%s cw=%03x hash=%016llx\n", ops[o].name, cws[c], hash);
++        }
++    printf("cases %lu\n", total);
++    return 0;
++}
+-- 
+2.54.0
+
