@@ -1,0 +1,695 @@
+From 257e77087c46f3bbdbd435293559c5193ce764d6 Mon Sep 17 00:00:00 2001
+From: startergo <startergo@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:14:12 +0100
+Subject: [PATCH] engine: fpatan in the monitor (QEMU's helper_fpatan, ordinary
+ path)
+
+Monitor/x87_patan.h: QEMU 10.0's helper_fpatan for ST0 and ST1 finite,
+normal and nonzero with exponents less than 80 apart, ported to integer
+code with the SoftFloat-2a 128- and 192-bit helpers and the softfloat
+calls it makes (multiply, add and to-int32 under round to nearest, and
+roundAndPackFloatx80 at 64 bits). LGPL-2.1-or-later, as a derivative of
+QEMU's fpu_helper.c; the SoftFloat and BSD notices are kept.
+
+Monitor/x87.c: D9 F3 through that path, rounded by RC at 64 bits, PE set,
+C1 as rounding left it; everything else is TCG's as before (reason 21).
+x86_decode.c: fpatan is no longer stopped for TCG at translation.
+Engine.swift, engine_abi.h: FB_X87's label names the fsin, fcos and
+fpatan hand-offs.
+
+Tests/x86/t_x87_arith.c: a1 = 1001 prints fpatan inputs and results.
+Checked against helper_fpatan extracted from QEMU on QEMU's softfloat.c:
+2,000,000 direct cases and 200,000 through the engine, no difference.
+
+3DMark2001 SE Car Chase High Detail (Wine, Mavericks guest): 11.4 -> 12.5 fps.
+---
+ Source/HybridHypervisor/Monitor/x87.c         |  16 +
+ Source/HybridHypervisor/Monitor/x87_patan.h   | 506 ++++++++++++++++++
+ .../Sources/CEngine/include/engine_abi.h      |   2 +-
+ .../Sources/CEngine/x86_decode.c              |   5 +-
+ .../Sources/Engine/Engine.swift               |   4 +-
+ .../HybridHypervisor/Tests/x86/t_x87_arith.c  |  28 +-
+ 6 files changed, 553 insertions(+), 8 deletions(-)
+ create mode 100644 Source/HybridHypervisor/Monitor/x87_patan.h
+
+diff --git a/Source/HybridHypervisor/Monitor/x87.c b/Source/HybridHypervisor/Monitor/x87.c
+index 6c1a42ef..d5fe7782 100644
+--- a/Source/HybridHypervisor/Monitor/x87.c
++++ b/Source/HybridHypervisor/Monitor/x87.c
+@@ -3,6 +3,7 @@
+ // each response below is the SDM's masked one, and all state is in EngineCtx.
+ #include "x87_helper_profile.h"
+ #include "x87_trig.h"
++#include "x87_patan.h"
+ typedef unsigned __int128 u128;
+ typedef int32_t i32;
+ 
+@@ -1228,6 +1229,21 @@ static bool x87_one(void) {
+                     else if (adjust == 1 && (rc == 1 || rc == 3))
+                         k.m--;
+                     st_push(s, k);
++                } else if (m == 0xF3) { // fpatan: ST1 = arctan(ST1 / ST0), then a pop
++                    // QEMU's ordinary path, ported (x87_patan.h), so the value is TCG's; the rest stays with TCG. The
++                    // result is always inexact, rounded at 64 bits by RC: PC does not apply. C1 as rounding left it.
++                    F b1 = st_get(s, 1);
++                    bool rs, ix, up;
++                    i32 re;
++                    u64 r0, r1;
++                    pt_fx r;
++                    if (e0 || st_empty(s, 1) ||
++                        !x87_patan(f_sign(a), (i32)f_exp(a), a.m, f_sign(b1), (i32)f_exp(b1), b1.m, &rs, &re, &r0, &r1) ||
++                        !pt_normalize_round(rs, re, r0, r1, c->fcw >> 10 & 3, &r, &ix, &up))
++                        fp_cannot(rip, op, FB_X87, 21);
++                    st_set(s, 1, f_make(r.sign, (u32)r.exp, r.sig));
++                    xfl |= FE_P | (up ? FC1 : 0);
++                    pop = true;
+                 } else if (m == 0xF4) { // fxtract
+                     if (e0) {
+                         underflow();
+diff --git a/Source/HybridHypervisor/Monitor/x87_patan.h b/Source/HybridHypervisor/Monitor/x87_patan.h
+new file mode 100644
+index 00000000..20fc5b31
+--- /dev/null
++++ b/Source/HybridHypervisor/Monitor/x87_patan.h
+@@ -0,0 +1,506 @@
++// fpatan for the monitor: QEMU's helper_fpatan (target/i386/tcg/fpu_helper.c, QEMU 10.0), its ordinary path only,
++// so the monitor returns what TCG returned for these arguments. Integer only (the monitor is -mgeneral-regs-only);
++// included by x87.c, and depends on nothing else so that a host program can include it too: checked that way against
++// helper_fpatan itself, extracted from QEMU and run on QEMU's own softfloat.c.
++//
++// Taken: ST0 and ST1 both finite, normal and nonzero, with exponents less than 80 apart. Everything else (zeros,
++// infinities, NaNs, denormals, unsupported encodings, quotients past 2^80 either way) stays with TCG.
++//
++// Licensing. This file is a derivative work. helper_fpatan and its constants are from QEMU's fpu_helper.c,
++// Copyright (c) 2003 Fabrice Bellard and the QEMU contributors (the algorithm by Joseph Myers, 2020), licensed under
++// the GNU Lesser General Public License version 2.1 or later; this file is distributed under the same terms
++// (SPDX-License-Identifier: LGPL-2.1-or-later). The 128- and 192-bit helpers are from QEMU's
++// include/fpu/softfloat-macros.h, derived from the SoftFloat IEC/IEEE Floating-point Arithmetic Package, Release 2a,
++// written by John R. Hauser (International Computer Science Institute, Berkeley), "distributed as is, for free";
++// "This software may contain faults that will at times result in incorrect behavior. Use of this software is
++// restricted to persons and organizations who can and will take full responsibility for any and all losses, costs,
++// or other problems arising from its use." Derivative works are acceptable, even for commercial purposes, provided
++// they carry prominent notice that they are derivative and this notice; and under the BSD licence of Fabrice
++// Bellard's contributions (Copyright (c) 2006 Fabrice Bellard).
++#ifndef X87_PATAN_H
++#define X87_PATAN_H
++#include <stdbool.h>
++#include <stdint.h>
++
++typedef unsigned __int128 patan_u128;
++
++// ---- SoftFloat-2a helpers (softfloat-macros.h)
++
++static inline void pt_shift128RightJamming(uint64_t a0, uint64_t a1, int count, uint64_t *z0, uint64_t *z1) {
++    int neg = (-count) & 63;
++    if (count == 0) {
++        *z1 = a1;
++        *z0 = a0;
++    } else if (count < 64) {
++        *z1 = (a0 << neg) | (a1 >> count) | ((a1 << neg) != 0);
++        *z0 = a0 >> count;
++    } else {
++        if (count == 64)
++            *z1 = a0 | (a1 != 0);
++        else if (count < 128)
++            *z1 = (a0 >> (count & 63)) | (((a0 << neg) | a1) != 0);
++        else
++            *z1 = (a0 | a1) != 0;
++        *z0 = 0;
++    }
++}
++
++static inline void pt_shift128Right(uint64_t a0, uint64_t a1, int count, uint64_t *z0, uint64_t *z1) {
++    int neg = (-count) & 63;
++    if (count == 0) {
++        *z1 = a1;
++        *z0 = a0;
++    } else if (count < 64) {
++        *z1 = (a0 << neg) | (a1 >> count);
++        *z0 = a0 >> count;
++    } else {
++        *z1 = count < 128 ? a0 >> (count & 63) : 0;
++        *z0 = 0;
++    }
++}
++
++static inline void pt_shift128Left(uint64_t a0, uint64_t a1, int count, uint64_t *z0, uint64_t *z1) {
++    if (count < 64) {
++        *z1 = a1 << count;
++        *z0 = count == 0 ? a0 : (a0 << count) | (a1 >> (-count & 63));
++    } else {
++        *z1 = 0;
++        *z0 = a1 << (count - 64);
++    }
++}
++
++static inline void pt_add128(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1, uint64_t *z0, uint64_t *z1) {
++    uint64_t lo = a1 + b1;
++    *z0 = a0 + b0 + (lo < a1);
++    *z1 = lo;
++}
++
++static inline void pt_sub128(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1, uint64_t *z0, uint64_t *z1) {
++    *z0 = a0 - b0 - (a1 < b1);
++    *z1 = a1 - b1;
++}
++
++static inline void pt_add192(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t b0, uint64_t b1, uint64_t b2,
++                             uint64_t *z0, uint64_t *z1, uint64_t *z2) {
++    uint64_t s2 = a2 + b2, pt_k2 = s2 < a2;
++    uint64_t s1 = a1 + b1, pt_k1 = s1 < a1;
++    uint64_t t1 = s1 + pt_k2;
++    pt_k1 += t1 < s1;
++    *z0 = a0 + b0 + pt_k1;
++    *z1 = t1;
++    *z2 = s2;
++}
++
++static inline void pt_sub192(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t b0, uint64_t b1, uint64_t b2,
++                             uint64_t *z0, uint64_t *z1, uint64_t *z2) {
++    uint64_t d2 = a2 - b2, br2 = a2 < b2;
++    uint64_t d1 = a1 - b1, br1 = a1 < b1;
++    uint64_t t1 = d1 - br2;
++    br1 += d1 < br2;
++    *z0 = a0 - b0 - br1;
++    *z1 = t1;
++    *z2 = d2;
++}
++
++static inline void pt_mul64To128(uint64_t a, uint64_t b, uint64_t *z0, uint64_t *z1) {
++    patan_u128 p = (patan_u128)a * b;
++    *z0 = (uint64_t)(p >> 64);
++    *z1 = (uint64_t)p;
++}
++
++static inline void pt_mul128By64To192(uint64_t a0, uint64_t a1, uint64_t b, uint64_t *z0, uint64_t *z1, uint64_t *z2) {
++    uint64_t x0, x1, m1;
++    pt_mul64To128(a1, b, &m1, z2);
++    pt_mul64To128(a0, b, &x0, &x1);
++    pt_add128(x0, x1, 0, m1, z0, z1);
++}
++
++static inline void pt_mul128To256(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1, uint64_t *z0, uint64_t *z1,
++                                  uint64_t *z2, uint64_t *z3) {
++    uint64_t x0, x1, x2, m0, m1, m2, n1, n2;
++    pt_mul64To128(a1, b0, &m1, &m2);
++    pt_mul64To128(a0, b1, &n1, &n2);
++    pt_mul64To128(a1, b1, &x2, z3);
++    pt_mul64To128(a0, b0, &x0, &x1);
++    pt_add192(0, m1, m2, 0, n1, n2, &m0, &m1, &m2);
++    pt_add192(m0, m1, m2, x0, x1, x2, z0, z1, z2);
++}
++
++static inline uint64_t pt_estimateDiv128To64(uint64_t a0, uint64_t a1, uint64_t b) {
++    uint64_t b0, b1, rem0, rem1, term0, term1, z;
++    if (b <= a0)
++        return 0xFFFFFFFFFFFFFFFFULL;
++    b0 = b >> 32;
++    z = (b0 << 32 <= a0) ? 0xFFFFFFFF00000000ULL : (a0 / b0) << 32;
++    pt_mul64To128(b, z, &term0, &term1);
++    pt_sub128(a0, a1, term0, term1, &rem0, &rem1);
++    while ((int64_t)rem0 < 0) {
++        z -= 0x100000000ULL;
++        b1 = b << 32;
++        pt_add128(rem0, rem1, b0, b1, &rem0, &rem1);
++    }
++    rem0 = (rem0 << 32) | (rem1 >> 32);
++    z |= (b0 << 32 <= rem0) ? 0xFFFFFFFF : rem0 / b0;
++    return z;
++}
++
++// ---- floatx80 values in the normal range, as the softfloat calls in helper_fpatan see them
++
++typedef struct {
++    bool sign;
++    int32_t exp; // biased; 0 only for zero
++    uint64_t sig;
++} pt_fx;
++
++// roundAndPackFloatx80 at floatx80_precision_x for a result in the normal range (rc as the x87's RC: 0 nearest,
++// 1 down, 2 up, 3 toward zero). *inexact and *up report what the x87 shows as PE and C1. false when the result would
++// leave the normal range: the caller does not take it.
++static inline bool pt_round(bool sign, int32_t exp, uint64_t s0, uint64_t s1, int rc, pt_fx *r, bool *inexact, bool *up) {
++    bool nearest = rc == 0;
++    bool inc = rc == 0 ? (int64_t)s1 < 0 : rc == 3 ? false : rc == 2 ? (!sign && s1) : (sign && s1);
++    if ((uint32_t)(exp - 1) >= 0x7FFD)
++        return false;
++    *inexact = s1 != 0;
++    *up = false;
++    if (inc) {
++        uint64_t orig = s0;
++        ++s0;
++        if (s0 == 0) {
++            ++exp;
++            s0 = 0x8000000000000000ULL;
++            *up = true;
++            if (exp >= 0x7FFF)
++                return false;
++        } else {
++            if (!(s1 << 1) && nearest)
++                s0 &= ~1ULL; // a tie: to even, which may leave it where it was
++            *up = s0 != orig;
++        }
++    } else if (s0 == 0)
++        return false;
++    r->sign = sign;
++    r->exp = exp;
++    r->sig = s0;
++    return true;
++}
++
++static inline bool pt_normalize_round(bool sign, int32_t exp, uint64_t s0, uint64_t s1, int rc, pt_fx *r, bool *inexact,
++                                      bool *up) {
++    if (s0 == 0) {
++        s0 = s1;
++        s1 = 0;
++        exp -= 64;
++    }
++    if (s0 == 0)
++        return false;
++    int shift = __builtin_clzll(s0);
++    if (shift) {
++        s0 = (s0 << shift) | (s1 >> (64 - shift));
++        s1 <<= shift;
++    }
++    return pt_round(sign, exp - shift, s0, s1, rc, r, inexact, up);
++}
++
++// floatx80_mul and floatx80_add, round to nearest even at 64 bits, for nonzero normal operands and results: both
++// correctly rounded, so the same values as softfloat's.
++static inline bool pt_mul(pt_fx a, pt_fx b, pt_fx *r) {
++    uint64_t s0, s1;
++    bool x, u;
++    pt_mul64To128(a.sig, b.sig, &s0, &s1);
++    return pt_normalize_round(a.sign != b.sign, a.exp + b.exp - 0x3FFE, s0, s1, 0, r, &x, &u);
++}
++
++static inline bool pt_add(pt_fx a, pt_fx b, pt_fx *r) {
++    bool x, u;
++    if (a.exp < b.exp || (a.exp == b.exp && a.sig < b.sig)) {
++        pt_fx t = a;
++        a = b;
++        b = t;
++    }
++    uint64_t b0, b1;
++    pt_shift128RightJamming(b.sig, 0, a.exp - b.exp, &b0, &b1);
++    if (a.sign == b.sign) {
++        uint64_t s0, s1;
++        pt_add128(a.sig, 0, b0, b1, &s0, &s1);
++        if (s0 < a.sig) { // carry out of bit 127
++            pt_shift128RightJamming(s0, s1, 1, &s0, &s1);
++            s0 |= 0x8000000000000000ULL;
++            return pt_round(a.sign, a.exp + 1, s0, s1, 0, r, &x, &u);
++        }
++        return pt_round(a.sign, a.exp, s0, s1, 0, r, &x, &u);
++    }
++    uint64_t d0, d1;
++    pt_sub128(a.sig, 0, b0, b1, &d0, &d1);
++    return pt_normalize_round(a.sign, a.exp, d0, d1, 0, r, &x, &u);
++}
++
++// floatx80_to_int32 under round to nearest even, for 0 < x < 2^31.
++static inline int32_t pt_to_int32(pt_fx a) {
++    int shift = 0x3FFF + 63 - a.exp; // value = sig >> shift
++    if (shift >= 128)
++        return 0;
++    uint64_t ip, rem; // the integer part, and the fraction left-aligned
++    if (shift >= 64) {
++        ip = 0;
++        rem = shift == 64 ? a.sig : 0;
++        if (shift > 64)
++            return 0; // below one half
++    } else {
++        ip = shift ? a.sig >> shift : a.sig;
++        rem = shift ? a.sig << (64 - shift) : 0;
++    }
++    if (rem > 0x8000000000000000ULL || (rem == 0x8000000000000000ULL && (ip & 1)))
++        ip++;
++    return (int32_t)ip;
++}
++
++#define PT_FX(e, s) ((pt_fx){(e) >> 15 & 1, (e) & 0x7FFF, (s)})
++
++// ---- helper_fpatan's ordinary path
++
++// arctan(ST1/ST0), its sign, exponent and 128-bit significand before helper_fpatan's final
++// normalizeRoundAndPackFloatx80 (with the sticky bit it sets). ST0 = (s0, e0, m0), ST1 = (s1, e1, m1), exponents
++// biased. false: not an argument this file takes.
++static inline bool x87_patan(bool st0_sign, int32_t arg0_exp, uint64_t arg0_sig, bool st1_sign, int32_t arg1_exp,
++                             uint64_t arg1_sig, bool *rsign_out, int32_t *rexp_out, uint64_t *rsig0_out, uint64_t *rsig1_out) {
++    static const struct {
++        uint16_t he; uint64_t hs; uint16_t le; uint64_t ls;
++    } table[9] = {
++        {0, 0, 0, 0},
++        {0x3ffb, 0xfeadd4d5617b6e33ULL, 0xbfb9, 0xdda19d8305ddc420ULL},
++        {0x3ffc, 0xfadbafc96406eb15ULL, 0x3fbb, 0xdb8f3debef442fccULL},
++        {0x3ffd, 0xb7b0ca0f26f78474ULL, 0xbfbc, 0xeab9bdba460376faULL},
++        {0x3ffd, 0xed63382b0dda7b45ULL, 0x3fbc, 0xdfc88bd978751a06ULL},
++        {0x3ffe, 0x8f005d5ef7f59f9bULL, 0x3fbd, 0xb906bc2ccb886e90ULL},
++        {0x3ffe, 0xa4bc7d1934f70924ULL, 0x3fbb, 0xcd43f9522bed64f8ULL},
++        {0x3ffe, 0xb8053e2bc2319e74ULL, 0xbfbc, 0xd3496ab7bd6eef0cULL},
++        {0x3ffe, 0xc90fdaa22168c235ULL, 0xbfbc, 0xece675d1fc8f8cbcULL},
++    };
++    const int32_t pi_exp = 0x4000, pi_2_exp = 0x3fff;
++    const uint64_t pi_sig_high = 0xc90fdaa22168c234ULL, pi_sig_low = 0xc4c6628b80dc1cd1ULL;
++    const uint64_t pi_2_sig_high = 0xc90fdaa22168c234ULL, pi_2_sig_low = 0xc4c6628b80dc1cd1ULL;
++    const pt_fx pt_k0 = PT_FX(0x3fff, 0x8000000000000000ULL), pt_k1 = PT_FX(0xbffd, 0xaaaaaaaaaaaaaa43ULL),
++                pt_k2 = PT_FX(0x3ffc, 0xccccccccccbfe4f8ULL), pt_k3 = PT_FX(0xbffc, 0x92492491fbab2e66ULL),
++                pt_k4 = PT_FX(0x3ffb, 0xe38e372881ea1e0bULL), pt_k5 = PT_FX(0xbffb, 0xba2c0104bbdd0615ULL),
++                pt_k6 = PT_FX(0x3ffb, 0x9baf7ebf898b42efULL);
++
++    // Only the path with both finite, nonzero, normal and exponents not too far apart.
++    if (!(arg0_sig >> 63) || !(arg1_sig >> 63) || arg0_exp == 0 || arg1_exp == 0 || arg0_exp == 0x7FFF ||
++        arg1_exp == 0x7FFF)
++        return false;
++    if (arg0_exp - arg1_exp >= 80 || arg1_exp - arg0_exp >= 80)
++        return false;
++
++    bool rsign = st1_sign;
++    int32_t rexp;
++    uint64_t rsig0, rsig1;
++    int32_t adj_exp, num_exp, den_exp, xexp, yexp, n, texp, zexp, aexp, azexp, axexp;
++    bool adj_sub, ysign, zsign;
++    uint64_t adj_sig0, adj_sig1, num_sig, den_sig, xsig0, xsig1;
++    uint64_t msig0, msig1, msig2, remsig0, remsig1, remsig2;
++    uint64_t ysig0, ysig1, tsig, zsig0, zsig1, asig0, asig1;
++    uint64_t azsig0, azsig1, azsig2, azsig3, axsig0, axsig1;
++    pt_fx x8;
++    bool ix, up;
++
++    if (arg0_exp > arg1_exp || (arg0_exp == arg1_exp && arg0_sig >= arg1_sig)) {
++        num_exp = arg1_exp;
++        num_sig = arg1_sig;
++        den_exp = arg0_exp;
++        den_sig = arg0_sig;
++        if (st0_sign) {
++            adj_exp = pi_exp;
++            adj_sig0 = pi_sig_high;
++            adj_sig1 = pi_sig_low;
++            adj_sub = true;
++        } else {
++            adj_exp = 0;
++            adj_sig0 = 0;
++            adj_sig1 = 0;
++            adj_sub = false;
++        }
++    } else {
++        num_exp = arg0_exp;
++        num_sig = arg0_sig;
++        den_exp = arg1_exp;
++        den_sig = arg1_sig;
++        adj_exp = pi_2_exp;
++        adj_sig0 = pi_2_sig_high;
++        adj_sig1 = pi_2_sig_low;
++        adj_sub = !st0_sign;
++    }
++
++    xexp = num_exp - den_exp + 0x3ffe;
++    remsig0 = num_sig;
++    remsig1 = 0;
++    if (den_sig <= remsig0) {
++        pt_shift128Right(remsig0, remsig1, 1, &remsig0, &remsig1);
++        ++xexp;
++    }
++    xsig0 = pt_estimateDiv128To64(remsig0, remsig1, den_sig);
++    pt_mul64To128(den_sig, xsig0, &msig0, &msig1);
++    pt_sub128(remsig0, remsig1, msig0, msig1, &remsig0, &remsig1);
++    while ((int64_t)remsig0 < 0) {
++        --xsig0;
++        pt_add128(remsig0, remsig1, 0, den_sig, &remsig0, &remsig1);
++    }
++    xsig1 = pt_estimateDiv128To64(remsig1, 0, den_sig);
++
++    if (!pt_normalize_round(false, xexp + 3, xsig0, xsig1, 0, &x8, &ix, &up))
++        return false;
++    n = pt_to_int32(x8);
++    if (n == 0) {
++        ysign = false;
++        yexp = xexp;
++        ysig0 = xsig0;
++        ysig1 = xsig1;
++        texp = 0;
++        tsig = 0;
++    } else {
++        int shift = __builtin_clz((uint32_t)n) + 32;
++        texp = 0x403b - shift;
++        tsig = (uint64_t)n << shift;
++        if (texp == xexp) {
++            pt_sub128(xsig0, xsig1, tsig, 0, &ysig0, &ysig1);
++            if ((int64_t)ysig0 >= 0) {
++                ysign = false;
++                if (ysig0 == 0) {
++                    if (ysig1 == 0)
++                        yexp = 0;
++                    else {
++                        shift = __builtin_clzll(ysig1) + 64;
++                        yexp = xexp - shift;
++                        pt_shift128Left(ysig0, ysig1, shift, &ysig0, &ysig1);
++                    }
++                } else {
++                    shift = __builtin_clzll(ysig0);
++                    yexp = xexp - shift;
++                    pt_shift128Left(ysig0, ysig1, shift, &ysig0, &ysig1);
++                }
++            } else {
++                ysign = true;
++                pt_sub128(0, 0, ysig0, ysig1, &ysig0, &ysig1);
++                shift = ysig0 == 0 ? __builtin_clzll(ysig1) + 64 : __builtin_clzll(ysig0);
++                yexp = xexp - shift;
++                pt_shift128Left(ysig0, ysig1, shift, &ysig0, &ysig1);
++            }
++        } else {
++            uint64_t usig0, usig1;
++            pt_shift128RightJamming(xsig0, xsig1, texp - xexp, &usig0, &usig1);
++            ysign = true;
++            pt_sub128(tsig, 0, usig0, usig1, &ysig0, &ysig1);
++            shift = ysig0 == 0 ? __builtin_clzll(ysig1) + 64 : __builtin_clzll(ysig0);
++            yexp = texp - shift;
++            pt_shift128Left(ysig0, ysig1, shift, &ysig0, &ysig1);
++        }
++    }
++
++    zsign = ysign;
++    if (texp == 0 || yexp == 0) {
++        zexp = yexp;
++        zsig0 = ysig0;
++        zsig1 = ysig1;
++    } else {
++        int32_t dexp = texp + xexp - 0x3ffe;
++        uint64_t dsig0, dsig1, dsig2;
++        pt_mul128By64To192(xsig0, xsig1, tsig, &dsig0, &dsig1, &dsig2);
++        pt_shift128RightJamming(dsig0, dsig1, 0x3fff - dexp, &dsig0, &dsig1);
++        dsig0 |= 0x8000000000000000ULL;
++        zexp = yexp - 1;
++        remsig0 = ysig0;
++        remsig1 = ysig1;
++        remsig2 = 0;
++        if (dsig0 <= remsig0) {
++            pt_shift128Right(remsig0, remsig1, 1, &remsig0, &remsig1);
++            ++zexp;
++        }
++        zsig0 = pt_estimateDiv128To64(remsig0, remsig1, dsig0);
++        pt_mul128By64To192(dsig0, dsig1, zsig0, &msig0, &msig1, &msig2);
++        pt_sub192(remsig0, remsig1, remsig2, msig0, msig1, msig2, &remsig0, &remsig1, &remsig2);
++        while ((int64_t)remsig0 < 0) {
++            --zsig0;
++            pt_add192(remsig0, remsig1, remsig2, 0, dsig0, dsig1, &remsig0, &remsig1, &remsig2);
++        }
++        zsig1 = pt_estimateDiv128To64(remsig1, remsig2, dsig0);
++    }
++
++    if (zexp == 0) {
++        azexp = 0;
++        azsig0 = 0;
++        azsig1 = 0;
++    } else {
++        pt_fx z2, accum;
++        uint64_t z2sig0, z2sig1, z2sig2, z2sig3;
++        pt_mul128To256(zsig0, zsig1, zsig0, zsig1, &z2sig0, &z2sig1, &z2sig2, &z2sig3);
++        if (!pt_normalize_round(false, zexp + zexp - 0x3ffe, z2sig0, z2sig1, 0, &z2, &ix, &up))
++            return false;
++        if (!pt_mul(pt_k6, z2, &accum) || !pt_add(pt_k5, accum, &accum) || !pt_mul(accum, z2, &accum) ||
++            !pt_add(pt_k4, accum, &accum) || !pt_mul(accum, z2, &accum) || !pt_add(pt_k3, accum, &accum) ||
++            !pt_mul(accum, z2, &accum) || !pt_add(pt_k2, accum, &accum) || !pt_mul(accum, z2, &accum) ||
++            !pt_add(pt_k1, accum, &accum) || !pt_mul(accum, z2, &accum))
++            return false;
++        aexp = pt_k0.exp;
++        pt_shift128RightJamming(accum.sig, 0, aexp - accum.exp, &asig0, &asig1);
++        pt_sub128(pt_k0.sig, 0, asig0, asig1, &asig0, &asig1);
++        azexp = aexp + zexp - 0x3ffe;
++        pt_mul128To256(asig0, asig1, zsig0, zsig1, &azsig0, &azsig1, &azsig2, &azsig3);
++    }
++
++    if (texp == 0) {
++        axexp = azexp;
++        axsig0 = azsig0;
++        axsig1 = azsig1;
++    } else {
++        bool low_sign = table[n].le >> 15 & 1;
++        int32_t low_exp = table[n].le & 0x7FFF;
++        uint64_t low_sig0 = table[n].ls, low_sig1 = 0;
++        axexp = table[n].he & 0x7FFF;
++        axsig0 = table[n].hs;
++        axsig1 = 0;
++        pt_shift128RightJamming(low_sig0, low_sig1, axexp - low_exp, &low_sig0, &low_sig1);
++        if (low_sign)
++            pt_sub128(axsig0, axsig1, low_sig0, low_sig1, &axsig0, &axsig1);
++        else
++            pt_add128(axsig0, axsig1, low_sig0, low_sig1, &axsig0, &axsig1);
++        if (azexp >= axexp) {
++            pt_shift128RightJamming(axsig0, axsig1, azexp - axexp + 1, &axsig0, &axsig1);
++            axexp = azexp + 1;
++            pt_shift128RightJamming(azsig0, azsig1, 1, &azsig0, &azsig1);
++        } else {
++            pt_shift128RightJamming(axsig0, axsig1, 1, &axsig0, &axsig1);
++            pt_shift128RightJamming(azsig0, azsig1, axexp - azexp + 1, &azsig0, &azsig1);
++            ++axexp;
++        }
++        if (zsign)
++            pt_sub128(axsig0, axsig1, azsig0, azsig1, &axsig0, &axsig1);
++        else
++            pt_add128(axsig0, axsig1, azsig0, azsig1, &axsig0, &axsig1);
++    }
++
++    if (adj_exp == 0) {
++        rexp = axexp;
++        rsig0 = axsig0;
++        rsig1 = axsig1;
++    } else {
++        if (adj_exp >= axexp) {
++            pt_shift128RightJamming(axsig0, axsig1, adj_exp - axexp + 1, &axsig0, &axsig1);
++            rexp = adj_exp + 1;
++            pt_shift128RightJamming(adj_sig0, adj_sig1, 1, &adj_sig0, &adj_sig1);
++        } else {
++            pt_shift128RightJamming(axsig0, axsig1, 1, &axsig0, &axsig1);
++            pt_shift128RightJamming(adj_sig0, adj_sig1, axexp - adj_exp + 1, &adj_sig0, &adj_sig1);
++            rexp = axexp + 1;
++        }
++        if (adj_sub)
++            pt_sub128(adj_sig0, adj_sig1, axsig0, axsig1, &rsig0, &rsig1);
++        else
++            pt_add128(adj_sig0, adj_sig1, axsig0, axsig1, &rsig0, &rsig1);
++    }
++
++    *rsign_out = rsign;
++    *rexp_out = rexp;
++    *rsig0_out = rsig0;
++    *rsig1_out = rsig1 | 1; // the result is inexact
++    return true;
++}
++#endif
+diff --git a/Source/HybridHypervisor/Sources/CEngine/include/engine_abi.h b/Source/HybridHypervisor/Sources/CEngine/include/engine_abi.h
+index 38548d8a..322e2901 100644
+--- a/Source/HybridHypervisor/Sources/CEngine/include/engine_abi.h
++++ b/Source/HybridHypervisor/Sources/CEngine/include/engine_abi.h
+@@ -311,7 +311,7 @@ enum {
+     FB_CLTS, // only with LC_HVDBT_CLTS_TCG=1, to compare
+     FB_VMPORT, // the VMware backdoor port: its device model reads and writes the CPU's registers, which only TCG's CPU can show it
+     FB_CPUID_LEAF, // CPUID of EngineConfig.fallback_cpuid_leaf: the host's model of that leaf uses the CPU's registers and memory
+-    FB_X87, // an x87 operation with an exception unmasked or pending (only TCG raises #MF), or fsin/fcos of an argument the monitor leaves to TCG; a[3] its opcode
++    FB_X87, // an x87 operation with an exception unmasked or pending (only TCG raises #MF), or fsin/fcos/fpatan of an argument the monitor leaves to TCG; a[3] its opcode
+ };
+ 
+ // What the kernel model just did, for a person reading the tally: delivery, iret, syscall, sysret, CR3 writes, oldest overwritten. Hybrid only.
+diff --git a/Source/HybridHypervisor/Sources/CEngine/x86_decode.c b/Source/HybridHypervisor/Sources/CEngine/x86_decode.c
+index 6815c1d7..6d073edc 100644
+--- a/Source/HybridHypervisor/Sources/CEngine/x86_decode.c
++++ b/Source/HybridHypervisor/Sources/CEngine/x86_decode.c
+@@ -41,9 +41,9 @@ static const u8 *modrm16(Insn *in, int mod, int rm, const u8 *p) {
+ 
+ // x87 forms that stay on TCG, by name for the tally; NULL for the ones the monitor does. The rest of trigonometry and the
+ // logarithms, which TCG itself only approximates and nothing has shown to be hot, and the 287 leftovers and undocumented
+-// aliases, where only TCG knows what the CPU model does. fsin and fcos are the monitor's: Tiger's WindowServer calls fsin
++// aliases, where only TCG knows what the CPU model does. fsin, fcos and fpatan are the monitor's: Tiger's WindowServer calls fsin
+ // thousands of times a frame in its Lanczos window scaling (Dock magnification). The monitor still hands their unusual
+-// arguments to TCG.
++// arguments to TCG. fpatan: 3DMark2001's car physics calls it thousands of times a second.
+ static const char *x87_rare(int esc, u8 m) {
+     if (m < 0xC0)
+         return NULL;
+@@ -54,7 +54,6 @@ static const char *x87_rare(int esc, u8 m) {
+                 case 0xF0: return "x87: f2xm1";
+                 case 0xF1: return "x87: fyl2x";
+                 case 0xF2: return "x87: fptan";
+-                case 0xF3: return "x87: fpatan";
+                 case 0xF9: return "x87: fyl2xp1";
+                 case 0xFB: return "x87: fsincos";
+                 default: break;
+diff --git a/Source/HybridHypervisor/Sources/Engine/Engine.swift b/Source/HybridHypervisor/Sources/Engine/Engine.swift
+index 28561d38..7ab4b896 100644
+--- a/Source/HybridHypervisor/Sources/Engine/Engine.swift
++++ b/Source/HybridHypervisor/Sources/Engine/Engine.swift
+@@ -1055,7 +1055,7 @@ public final class Engine {
+                 3: "split locked access", 4: "mmio form: pair, atomic or SIMD to a device", 5: "split store on a page table",
+                 7: "16 or 32-bit iret", 8: "entering compatibility mode with a segment only TCG runs", 9: "TF set",
+                 10: "CR0 write: paging, protection or WP off", 11: "CR4 write: unsupported bit", 13: "segment load only TCG runs in compatibility mode",
+-                14: "unmasked SSE exceptions", 15: "split access across a device page", 18: "far transfer through a gate, to 16-bit code or with a 16-bit operand", 19: "stack or frame outside RAM", 16: "x87 with an exception unmasked or pending", 17: "x87 area on a device", 20: "fsin or fcos argument outside the monitor's range",
++                14: "unmasked SSE exceptions", 15: "split access across a device page", 18: "far transfer through a gate, to 16-bit code or with a 16-bit operand", 19: "stack or frame outside RAM", 16: "x87 with an exception unmasked or pending", 17: "x87 area on a device", 20: "fsin or fcos argument outside the monitor's range", 21: "fpatan argument outside the monitor's range",
+             ]
+             return names[a.2] ?? "unsupported case \(a.2)"
+         default:
+@@ -1063,7 +1063,7 @@ public final class Engine {
+             case Int(FB_UD): return "unknown opcode: #UD or a feature only TCG has"
+             case Int(FB_HLT): return "hlt"
+             case Int(FB_FX): return "fxsave, fxrstor: a device, a tracked frame, an unmasked MXCSR or no OSFXSR"
+-            case Int(FB_X87): return "x87 with an exception unmasked or pending"
++            case Int(FB_X87): return "x87 with an exception unmasked or pending, or an fsin, fcos or fpatan argument the monitor leaves to TCG"
+             case Int(FB_CR8): return "mov cr8: the TPR is in QEMU's APIC"
+             case Int(FB_RDMSR): return "rdmsr \(hex(a.3))"
+             case Int(FB_WRMSR): return "wrmsr \(hex(a.3))"
+diff --git a/Source/HybridHypervisor/Tests/x86/t_x87_arith.c b/Source/HybridHypervisor/Tests/x86/t_x87_arith.c
+index 1a5edcfb..e08a741d 100644
+--- a/Source/HybridHypervisor/Tests/x86/t_x87_arith.c
++++ b/Source/HybridHypervisor/Tests/x86/t_x87_arith.c
+@@ -38,7 +38,7 @@ STUB(c32, "0xd8,0x10") STUB(cp32, "0xd8,0x18") STUB(c64, "0xdc,0x10") STUB(cp64,
+ STUB(ci32, "0xda,0x10") STUB(cip32, "0xda,0x18") STUB(ci16, "0xde,0x10") STUB(cip16, "0xde,0x18")
+ STUB(clex, "0xdb,0xe2") STUB(fwt, "0x9b")
+ // fsqrt, fld1, fldz, fcompp.
+-STUB(fsn, "0xd9,0xfe") STUB(fcs, "0xd9,0xff") STUB(sqr, "0xd9,0xfa") STUB(one, "0xd9,0xe8") STUB(zer, "0xd9,0xee") STUB(cpp, "0xde,0xd9")
++STUB(fpt, "0xd9,0xf3") STUB(fsn, "0xd9,0xfe") STUB(fcs, "0xd9,0xff") STUB(sqr, "0xd9,0xfa") STUB(one, "0xd9,0xe8") STUB(zer, "0xd9,0xee") STUB(cpp, "0xde,0xd9")
+ typedef void (*Op)(Image *, Image *, const void *);
+ static const struct { Op op; const char *name; int mem; } ops[] = {
+ #define ROW6(p, tag, esc, kind) {p##tag##0, esc "/0", kind}, {p##tag##1, esc "/1", kind}, {p##tag##4, esc "/4", kind},         \
+@@ -115,7 +115,7 @@ static void set_reg(Image *im, int i, uint64_t sig, uint16_t se) { memcpy(im->re
+ 
+ int flat_main(unsigned long a0, unsigned long a1) {
+     (void)a1;
+-    unsigned pairs = a1 == 1000 ? 0 : a0 ? (unsigned)a0 : 400;
++    unsigned pairs = a1 >= 1000 ? 0 : a0 ? (unsigned)a0 : 400;
+     static const uint16_t cws[] = {0x07F, 0x27F, 0x37F, 0x17F, 0x47F, 0x87F, 0xC7F, 0x67F, 0x2BF};
+     static const uint32_t mxcsrs[] = {0x1F80, 0x9FC0, 0x3F80};
+     unsigned long total = 0;
+@@ -154,6 +154,30 @@ int flat_main(unsigned long a0, unsigned long a1) {
+             }
+             printf("%s cw=%03x hash=%016llx\n", ops[o].name, cws[c], hash);
+         }
++    if (a1 == 1001) { // fpatan of normal, nonzero operands with exponents less than 80 apart: inputs and results
++        static const uint16_t fcws[] = {0x37F, 0x77F, 0xB7F, 0xF7F, 0x27F, 0x07F};
++        for (unsigned long i = 0; i < a0; i++) {
++            Image before = {0}, after = {0};
++            uint64_t s0 = 1ULL << 63 | next(), s1 = 1ULL << 63 | next();
++            int e0 = 16383 + (int)(next() % 121) - 60;
++            int e1 = e0 + (int)(next() % 157) - 78;
++            if (i % 11 == 0) { s1 = s0; e1 = e0; }
++            uint16_t x0 = (uint16_t)((next() & 1) << 15 | e0), x1 = (uint16_t)((next() & 1) << 15 | e1);
++            unsigned top = (unsigned)(next() % 8);
++            before.cw = fcws[i % 6];
++            before.sw = (uint16_t)(top << 11 | ((i & 1) ? 0x0200 : 0));
++            before.tags = (uint8_t)(1u << top | 1u << ((top + 1) & 7));
++            before.mxcsr = 0x1F80;
++            set_reg(&before, 0, s0, x0);
++            set_reg(&before, 1, s1, x1);
++            fpt(&before, &after, 0);
++            uint64_t w[2];
++            memcpy(w, after.regs[0], 16);
++            printf("fpatan %03x %04x:%016llx %04x:%016llx -> %04x:%016llx sw=%04x tags=%02x\n", before.cw, x0, s0, x1, s1,
++                   (unsigned)(w[1] & 0xFFFF), w[0], after.sw, after.tags);
++        }
++        return 0;
++    }
+     if (a1 == 1000) { // fsin and fcos of +-0 only (the other arguments leave the monitor), every control word
+         for (unsigned c = 0; c < sizeof cws / sizeof cws[0]; c++)
+             for (int op = 0; op < 2; op++)
+-- 
+2.54.0
+
