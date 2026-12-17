@@ -429,7 +429,8 @@ split because a secret holds at most 48 KB); the build stops if they are missing
 
 GPL-2.0-or-later, as QEMU: see [LICENSE](LICENSE). The firmware is edk2/OpenCorePkg code (BSD). The hybrid x86 engine
 is MIT (its notice ships in the app as `HybridHypervisor-LICENSE.txt`) and is not part of this repository (it is cloned
-at build time). The HD 5870 PC video BIOS in patch 0051 is
+at build time); its file `Monitor/x87_patan.h`, added by patches/hybrid-engine/0006 and derived from QEMU's
+`fpu_helper.c`, is LGPL-2.1-or-later (shipped as `HybridHypervisor-x87_patan-LGPL-2.1.txt`). The HD 5870 PC video BIOS in patch 0051 is
 AMD's. The HD 5870 Mac Edition video BIOS that release builds bundle is AMD's and Apple's (its EFI driver); it is not
 part of this repository. The app icon is made from a photograph of snow leopard cubs. Mac OS X, OS X and macOS are
 trademarks of Apple Inc.; VMqemu3d is not affiliated with Apple or AMD.

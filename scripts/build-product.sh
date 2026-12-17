@@ -72,6 +72,8 @@ if [ -f "$X86" ] && nm "$X86" 2>/dev/null | grep -q ' _engine_create$'; then
     plutil -replace VMqemu3dHybridEngine -bool YES "$APP/Contents/Info.plist"
     # the engine is MIT: its notice travels with the binary
     [ -f src/hybrid-hypervisor/LICENSE ] && cp src/hybrid-hypervisor/LICENSE "$APP/Contents/Resources/HybridHypervisor-LICENSE.txt"
+    # except Monitor/x87_patan.h (patch 0006), derived from QEMU's fpu_helper.c: LGPL-2.1-or-later
+    [ -f src/qemu-10.0.12-utm/COPYING.LIB ] && cp src/qemu-10.0.12-utm/COPYING.LIB "$APP/Contents/Resources/HybridHypervisor-x87_patan-LGPL-2.1.txt"
     echo "build-product: qemu-system-x86_64 carries the hybrid engine: signed with com.apple.security.hypervisor"
 fi
 codesign --force --sign - "$APP"
