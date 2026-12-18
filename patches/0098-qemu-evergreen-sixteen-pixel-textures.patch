@@ -1,0 +1,250 @@
+From a1f9d98907200df008d82fc81799031bef0c76f5 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 15:37:37 +0100
+Subject: [PATCH] ati-evergreen: pixel shaders with up to 16 textures
+
+EGX_MAX_TEX is 16 for the pixel stage (Metal allows 16 samplers a stage); vertex / GS / HS slots keep 8
+(EGX_MAX_VTEX: the host keys their kinds in 5 bits x 12). The EG_BCn defaults cover max(ntex, 8) slots, so
+programs that fit 8 give the same MSL as before. The logic-op locals s8 / d8 become ls8 / ld8 (slot 8's sampler is
+s8). ati-evergreen-metal.m keys each pixel slot's form as a nibble of imask (nine forms, 16 slots; the old bit
+groups overlapped past slot 7), the integer render target its own library-key bit, and the EG_BCn / nobc loops run
+over ntex.
+
+Wine's Direct3D 9 terrain and rock lighting shaders in 3DMark06 (Firefly Forest) sample 9 and 10 textures, one
+of them a shadow-map compare; they were refused, leaving those surfaces black. Shader corpus: 0 of 1703
+combinations differ.
+---
+ hw/display/ati-evergreen-metal.m  | 66 ++++++++++++++++---------------
+ hw/display/ati-evergreen-shader.c | 21 +++++-----
+ hw/display/ati-evergreen-shader.h |  4 +-
+ 3 files changed, 48 insertions(+), 43 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 880312e44..ddea5266a 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -2112,24 +2112,26 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+     }
+     @autoreleasepool {
+         NSError *err = nil;
+-        /* integer render target / textures: the same translation compiled with integer types (EG_OUT, EG_TEXn) */
+-        uint64_t imask = egm_is_int(d->rt.fmt) ? 1 : 0;
++        /* integer render target / textures: the same translation compiled with integer types (EG_OUT, EG_TEXn).
++         * Each pixel slot's form, one of nine and a nibble each in the library and pipeline keys (16 slots x 4 bits:
++         * imask; it was a bit per flag, in groups that overlapped one another), decided in the order the EG_TEXn /
++         * EG_SMPn defines below take them — a library must not be shared between forms:
++         * 0 plain with mips, 1 integer, 2 cube with mips (or seamless), 3 cube, 4 3D (slots 0-2), 5 array with mips,
++         * 6 level-0 array, 7 compare (tcmp), 8 plain without mips */
++        enum { SF_PLAIN, SF_INT, SF_CUBEMIP, SF_CUBE, SF_VOL, SF_ARRMIP, SF_ARR, SF_CMP, SF_NOMIP };
++        const bool rt_int = egm_is_int(d->rt.fmt);
++        uint8_t sform[EGX_MAX_TEX] = { 0 };
++        uint64_t imask = 0;
+         for (int i = 0; i < d->ntex; i++) {
+-            imask |= egm_is_int(d->tex[i].fmt) ? 2u << i : 0;
+-            imask |= d->cube[i] ? 0x10000u << i : 0;    /* (cube maps: their own EG_SMPn, below) */
+-            imask |= d->cube[i] && (d->tex[i].nlev > 1 || ((d->cseam >> i) & 1)) ? 0x100000000ull << i : 0;   /* (a cube with its mip
+-                                      levels: a texturecube, its own EG_SMPn below — the library must not
+-                                      be shared with the same program sampling the cube at level 0 only) */
+-            imask |= d->tarr[i] && d->tex[i].nlev > 1 ? 0x200000000ull << i : 0;   /* (an array with its mip
+-                                      levels: a texture2d_array, its own EG_SMPn below — likewise) */
+-            imask |= d->tcmp[i] ? 0x1000000u << i : 0;  /* (SAMPLE_C slots: their own EG_SMCn, below) */
+-            imask |= d->tarr[i] && d->tex[i].nlev < 2 ? 0x2000000u << i : 0;  /* (a level-0 array: the stacked
+-                                      view, its own EG_SMPn / EG_SMCn, below) */
+-            imask |= d->tex[i].nlev < 2 && !(d->cube[i] || (i < 3 && d->vol[i]) || d->tarr[i] || d->tcmp[i])
+-                ? 0x4000000ull << i : 0;   /* (a plain 2D slot without a mip chain: egt_nm — the LOD
+-                                      lambda compiled out, its own EG_SMPn / EG_SMGn, below.  The
+-                                      int / cube / vol / array / compare slots keep their own forms,
+-                                      and their own imask bits, first) */
++            sform[i] = egm_is_int(d->tex[i].fmt) ? SF_INT
++                     : d->cube[i] && (d->tex[i].nlev > 1 || ((d->cseam >> i) & 1)) ? SF_CUBEMIP
++                     : d->cube[i] ? SF_CUBE
++                     : i < 3 && d->vol[i] ? SF_VOL
++                     : d->tarr[i] && d->tex[i].nlev > 1 ? SF_ARRMIP
++                     : d->tarr[i] ? SF_ARR
++                     : d->tcmp[i] ? SF_CMP
++                     : d->tex[i].nlev < 2 ? SF_NOMIP : SF_PLAIN;
++            imask |= (uint64_t)sform[i] << (4 * i);
+         }
+         uint64_t volk = 0;      /* 3D textures (slots 0-2): depth and Z / Y modes are compiled into EG_SMPn; 60 bits,
+                                  * 20 per slot ([16] y mirror once, [17] z mirror once, [18] y MIRRORED_REPEAT,
+@@ -2161,18 +2163,18 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         /* pixel texture slots whose flags (tx[2i+1].y: [11] sRGB decode, [2:0] / [5:3] / [8:6] wrap modes, 4+ the
+          * border-colour clamps) need neither step of egt_bc: compiled to the bare sample (EG_BCn) */
+         uint32_t nobc = 0;
+-        for (int i = 0; i < d->ntex && i < 8; i++) {
++        for (int i = 0; i < d->ntex; i++) {
+             uint32_t f;
+             memcpy(&f, &d->tx[2 * i + 1][1], 4);
+             if (!(f & 0x800u) && (f & 7u) < 4u && ((f >> 3) & 7u) < 4u && ((f >> 6) & 7u) < 4u) {
+                 nobc |= 1u << i;
+             }
+         }
+-        const uint64_t lkb[6] = { 2 | (uint64_t)nobc << 8, d->key, imask, volk, d->npmask, vkk };
+-        NSString *lk = kstr(lkb, ^{ return [NSString stringWithFormat:@"%llx/%llx/%llx/%x/%llx/bc%x", (unsigned long long)d->key,
++        const uint64_t lkb[6] = { 2 | (uint64_t)rt_int << 4 | (uint64_t)nobc << 8, d->key, imask, volk, d->npmask, vkk };
++        NSString *lk = kstr(lkb, ^{ return [NSString stringWithFormat:@"%llx/%llx/%llx/%x/%llx/bc%x/i%d", (unsigned long long)d->key,
+                                                                     (unsigned long long)imask,
+                                                                        (unsigned long long)volk, d->npmask,
+-                                                                       (unsigned long long)vkk, nobc]; });
++                                                                       (unsigned long long)vkk, nobc, rt_int]; });
+         id<MTLLibrary> lib = d->key ? [m->libs objectForKey:lk] : nil;
+         if (!lib) {
+             NSMutableString *src = [NSMutableString string];
+@@ -2193,7 +2195,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                                          : "egv_ld2u(t, x, y, l)";
+                 [src appendFormat:@"#define EG_VT%d %s\n#define EG_VLD%d(t, x, y, z, l) %s\n", i, ty, i, ld];
+             }
+-            for (int i = 0; i < 8; i++) {
++            for (int i = 0; i < d->ntex; i++) {
+                 if ((nobc >> i) & 1) {
+                     [src appendFormat:@"#define EG_BC%d(v, c, cz, d, bc, fl) (v)\n", i];
+                 }
+@@ -2203,16 +2205,16 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                     [src appendFormat:@"#define EG_NP%d , center_no_perspective\n", i];
+                 }
+             }
+-            if (imask & 1) {
++            if (rt_int) {
+                 [src appendString:@"#define EG_OUT uint4\n#define EG_RET(v) as_type<uint4>(v)\n"];
+             }
+             for (int i = 0; i < d->ntex; i++) {
+-                if (imask & (2u << i)) {
++                if (sform[i] == SF_INT) {
+                     [src appendFormat:@"#define EG_TEX%d texture2d<uint>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_u(t, c, d, %s)\n"
+                                       "#define EG_SMG%d(t, s, c, d, f, h, v) egt_u(t, c, d, %s)\n"
+                                       "#define EG_PLD%d(t, x, y, l) egp_ld2u(t, x, y, l)\n",
+                                       i, i, d->unnorm[i] ? "true" : "false", i, d->unnorm[i] ? "true" : "false", i];
+-                } else if (d->cube[i] && (imask & (0x100000000ull << i))) {
++                } else if (sform[i] == SF_CUBEMIP) {
+                     /* a cube with its mip levels: a texturecube (a face a slice, a level a guest level — the
+                      * measured layout, mip_view's cube branch) sampled through the DIRECTION reconstructed
+                      * from the driver's chart (egt_cubec*): Metal picks the face and takes the LOD from the
+@@ -2223,22 +2225,22 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                                       "#define EG_SMC%d(t, s, c, d, m, v, f, r) egt_cmp(egt_cubec##m(t, s, c, d, v, f).x, r, tx[%d])\n"
+                                       "#define EG_SMG%d(t, s, c, d, f, h, v) egt_gcubec(t, s, c, d, f, h, v)\n",
+                                       i, i, i, 2 * i + 1, i];
+-                } else if (d->cube[i]) {
++                } else if (sform[i] == SF_CUBE) {
+                     [src appendFormat:@"#define EG_TEX%d texture2d<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_cube##m(t, s, c, d, v, f)\n"
+                                       "#define EG_SMG%d(t, s, c, d, f, h, v) egt_cube0(t, s, c, d, 0.0f, f)\n",
+                                       i, i, i];
+-                } else if (i < 3 && d->vol[i]) {
++                } else if (sform[i] == SF_VOL) {
+                     [src appendFormat:@"#define EG_TEX%d texture2d<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_vol##m(t, s, c, d, v, f, %uu)\n"
+                                       "#define EG_SMG%d(t, s, c, d, f, h, v) egt_vol0(t, s, c, d, 0.0f, f, %uu)\n",
+                                       i, i, d->vol[i] & 0xfffff, i, d->vol[i] & 0xfffff];
+-                } else if (d->tarr[i] && (imask & (0x200000000ull << i))) {
++                } else if (sform[i] == SF_ARRMIP) {
+                     /* an array with its mip levels: a texture2d_array (slice = layer, level = the guest's
+                      * level, the level-major layer layout — mip_view); the layer count is bound rows /
+                      * pad8(declared height) of the tdim the stub kept (d.w = the stacked rows) */
+                     [src appendFormat:@"#define EG_TEX%d texture2d_array<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_amarr##m(t, s, c, d, v, f)\n#define EG_SMC%d(t, s, c, d, m, v, f, r) egt_cmp(egt_amarr##m(t, s, c, d, v, f).x, r, tx[%d])\n"
+                                       "#define EG_SMG%d(t, s, c, d, f, h, v) egt_gamarr0(t, s, c, d, f, h, v)\n",
+                                       i, i, i, 2 * i + 1, i];
+-                } else if (d->tarr[i]) {
++                } else if (sform[i] == SF_ARR) {
+                     /* a 1D/2D array texture: one 2D texture with its layers one under the other (egt_auv picks
+                      * the layer from the face argument — the coordinate's Z).  SAMPLE_C keeps its
+                      * after-the-sample compare (egt_cmp, the slot's tx flags): a multi-layer array is not a
+@@ -2246,10 +2248,10 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                     [src appendFormat:@"#define EG_TEX%d texture2d<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_arr##m(t, s, c, d, v, f)\n#define EG_SMC%d(t, s, c, d, m, v, f, r) egt_cmp(egt_arr##m(t, s, c, d, v, f).x, r, tx[%d])\n"
+                                       "#define EG_SMG%d(t, s, c, d, f, h, v) egt_arr0(t, s, c, d, 0.0f, f)\n",
+                                       i, i, i, 2 * i + 1, i];
+-                } else if (d->tcmp[i]) {
++                } else if (sform[i] == SF_CMP) {
+                     [src appendFormat:@"#define EG_TEX%d depth2d<float>\n#define EG_SMC%d(t, s, c, d, m, v, f, r) egt_d##m(t, s, c, v, r)\n"
+                                       "#define EG_SMGC%d(t, s, c, d, f, r, h, v) egt_gd0(t, s, c, r, h, v)\n", i, i, i];
+-                } else if (d->tex[i].nlev < 2) {
++                } else if (sform[i] == SF_NOMIP) {
+                     /* a plain 2D slot whose bound texture has no mip chain: every LOD form samples
+                      * level 0, so the slot compiles to egt_nm (the lambda of egt_f1 / egt_g0 gone —
+                      * the m / v / f / h / v call-site operands too).  The slot's own sampler keeps
+@@ -2374,7 +2376,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                            ((d->write_mask & 4) ? MTLColorWriteMaskBlue : 0) |
+                            ((d->write_mask & 8) ? MTLColorWriteMaskAlpha : 0);
+             /* CB_BLEND0_CONTROL (Mesa evergreend.h S_028780_*); a logic op replaces blending (GL) */
+-            if (!eg_mtl_blend(ca, 0, d->blend, d->rop != 0, (imask & 1) || d->rt.fmt == EGM_NONE, why, why_len)) {
++            if (!eg_mtl_blend(ca, 0, d->blend, d->rop != 0, rt_int || d->rt.fmt == EGM_NONE, why, why_len)) {
+                 return -1;
+             }
+             for (int i = 1; i < 8; i++) {      /* targets 1..7: their own CB_COLORn_INFO format, CB_BLENDn_CONTROL
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index b4fa373c2..ee5c86027 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -808,8 +808,8 @@ static int tex_slot(Ctx *c, int res, int samp, int unnorm, int cmp)
+             return i;
+         }
+     }
+-    if (c->bind->ntex == EGX_MAX_TEX) {
+-        fail(c, "more than %d texture/sampler pairs", EGX_MAX_TEX);
++    if (c->bind->ntex == (c->stage == 2 ? EGX_MAX_TEX : EGX_MAX_VTEX)) {
++        fail(c, "more than %d texture/sampler pairs", c->stage == 2 ? EGX_MAX_TEX : EGX_MAX_VTEX);
+         return 0;
+     }
+     c->bind->tex_res[c->bind->ntex] = res;
+@@ -2564,7 +2564,8 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         bp(&o, "#ifndef EG_NP%d\n#define EG_NP%d\n#endif\n", i, i);
+     }
+     /* each pixel texture slot's border / sRGB step: the full emulation unless the host specialised the slot */
+-    for (int i = 0; i < EGX_MAX_TEX; i++) {
++    for (int i = 0; i < (psb->ntex > 8 ? psb->ntex : 8); i++) {     /* (8 at least: the MSL of programs that fit
++                                                                     * 8 slots is what it was before 16) */
+         bp(&o, "#ifndef EG_BC%d\n#define EG_BC%d(v, c, cz, d, bc, fl) egt_bc(v, c, cz, d, bc, fl)\n#endif\n", i, i);
+     }
+     if (remap) {        /* VO is egvs's own result; VI is the fragment stage's input */
+@@ -3207,20 +3208,20 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+          * passed as 1 + nibble (md.rop): nibble 0 — ROP3 0x00, GL_CLEAR, result 0 — must not collide
+          * with this function's 0 = no logic op (the old md.rop - 1 pass made CLEAR draw the source:
+          * glean/logicOp's first failure, actual (45,226,252,53) = the source, expected 0). */
+-        uint32_t mint = rop - 1;
++        uint32_t mint = rop - 1;    /* (ls8 / ld8: a sampler of slot 8 is s8) */
+         char mts[96] = "uint4(0u)";
+         char t[72] = "";
+         if (mint & 1) {
+-            strcat(t, "(~s8 & ~d8)");
++            strcat(t, "(~ls8 & ~ld8)");
+         }
+         if (mint & 2) {
+-            strcat(t, t[0] ? "|(~s8 & d8)" : "(~s8 & d8)");
++            strcat(t, t[0] ? "|(~ls8 & ld8)" : "(~ls8 & ld8)");
+         }
+         if (mint & 4) {
+-            strcat(t, t[0] ? "|(s8 & ~d8)" : "(s8 & ~d8)");
++            strcat(t, t[0] ? "|(ls8 & ~ld8)" : "(ls8 & ~ld8)");
+         }
+         if (mint & 8) {
+-            strcat(t, t[0] ? "|(s8 & d8)" : "(s8 & d8)");
++            strcat(t, t[0] ? "|(ls8 & ld8)" : "(ls8 & ld8)");
+         }
+         if (t[0]) {
+             snprintf(mts, sizeof(mts), "%s", t);
+@@ -3235,8 +3236,8 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         }
+         bp(&o, "  {\n%s  }\n  (void)pv; (void)ps; (void)kc; (void)cf; (void)tsw; (void)par; (void)vb; (void)va; (void)tdim; (void)tx; (void)pred; (void)stk; (void)sp;%s\n"
+                "  EG_LINE_STIPPLE(in, va);\n  EG_ALPHA_TEST(color.w, at);\n"
+-               "  uint4 s8 = uint4(rint(saturate(tsw4(color, osw)) * 255.0f));\n"
+-               "  uint4 d8 = uint4(rint(saturate(eg_dst) * 255.0f));\n"
++               "  uint4 ls8 = uint4(rint(saturate(tsw4(color, osw)) * 255.0f));\n"
++               "  uint4 ld8 = uint4(rint(saturate(eg_dst) * 255.0f));\n"
+                "%s}\n",
+            pbody.s ? pbody.s : "", p_ar ? " (void)ar;" : "", fret);
+     } else {
+diff --git a/hw/display/ati-evergreen-shader.h b/hw/display/ati-evergreen-shader.h
+index e60502c79..e39a24db2 100644
+--- a/hw/display/ati-evergreen-shader.h
++++ b/hw/display/ati-evergreen-shader.h
+@@ -13,7 +13,9 @@
+ #include <stdint.h>
+ #include <stddef.h>
+ 
+-#define EGX_MAX_TEX     8
++#define EGX_MAX_TEX     16    /* pixel-shader texture/sampler slots (Metal: 16 samplers a stage); Wine's D3D9
++                                * terrain shaders in 3DMark06 sample 9 and 10 */
++#define EGX_MAX_VTEX    8     /* vertex / GS / HS slots: the host keys their kinds in 5 bits x 12 (vkk) */
+ #define EGX_MAX_KC      8
+ #define EGX_KC_SPAN_MAX 4352  /* constants per bank a VS / PS can reach: kcache ADDR [7:0] x 16 + mode 2's 32 = 4112,
+                                 * rounded up to the 256-constant step the host gathers in */
+-- 
+2.54.0
+

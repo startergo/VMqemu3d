@@ -175,3 +175,5 @@
 0096-qemu-evergreen-wide-constant-banks.patch
 # 0097 2026-12-18: QEMU b1d70f245: pixel-shader SAMPLE_C_L / SAMPLE_C_LZ (Wine D3D9 shadow-map lookups; 3DMark06) — applies after 0096
 0097-qemu-evergreen-sample-c-l-lz.patch
+# 0098 2026-12-18: QEMU a1f9d9890: pixel shaders with up to 16 textures (3DMark06 Firefly Forest terrain/rock) — applies after 0097
+0098-qemu-evergreen-sixteen-pixel-textures.patch
