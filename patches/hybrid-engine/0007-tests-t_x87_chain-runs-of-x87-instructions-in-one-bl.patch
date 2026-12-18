@@ -1,0 +1,246 @@
+From 0c132fd1e496161bae905fcc0bdd005ffc4d81d4 Mon Sep 17 00:00:00 2001
+From: startergo <startergo@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 05:26:58 +0100
+Subject: [PATCH] tests: t_x87_chain, runs of x87 instructions in one block
+
+Eleven runs (isInsideViewVolume's loop, m64, register forms with fxch/fld/fst, integer operands, compares, fucomi/fcomip,
+stack overflow and underflow, fdiv between, m80 and constants, the same register twice, register then memory) from random
+stacks under nine control words, state in and out through the 32-bit fxrstor/fxsave images so FIP, FCS, FDP, FDS and FOP
+are compared too. a1 = 1000 times the isInsideViewVolume loop.
+---
+ .../HybridHypervisor/Tests/x86/t_x87_chain.c  | 223 ++++++++++++++++++
+ 1 file changed, 223 insertions(+)
+ create mode 100644 Source/HybridHypervisor/Tests/x86/t_x87_chain.c
+
+diff --git a/Source/HybridHypervisor/Tests/x86/t_x87_chain.c b/Source/HybridHypervisor/Tests/x86/t_x87_chain.c
+new file mode 100644
+index 00000000..5ffaff66
+--- /dev/null
++++ b/Source/HybridHypervisor/Tests/x86/t_x87_chain.c
+@@ -0,0 +1,223 @@
++// Runs of x87 instructions in one block, where code generated for one instruction could come to rely on what the one
++// before checked or left: arithmetic, loads, stores, compares and stack moves back to back, from random stacks
++// (values of every kind, registers in use or empty, any TOP) under each precision and rounding control. The state goes
++// in and comes out through the 32-bit fxrstor and fxsave images, so FIP, FCS, FDP, FDS and FOP are compared too, and
++// they start out as garbage. One line per run and control word: a hash of the image, the memory operands, AX and the
++// flags. Compared between engine builds; a1 = 1000 times isInsideViewVolume's loop instead.
++#include "flatlibc.h"
++
++typedef struct {
++    uint16_t cw, sw;
++    uint8_t tags, reserved;
++    uint16_t op;
++    uint32_t ip;
++    uint16_t cs, r0;
++    uint32_t dp;
++    uint16_t ds, r1;
++    uint32_t mxcsr, mask;
++    uint8_t regs[8][16], rest[352];
++} __attribute__((aligned(16))) Image;
++
++static uint64_t hash, rnd = 0x9e3779b97f4a7c15ULL;
++static void mix(uint64_t v) { hash = (hash ^ v) * 0x100000001b3ULL; hash ^= hash >> 31; }
++static uint64_t next(void) { rnd ^= rnd << 13; rnd ^= rnd >> 7; rnd ^= rnd << 17; return rnd; }
++
++// Memory operands at (%rcx): slot i at 16*i. AX and the flags after the run go to slot 7.
++#define RUN(name, text)                                                                                                \
++    static void name(Image *before, Image *after, void *m) {                                                           \
++        __asm__ volatile("fxrstor (%0)\n" text "\n fxsave (%1)\n fninit\n pushfq\n popq %%rdx\n movw %%ax, 112(%2)\n"   \
++                         " movq %%rdx, 120(%2)"                                                                         \
++                         : : "r"(before), "r"(after), "c"(m) : "memory", "cc", "rax", "rdx");                          \
++    }
++
++// isInsideViewVolume's inner loop, as e2mfc.dll has it.
++RUN(r_view, "flds 8(%%rcx)\n fmuls 0(%%rcx)\n flds 16(%%rcx)\n fmuls 32(%%rcx)\n faddp %%st, %%st(1)\n flds 48(%%rcx)\n"
++            " fmuls 64(%%rcx)\n faddp %%st, %%st(1)\n flds 80(%%rcx)\n fmuls 0(%%rcx)\n flds 96(%%rcx)\n fmuls 16(%%rcx)\n"
++            " faddp %%st, %%st(1)\n flds 32(%%rcx)\n fmuls 48(%%rcx)\n faddp %%st, %%st(1)\n fsubrp %%st, %%st(1)\n"
++            " fcomps 64(%%rcx)\n fnstsw %%ax")
++// m64 arithmetic, compares and stores.
++RUN(r_m64, "fldl 0(%%rcx)\n fmull 16(%%rcx)\n faddl 32(%%rcx)\n fsubl 48(%%rcx)\n fsubrl 64(%%rcx)\n fcoml 80(%%rcx)\n"
++           " fstpl 96(%%rcx)\n fldl 16(%%rcx)\n faddl 0(%%rcx)\n fstl 0(%%rcx)\n fcompl 32(%%rcx)\n fnstsw %%ax")
++// Register forms with the stack moves between them.
++RUN(r_regs, "fld %%st(0)\n fmul %%st(1), %%st\n fadd %%st, %%st(2)\n fxch %%st(2)\n fchs\n fsub %%st(1), %%st\n"
++            " fsubr %%st, %%st(1)\n fst %%st(3)\n fmulp %%st, %%st(1)\n fld %%st(2)\n fsubrp %%st, %%st(1)\n fabs\n fsqrt\n"
++            " fadd %%st(0), %%st\n fstp %%st(1)\n faddp %%st, %%st(2)")
++// Integer operands.
++RUN(r_int, "fildl 0(%%rcx)\n fimull 16(%%rcx)\n fiaddl 32(%%rcx)\n fisubl 48(%%rcx)\n fisubrl 64(%%rcx)\n fistl 80(%%rcx)\n"
++           " filds 96(%%rcx)\n fimuls 0(%%rcx)\n faddp %%st, %%st(1)\n ficoml 32(%%rcx)\n fistpl 16(%%rcx)\n fistps 48(%%rcx)")
++// Compares, popping and not, and the stack left emptier.
++RUN(r_cmp, "flds 0(%%rcx)\n flds 16(%%rcx)\n fcom %%st(1)\n fcomp %%st(2)\n fucom %%st(1)\n fucomp %%st(3)\n fld %%st(0)\n"
++           " fcompp\n fcoms 32(%%rcx)\n fnstsw %%ax")
++RUN(r_cmpi, "flds 0(%%rcx)\n flds 16(%%rcx)\n fucomi %%st(1), %%st\n fcomip %%st(2), %%st\n fucomip %%st(1), %%st")
++// Pushes past a full stack and pops past an empty one.
++RUN(r_deep, "flds 0(%%rcx)\n flds 16(%%rcx)\n flds 32(%%rcx)\n flds 48(%%rcx)\n flds 64(%%rcx)\n flds 80(%%rcx)\n"
++            " flds 96(%%rcx)\n flds 0(%%rcx)\n flds 16(%%rcx)\n faddp %%st, %%st(1)\n faddp %%st, %%st(1)\n fmulp %%st, %%st(1)\n"
++            " fstps 32(%%rcx)\n fstps 48(%%rcx)\n fstps 64(%%rcx)\n fstps 80(%%rcx)\n fstps 96(%%rcx)\n fstps 0(%%rcx)\n"
++            " fstps 16(%%rcx)\n fadds 0(%%rcx)\n fstps 32(%%rcx)")
++// Division, which keeps no facts, between instructions that do.
++RUN(r_div, "flds 0(%%rcx)\n fdivs 16(%%rcx)\n fadds 32(%%rcx)\n fdivrp %%st, %%st(1)\n fmuls 48(%%rcx)\n fdivr %%st(1), %%st\n"
++           " faddp %%st, %%st(1)\n fdivl 64(%%rcx)\n fsubs 80(%%rcx)\n fstps 96(%%rcx)")
++// m80, the constants, and fst after a lean load.
++RUN(r_m80, "fldt 0(%%rcx)\n fmul %%st(0), %%st\n fld1\n faddp %%st, %%st(1)\n fldz\n fadd %%st(1), %%st\n fstpt 32(%%rcx)\n"
++           " flds 48(%%rcx)\n fsts 64(%%rcx)\n fstl 80(%%rcx)\n fstpt 96(%%rcx)\n fmuls 48(%%rcx)")
++// Values in the same register read and written by consecutive instructions.
++RUN(r_same, "flds 0(%%rcx)\n fmul %%st(0), %%st\n fadd %%st(0), %%st\n fsubr %%st(0), %%st\n flds 16(%%rcx)\n"
++            " fmulp %%st, %%st(1)\n fld %%st(0)\n fsubp %%st, %%st(1)\n fcoms 16(%%rcx)\n fcomps 0(%%rcx)\n fnstsw %%ax")
++
++// A memory operand right after register arithmetic, whose fast path leaves FDS as it found it.
++RUN(r_regmem, "fadd %%st(0), %%st\n fmuls 0(%%rcx)\n fmul %%st(1), %%st\n fcom %%st(1)\n fadds 16(%%rcx)\n fsubp %%st, %%st(1)\n"
++              " fcoms 32(%%rcx)\n fucomp %%st(1)\n fsubrs 48(%%rcx)\n fnstsw %%ax")
++
++typedef void (*Run)(Image *, Image *, void *);
++// Each slot's kind: s m32, d m64, i m32int, h m16int, t m80.
++static const struct { Run run; const char *name, *slots; } runs[] = {
++    {r_view, "view", "sssssss"}, {r_m64, "m64", "ddddddd"}, {r_regs, "regs", "sssssss"}, {r_int, "int", "iiiiiih"},
++    {r_cmp, "cmp", "sssssss"}, {r_cmpi, "cmpi", "sssssss"}, {r_deep, "deep", "sssssss"}, {r_div, "div", "sssssdss"},
++    {r_m80, "m80", "tstdddt"}, {r_same, "same", "sssssss"}, {r_regmem, "regmem", "sssssss"},
++};
++
++// An 80-bit value of one of several kinds; kinds 0 to 2 and 6 are normal.
++static void gen80(int kind, uint64_t *sig, uint16_t *se) {
++    static const int edges[] = {-16382, -16381, -16300, -149, -126, 125, 127, 1023, 16300, 16383};
++    uint64_t r = next();
++    uint16_t s = (uint16_t)(r >> 63 << 15);
++    switch (kind) {
++        case 0: *sig = 1ULL << 63 | (r & 0x7FFFFFULL << 40); *se = s | (uint16_t)(16383 + (int)(next() % 61) - 30); return;
++        case 1: *sig = 1ULL << 63 | (r & 0xFFFFFFFFFFFFFULL << 11); *se = s | (uint16_t)(16383 + (int)(next() % 121) - 60); return;
++        case 2: *sig = 1ULL << 63 | next(); *se = s | (uint16_t)(16383 + (int)(next() % 41) - 20); return;
++        case 3: *sig = 0; *se = s; return;
++        case 4: *sig = 1ULL << 63 | next(); *se = s | (uint16_t)(16383 + edges[next() % 10]); return;
++        case 5: {
++            static const uint64_t sigs[] = {1, 0x4000000000000000ULL, 0x8000000000000000ULL, 0xC000000000000000ULL,
++                                            0x8000000000000001ULL, 0x8000000000000000ULL};
++            static const uint16_t exps[] = {0, 0x3FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0};
++            unsigned k = (unsigned)(next() % 6);
++            *sig = sigs[k]; *se = s | exps[k]; return;
++        }
++        default: {
++            int64_t v = (int64_t)(next() % 201) - 100;
++            if (!v) { *sig = 0; *se = s; return; }
++            uint64_t m = v < 0 ? (uint64_t)-v : (uint64_t)v;
++            int n = __builtin_clzll(m);
++            *sig = m << n; *se = (uint16_t)((v < 0) << 15 | (16383 + 63 - n)); return;
++        }
++    }
++}
++
++static void genslot(char kind, uint8_t *slot) {
++    uint64_t r = next(), sign = r >> 63, v;
++    unsigned k = (unsigned)(next() % 10);
++    memset(slot, 0, 16);
++    switch (kind) {
++        case 's':
++            if (k == 0) v = sign << 31;
++            else if (k == 1) v = sign << 31 | (uint64_t)((const unsigned[]){0, 255, 1, 254}[next() % 4]) << 23 | (next() & 0x7FFFFF);
++            else v = sign << 31 | (uint64_t)(127 + (int)(next() % 41) - 20) << 23 | (r & 0x7FFFFF);
++            memcpy(slot, &v, 4);
++            return;
++        case 'd':
++            if (k == 0) v = sign << 63;
++            else if (k == 1) v = sign << 63 | (uint64_t)((const unsigned[]){0, 2047, 1, 2046}[next() % 4]) << 52 | (next() & 0xFFFFFFFFFFFFFULL);
++            else v = sign << 63 | (uint64_t)(1023 + (int)(next() % 41) - 20) << 52 | (r & 0xFFFFFFFFFFFFFULL);
++            memcpy(slot, &v, 8);
++            return;
++        case 'i':
++            v = k < 2 ? (k ? 0x80000000u : 0) : k < 7 ? (uint64_t)(uint32_t)((int32_t)(next() % 2001) - 1000) : r;
++            memcpy(slot, &v, 4);
++            return;
++        case 'h':
++            v = k < 2 ? (k ? 0x8000u : 0) : k < 7 ? (uint64_t)(uint16_t)((int16_t)(next() % 201) - 100) : r;
++            memcpy(slot, &v, 2);
++            return;
++        default: {
++            uint64_t sig;
++            uint16_t se;
++            gen80(k < 7 ? (int)(k % 3) : (int)(next() % 7), &sig, &se);
++            memcpy(slot, &sig, 8);
++            memcpy(slot + 8, &se, 2);
++            return;
++        }
++    }
++}
++
++static double now(void) {
++    struct timeval t;
++    gettimeofday(&t, 0);
++    return (double)t.tv_sec + (double)t.tv_usec * 1e-6;
++}
++
++// a1 = 1000: the time of isInsideViewVolume's 19 instructions on normal values at the default control word.
++static void time_view(unsigned long n) {
++    static const float v[8] = {1.5f, -2.25f, 0.75f, 3.0f, -1.125f, 0.5f, 2.0f, -0.25f};
++    __asm__ volatile("fninit");
++    double t0 = now();
++    for (unsigned long i = 0; i < n; i++)
++        __asm__ volatile("flds 8(%0)\n fmuls 0(%0)\n flds 16(%0)\n fmuls 28(%0)\n faddp %%st, %%st(1)\n flds 4(%0)\n"
++                         " fmuls 12(%0)\n faddp %%st, %%st(1)\n flds 20(%0)\n fmuls 0(%0)\n flds 24(%0)\n fmuls 16(%0)\n"
++                         " faddp %%st, %%st(1)\n flds 28(%0)\n fmuls 8(%0)\n faddp %%st, %%st(1)\n fsubrp %%st, %%st(1)\n"
++                         " fcomps 12(%0)\n fnstsw %%ax"
++                         : : "r"(v) : "memory", "cc", "rax");
++    printf("time view %.1f ns per run of 19\n", (now() - t0) / (double)n * 1e9);
++}
++
++int flat_main(unsigned long a0, unsigned long a1) {
++    if (a1 == 1000) {
++        time_view(a0 ? a0 : 2000000);
++        return 0;
++    }
++    unsigned cases = a0 ? (unsigned)a0 : 400;
++    static const uint16_t cws[] = {0x07F, 0x27F, 0x37F, 0x17F, 0x47F, 0x87F, 0xC7F, 0x67F, 0x2BF};
++    static const uint32_t mxcsrs[] = {0x1F80, 0x9FC0, 0x3F80};
++    unsigned long total = 0;
++    for (unsigned r = 0; r < sizeof runs / sizeof runs[0]; r++)
++        for (unsigned c = 0; c < sizeof cws / sizeof cws[0]; c++) {
++            hash = 0xcbf29ce484222325ULL;
++            for (unsigned p = 0; p < cases; p++) {
++                Image before = {0}, after = {0};
++                uint8_t mem[128];
++                unsigned top = (unsigned)(next() % 8), used = (unsigned)next() & 0xFF;
++                if (p & 1)
++                    used |= 1u << top | 1u << ((top + 1) & 7) | 1u << ((top + 2) & 7); // ST0 to ST2 in use, mostly
++                if (p % 5 == 0)
++                    used = 0; // an empty stack
++                before.cw = cws[c];
++                before.sw = (uint16_t)(top << 11 | ((p & 2) ? 0x0200 : 0) | ((p & 4) ? 0x4100 : 0) | ((p & 8) ? 0x003D : 0));
++                before.tags = (uint8_t)used;
++                before.op = (uint16_t)(next() & 0x7FF);
++                before.ip = (uint32_t)next();
++                before.cs = (uint16_t)next();
++                before.dp = (uint32_t)next();
++                before.ds = (uint16_t)next();
++                before.mxcsr = mxcsrs[p % 3];
++                for (int i = 0; i < 8; i++) { // physical register i is ST((i - top) & 7) in the image's order
++                    uint64_t sig;
++                    uint16_t se;
++                    int k = (int)(next() % 16);
++                    gen80(k < 9 ? k % 3 : k < 11 ? 3 : k < 13 ? 6 : k == 13 ? 4 : 5, &sig, &se);
++                    memcpy(before.regs[i], &sig, 8);
++                    memcpy(before.regs[i] + 8, &se, 2);
++                }
++                for (int i = 0; i < 7; i++)
++                    genslot(runs[r].slots[i], mem + 16 * i);
++                memset(mem + 112, 0, 16);
++                runs[r].run(&before, &after, mem);
++                if (a1 == r * 16 + c + 1) {
++                    printf("%s %03x %u sw=%04x tags=%02x op=%03x ip=%08x:%04x dp=%08x:%04x ax=%04x\n", runs[r].name, cws[c], p, after.sw,
++                           after.tags, after.op, after.ip, after.cs, after.dp, after.ds, (unsigned)(mem[112] | mem[113] << 8));
++                    for (int i = 0; i < 8; i++) {
++                        uint64_t w[2];
++                        memcpy(w, after.regs[i], 16);
++                        printf("  st%d %04x:%016llx\n", i, (unsigned)(w[1] & 0xFFFF), w[0]);
++                    }
++                }
++                for (int i = 0; i < 8; i++) { uint64_t w[2]; memcpy(w, after.regs[i], 16); mix(w[0]); mix(w[1] & 0xFFFF); }
++                mix(after.cw); mix(after.sw); mix(after.tags); mix(after.op); mix(after.ip); mix(after.cs); mix(after.dp); mix(after.ds);
++                mix(after.mxcsr);
++                for (int i = 0; i < 16; i++) { uint64_t w; memcpy(&w, mem + 8 * i, 8); mix(w); }
++                total++;
++            }
++            printf("%s cw=%03x hash=%016llx\n", runs[r].name, cws[c], hash);
++        }
++    printf("cases %lu\n", total);
++    return 0;
++}
+-- 
+2.54.0
+
