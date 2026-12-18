@@ -1,0 +1,368 @@
+From 2f7e7f85a7e31df7db4a10d3d4f5b877de6cc9cc Mon Sep 17 00:00:00 2001
+From: startergo <startergo@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 23:19:10 +0100
+Subject: [PATCH] engine: x87 forwarding between instructions of a block
+
+A fast path that leaves its result in S0 (significand) and S4 (sign and exponent), with S3 the state word it stored,
+branches to a lean copy of the next instruction instead of its end: ext_inline (PC 64 add, mul, sub, subr), fld and
+fild from memory, fld st(i). The next instruction, when it is an ext_inline form, is emitted twice: the cold copy that
+every other entry uses, and the lean copy, entered only from those exits, with a PcMap boundary of its own after the
+cold one's. The lean copy skips the mode checks, the PC/RC check after ext_inline, and the tag test, context load and
+operand check of the forwarded register. Every result is still stored to the context, so memory is exact at every
+boundary and faults and interrupts see what they did before. No lean copy past 16000 words into a block; map_count
+counts entries; part_full keeps room for two entries per instruction.
+
+Host: a dependent fmul 5.7 -> 2.4 ns, isInsideViewVolume's loop 53.2 -> 40.1 ns per 19 instructions. t_x87_chain
+(297,000 cases) and t_x87_arith (11,160,000) match the previous engine on every line; forwarding the wrong register,
+or a wrong exponent across a memory operand, is caught. 3DMark2001 SE Car Chase High 19.1 -> 23.1, 25.0 fps.
+---
+ .../Sources/CEngine/emit_x87.c                | 162 ++++++++++++++----
+ .../Sources/CEngine/tr_internal.h             |  10 ++
+ .../Sources/CEngine/translate.c               |  25 ++-
+ 3 files changed, 164 insertions(+), 33 deletions(-)
+
+diff --git a/Source/HybridHypervisor/Sources/CEngine/emit_x87.c b/Source/HybridHypervisor/Sources/CEngine/emit_x87.c
+index aa6de196..ad036f36 100644
+--- a/Source/HybridHypervisor/Sources/CEngine/emit_x87.c
++++ b/Source/HybridHypervisor/Sources/CEngine/emit_x87.c
+@@ -13,6 +13,58 @@ static void x87_land(u32 *at) {
+     else *at |= (words & 0x7FFFFu) << 5;
+ }
+ 
++// ---- Forwarding (tr_internal.h). Every result is still stored to the context, so memory is exact at every boundary and
++// faults and interrupts see what they always did; the registers only spare the next instruction its loads and checks.
++static bool fwd_want;
++static u32 *fwd_out[8];
++static int fwd_out_n;
++static X87Fwd fwd_out_f;
++static const X87Fwd *lean; // set while emitting a lean copy: what the registers hold on entry
++enum { VFS = 25, VFE = 29 }; // a forwarded value across a memory operand's conversion
++
++void x87_fwd_want(bool want) { fwd_want = want; }
++void x87_fwd_land(u32 *at) { x87_land(at); }
++
++// A fast exit here: to the lean copy of the next instruction when one is coming, else here.
++static void fwd_exit(u32 *at, X87Fwd f) {
++    if (!fwd_want || f.k < 0 || fwd_out_n == 8 || (fwd_out_n && fwd_out_f.k != f.k)) {
++        x87_land(at);
++        return;
++    }
++    if (fwd_out_n) {
++        fwd_out_f.pcrc &= f.pcrc;
++        fwd_out_f.checked &= f.checked;
++    } else
++        fwd_out_f = f;
++    fwd_out[fwd_out_n++] = at;
++}
++
++int x87_fwd_take(u32 **exits, X87Fwd *f) {
++    int n = fwd_out_n;
++    for (int i = 0; i < n; i++)
++        exits[i] = fwd_out[i];
++    *f = fwd_out_f;
++    fwd_out_n = 0;
++    return n;
++}
++
++// What ext_inline does for both operands, in register or memory form: add, mul, sub, subr, with no displacement that
++// addr_reg would build in S4.
++bool x87_lean_candidate(const Insn *in) {
++    int reg = in->opc >> 3 & 7;
++    if (!(reg < 2 || reg == 4 || reg == 5))
++        return false;
++    if (in->rm_reg)
++        return in->sub == 0 || in->sub == 4 || in->sub == 6;
++    return !(in->sub & 1) && (in->riprel || (in->disp < (1 << 24) && in->disp > -(1 << 24)));
++}
++
++void x87_emit_lean(const Insn *in, const X87Fwd *f) {
++    lean = f;
++    emit_x87(in);
++    lean = NULL;
++}
++
+ enum { NONE, LOAD16, LOAD32, LOAD64, LOAD80, AREA_READ, AREA_WRITE, STORE16, STORE32, STORE64, STORE80 };
+ 
+ static int mem_kind(int esc, int reg) {
+@@ -113,25 +165,29 @@ static void load_inline(const Insn *in, bool raw80, int integer) {
+     ldst(0, 8, S0, (Addr){.base=S5,.imm=offsetof(EngineCtx, mm)});
+     add_reg(1, 0, 0, S5, CTX, S2, 1);
+     ldst(0, 2, S4, (Addr){.base=S5,.imm=offsetof(EngineCtx, fp_exp)});
+-    movimm(S0, in->sub<<8 | in->opc);
+-    ldst(0, 2, S0, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fop)});
+-    movimm(S0, in->rip);
+-    ldst(0, 8, S0, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fip)});
+-    ldst(1, 2, S0, (Addr){.base=CTX,.imm=offsetof(EngineCtx, seg_sel)+2});
+-    ldst(0, 2, S0, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fcs)});
++    // S0 and S4 stay the value, for a lean copy of the next instruction.
++    movimm(S5, in->sub<<8 | in->opc);
++    ldst(0, 2, S5, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fop)});
++    movimm(S5, in->rip);
++    ldst(0, 8, S5, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fip)});
++    ldst(1, 2, S5, (Addr){.base=CTX,.imm=offsetof(EngineCtx, seg_sel)+2});
++    ldst(0, 2, S5, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fcs)});
+     ldst(0, 8, AD, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fdp)});
+     int segment=in->seg==1 ? 4 : in->seg==2 ? 5 : 3;
+-    ldst(1, 2, S0, (Addr){.base=CTX,.imm=offsetof(EngineCtx, seg_sel)+segment*2});
+-    ldst(0, 2, S0, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fds)});
+-    movimm(S0, (1u<<25)|7); // clear C1 and replace TOP; preserve every other flag
+-    logic_reg(0, 0, 1, S3, S3, S0);
++    ldst(1, 2, S5, (Addr){.base=CTX,.imm=offsetof(EngineCtx, seg_sel)+segment*2});
++    ldst(0, 2, S5, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fds)});
++    movimm(S5, (1u<<25)|7); // clear C1 and replace TOP; preserve every other flag
++    logic_reg(0, 0, 1, S3, S3, S5);
+     logic_reg(0, 1, 0, S3, S3, S2);
+     logic_reg(0, 1, 0, S3, S3, S1);
+     ldst(0, 4, S3, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fp_top)});
+     u32 *done=tr_cc; b_rel(0);
+     for(unsigned i=0;i<slows;i++)*slow[i]|=(u32)(tr_cc-slow[i])<<5;
+     call_monitor(in);
+-    *done|=(u32)(tr_cc-done);
++    if (raw80)
++        x87_land(done);
++    else
++        fwd_exit(done, (X87Fwd){.k = 0, .checked = true});
+ }
+ 
+ // fst/fstp m32 and m64 and fstp m80 without the monitor: modes as for loads, ST0 valid, and for m32 and m64 a
+@@ -1112,30 +1168,64 @@ static u32 *ext_inline(const Insn *in, int kind, int xi, int yi, int dest, bool
+     enum { VS = 26, VAD = 28 };
+     bool mem = yi < 0;
+     u32 *out[48];
++    // In a lean copy (lean set) the instruction before left the modes checked, S3 the state word, and ST(lean->k) in S0
++    // and S4; a memory form's prologue moved that significand to S5 before loading the operand into S0.
++    bool fx = lean && lean->k == xi, fy = lean && !mem && lean->k == yi;
+     // PC 64 and RC nearest only, tested first: code under PC 24 or 53 pays these four instructions and goes on.
+-    ldst(1, 2, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fcw)});
+-    ubfx(0, S1, S1, 8, 4);
+-    add_imm(0, 1, 0, S1, S1, 3);
+-    u32 *other = tr_cc; cbz(1, 0, S1, 0);
++    u32 *other = NULL;
++    if (!lean || !lean->pcrc) {
++        ldst(1, 2, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fcw)});
++        ubfx(0, S1, S1, 8, 4);
++        add_imm(0, 1, 0, S1, S1, 3);
++        other = tr_cc; cbz(1, 0, S1, 0);
++    }
+     if (mem) {
+         fp2(H_FMOV_DX, VR, S0, 0);
+         fp2(H_FMOV_DX, VAD, AD, 0);
+     }
+-    unsigned n = modes(out, false);
+-    if (mem)
++    unsigned n = lean ? 0 : modes(out, false);
++    if (mem) {
++        if (fx) {
++            fp2(H_FMOV_DX, VFS, S5, 0);
++            fp2(H_FMOV_DX, VFE, S4, 0);
++        }
+         ext_mem(in, out, &n);
+-    else {
++    } else if (fx || fy) {
++        if (!lean->checked)
++            ext_check(S0, S4, S5, out, &n);
++        if (fx && fy) {
++            mov_reg(0, S1, S4);
++            mov_reg(0, S5, S4);
++            mov_reg(1, S4, S0);
++        } else if (fy) {
++            mov_reg(0, S5, S4);
++            mov_reg(1, S4, S0);
++        } else {
++            mov_reg(0, S1, S4);
++            st_index(S2, yi);
++            out[n++] = tag_test(S2, false);
++            st_reg(1, S4, S5, S2, S5);
++            ext_check(S4, S5, AD, out, &n);
++        }
++    } else {
+         st_index(S2, yi);
+         out[n++] = tag_test(S2, false);
+         st_reg(1, S4, S5, S2, S1);
+         ext_check(S4, S5, S1, out, &n);
+     }
+-    fp2(H_FMOV_DX, VS, S5, 0);
+-    st_index(S2, xi);
+-    out[n++] = tag_test(S2, false);
+-    st_reg(1, S0, S1, S2, S5);
+-    ext_check(S0, S1, S5, out, &n);
+-    fp2(H_FMOV_XD, S5, VS, 0);
++    if (fx && mem) {
++        fp2(H_FMOV_XD, S0, VFS, 0);
++        fp2(H_FMOV_XD, S1, VFE, 0);
++        if (!lean->checked)
++            ext_check(S0, S1, AD, out, &n);
++    } else if (!fx) {
++        fp2(H_FMOV_DX, VS, S5, 0);
++        st_index(S2, xi);
++        out[n++] = tag_test(S2, false);
++        st_reg(1, S0, S1, S2, S5);
++        ext_check(S0, S1, S5, out, &n);
++        fp2(H_FMOV_XD, S5, VS, 0);
++    }
+     // x: S0, S1; y: S4, S5. Subtraction is addition of the negated subtrahend.
+     bfi(0, S3, XZR, 25, 1); // C1
+     if (kind == 4 || kind == 5) {
+@@ -1348,7 +1438,8 @@ static u32 *ext_inline(const Insn *in, int kind, int xi, int yi, int dest, bool
+         fp2(H_FMOV_XD, S0, VR, 0);
+         fp2(H_FMOV_XD, AD, VAD, 0);
+     }
+-    x87_land(other);
++    if (other)
++        x87_land(other);
+     return done;
+ }
+ 
+@@ -1400,13 +1491,16 @@ static u32 *fwait_inline(void) {
+ void emit_x87(const Insn *in) {
+     if (in->rm_reg) {
+         u32 *done = NULL, *ext = NULL;
+-        int m = in->opc;
++        int m = in->opc, ext_k = -1;
++        bool done_fwd = false;
+         if (in->sub == 1 && m == 0xFC) // frndint
+             done = rndint_inline(in);
+         else if (in->sub == 7 && m == 0xE0) // fnstsw ax
+             done = control_store_inline(true);
+-        else if (in->sub == 1 && m < 0xC8)
++        else if (in->sub == 1 && m < 0xC8) {
+             done = fld_st_inline(in);
++            done_fwd = true;
++        }
+         else if (in->sub == 1 && m < 0xD0)
+             done = fxch_inline(in);
+         else if (in->sub == 1 && (m == 0xE0 || m == 0xE1))
+@@ -1422,8 +1516,10 @@ void emit_x87(const Insn *in) {
+             int reg = m >> 3 & 7, rm = m & 7;
+             // D8: ST0 = ST0 op ST(i). DC, DE: ST(i) = ST(i) op ST0, sub and div the other way round, popped for DE.
+             int kind = in->sub == 0 ? reg : reg >= 4 ? reg ^ 1 : reg, x = in->sub == 0 ? 0 : rm, y = in->sub == 0 ? rm : 0;
+-            if (kind < 2 || kind == 4 || kind == 5)
++            if (kind < 2 || kind == 4 || kind == 5) {
+                 ext = ext_inline(in, kind, x, y, x, in->sub == 6);
++                ext_k = x - (in->sub == 6);
++            }
+             done = arith_inline(in, kind, x, y, x, in->sub == 6);
+         }
+         else if (in->sub == 1 && m == 0xFA) // fsqrt
+@@ -1440,10 +1536,12 @@ void emit_x87(const Insn *in) {
+             done = fwait_inline();
+ #endif
+         call_monitor(in);
+-        if (done)
++        if (done && done_fwd)
++            fwd_exit(done, (X87Fwd){.k = 0});
++        else if (done)
+             x87_land(done);
+         if (ext)
+-            x87_land(ext);
++            fwd_exit(ext, (X87Fwd){.k = ext_k, .pcrc = true, .checked = true});
+         if (in->sub == 7 && in->opc == 0xE0)
+             gpr_write(0, 2, false, S0);
+         return;
+@@ -1453,6 +1551,8 @@ void emit_x87(const Insn *in) {
+         emit_stop(in->rip, "x87: reserved memory form");
+         return;
+     }
++    if (lean && lean->k == 0)
++        mov_reg(1, S5, S0); // the forwarded significand, clear of the operand load (ext_inline)
+     E(0x4F00E400u | V_MEM); // movi v30.16b, #0: TS gives #NM ahead of any fault on the operand
+     int r = addr_reg(in);
+     if (r != AD)
+@@ -1529,7 +1629,7 @@ void emit_x87(const Insn *in) {
+     if (fast)
+         *fast|=(u32)(tr_cc-fast)&0x3FFFFFFu;
+     if (ext)
+-        x87_land(ext);
++        fwd_exit(ext, (X87Fwd){.k = 0, .pcrc = true, .checked = true});
+     if (kind < STORE16)
+         return;
+     switch (kind) {
+diff --git a/Source/HybridHypervisor/Sources/CEngine/tr_internal.h b/Source/HybridHypervisor/Sources/CEngine/tr_internal.h
+index 7d7d13b1..4e6d86db 100644
+--- a/Source/HybridHypervisor/Sources/CEngine/tr_internal.h
++++ b/Source/HybridHypervisor/Sources/CEngine/tr_internal.h
+@@ -307,6 +307,16 @@ void tr_alignment_forget(void); // emit_sse.c: the 16-byte alignments a block ha
+ bool tr_alignment_keeps(const Insn *in);
+ void emit_vex(const Insn *in, int live); // OP_VEX (AVX/AVX2/FMA3)
+ void emit_x87(const Insn *in); // OP_X87
++// x87 forwarding inside a block (emit_x87.c, driven by translate.c). A fast path that leaves its result in S0 (significand)
++// and S4 (sign and exponent), and S3 the state word it stored, may branch to a lean copy of the next instruction, which
++// takes that value from the registers instead of the context. k: the result's ST index after the instruction; pcrc: PC 64
++// and RC nearest were checked; checked: the value is zero or normal.
++typedef struct { int k; bool pcrc, checked; } X87Fwd;
++bool x87_lean_candidate(const Insn *in);
++void x87_fwd_want(bool want); // the next instruction gets a lean copy: keep this one's forwarding exits pending
++int x87_fwd_take(u32 **exits, X87Fwd *f); // the pending exits (at most 8), and what holds at each
++void x87_fwd_land(u32 *at);
++void x87_emit_lean(const Insn *in, const X87Fwd *f);
+ u32 *emit_fx_inline(bool save, bool wide); // emit_x87.c: fxsave and fxrstor at EL0, the monitor call the caller emits next as the slow path
+ 
+ // Stub entry points, relative to the stubs region. Filled in by the Swift loader from the monitor image's symbols.
+diff --git a/Source/HybridHypervisor/Sources/CEngine/translate.c b/Source/HybridHypervisor/Sources/CEngine/translate.c
+index 42d7dcc0..2fb2c618 100644
+--- a/Source/HybridHypervisor/Sources/CEngine/translate.c
++++ b/Source/HybridHypervisor/Sources/CEngine/translate.c
+@@ -829,7 +829,7 @@ static bool part_full(int part) {
+     u32 max_blocks = (u32)(part ? BLOCKS_MAX_1 : BLOCKS_MAX);
+     u32 max_pcmap = (u32)(part ? PCMAP_ENTRIES_1 : PCMAP_ENTRIES);
+     return (u8 *)cc_cursor[part] - (u8 *)start > (long)(cc_limit[part] - 0x40000) || hblock_count[part] >= max_blocks - 2 ||
+-           pc_map_used[part] + MAX_INSNS >= first_map + max_pcmap;
++           pc_map_used[part] + 2 * MAX_INSNS >= first_map + max_pcmap; // a lean x87 copy adds a boundary
+ }
+ 
+ bool tr_needs_flush(void) { return part_full(0) || part_full(1); }
+@@ -1193,6 +1193,9 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool
+     tr_alignment_forget();
+     u32 *run_done = NULL;
+     int run_end = -1;
++    u32 *x87_in[8]; // the previous instruction's forwarding exits, for this one's lean copy
++    int x87_in_n = 0;
++    X87Fwd x87_in_f = {0};
+     for (int i = 0; i < count; i++) {
+         const Insn *in = &list[i];
+         if (i == run_end) {
+@@ -1249,7 +1252,24 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool
+                 emit_vex(in, live_after[i]);
+                 break;
+             case OP_X87:
++                // Lean copies stop well short of the 16-bit word offsets PcMap holds.
++                x87_fwd_want(!single && i + 1 < count && list[i + 1].op == OP_X87 && x87_lean_candidate(&list[i + 1]) &&
++                             tr_cc - start < 16000);
+                 emit_x87(in);
++                if (x87_in_n) {
++                    // The lean copy, entered only from the instruction before's fast exits; a boundary of its own for
++                    // rip_of_pc, after this one's, so the map stays in order.
++                    u32 *skip = tr_cc;
++                    b_rel(0);
++                    for (int j = 0; j < x87_in_n; j++)
++                        x87_fwd_land(x87_in[j]);
++                    pc_map[pc_map_used[cur_part]].arm_word = (u16)(tr_cc - start);
++                    pc_map[pc_map_used[cur_part]].rip_off = (u16)(in->rip - rip);
++                    pc_map_used[cur_part]++;
++                    x87_emit_lean(in, &x87_in_f);
++                    x87_fwd_land(skip);
++                }
++                x87_fwd_want(false);
+                 break;
+             case OP_SYSCALL:
+             case OP_SYSRET:
+@@ -1444,6 +1464,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool
+                 emit_int(in, live_after[i]);
+                 break;
+         }
++        x87_in_n = x87_fwd_take(x87_in, &x87_in_f);
+     }
+     if (run_done)
+         *run_done |= (u32)(tr_cc - run_done) & 0x3ffffff;
+@@ -1572,7 +1593,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool
+     be->arm_off = (u32)(start - cc_base);
+     be->arm_words = (u32)(tr_cc - start);
+     be->map_off = map0;
+-    be->map_count = (u32)count;
++    be->map_count = pc_map_used[cur_part] - map0;
+     if (!single) {
+         map_insert((int)hb->view, rip, idx + 1);
+         hb->registered = true;
+-- 
+2.54.0
+
