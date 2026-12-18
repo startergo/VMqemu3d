@@ -1,0 +1,87 @@
+From b1d70f2455205c0642a4818991183a1f1c80e1fe Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 13:34:25 +0100
+Subject: [PATCH] ati-evergreen: pixel-shader SAMPLE_C_L and SAMPLE_C_LZ
+
+SAMPLE_C_L (0x19) takes SAMPLE_C_LB's layout with the level in W (reference in Z; r600d.h, Mesa
+sfn_instr_tex.cpp: txl / txb put the comparator in z); SAMPLE_C_LZ (0x1b) takes SAMPLE_C's, the reference in W, at
+level 0. Both go through the slot's EG_SMCk compare sample with an explicit level (m 0: sample_compare level(v) on a
+compare-bound depth texture, the after-the-filter compare otherwise). Vertex-shader compare samples stay refused.
+
+Wine's Direct3D 9 shadow-map lookups under Apple's driver use them: in 3DMark06 every program that the bank span
+change let past the constant check (424 seen) was refused for one of the two; all translate and compile now.
+---
+ hw/display/ati-evergreen-shader.c | 23 +++++++++++++----------
+ 1 file changed, 13 insertions(+), 10 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 9b2a23b6a..b4fa373c2 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -1048,10 +1048,10 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         return;
+     }
+     if (op != 0x07 && op != 0x08 && op != 0x10 && op != 0x11 && op != 0x12 && op != 0x13 &&
+-        !((op == 0x18 || op == 0x1a || op == 0x14 || op == 0x1c) && c->stage == 2) &&
++        !((op == 0x18 || op == 0x19 || op == 0x1a || op == 0x1b || op == 0x14 || op == 0x1c) && c->stage == 2) &&
+         op != 0x0b && op != 0x0c) {
+-        /* SAMPLE, SAMPLE_L, SAMPLE_LB, SAMPLE_LZ, GET_GRADIENTS_H/V; SAMPLE_C / SAMPLE_C_LB, SAMPLE_G /
+-         * SAMPLE_C_G and the SET_GRADIENTS pair in a pixel shader.  The rest of the gradient family
++        /* SAMPLE, SAMPLE_L, SAMPLE_LB, SAMPLE_LZ, GET_GRADIENTS_H/V; SAMPLE_C / SAMPLE_C_L / SAMPLE_C_LB /
++         * SAMPLE_C_LZ, SAMPLE_G / SAMPLE_C_G and the SET_GRADIENTS pair in a pixel shader.  The rest of the gradient family
+          * (0x15-0x17, 0x1d-0x1f) falls to the named refusal below. */
+         fail(c, "texture instruction %#x", op);
+         return;
+@@ -1106,7 +1106,7 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+             return;
+         }
+     }
+-    k = tex_slot(c, res, samp, unnorm, c->stage == 2 && (op == 0x18 || op == 0x1a || op == 0x1c));
++    k = tex_slot(c, res, samp, unnorm, c->stage == 2 && op >= 0x18 && op <= 0x1c);
+     c->bind->tex_rd |= 1u << k;
+     c->bind->tex_sm |= 1u << k;
+     /* the border / sRGB emulation after the sample: in the pixel stage the slot's macro EG_BCk, which the host
+@@ -1121,7 +1121,7 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+      * SAMPLE / SAMPLE_LB read level 0 there.  m: 0 level(v), 1 bias(v) */
+     char lv[32];
+     int m = 0;
+-    if (op == 0x11 || op == 0x12 || op == 0x1a) {
++    if (op == 0x11 || op == 0x12 || op == 0x19 || op == 0x1a) {
+         if (ssel[3] < 4) {
+             snprintf(lv, sizeof(lv), "R[%d].%c", src, CH[ssel[3]]);
+         } else {
+@@ -1187,7 +1187,7 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+                 bp(c->o, "      float4 t = tsw4(%s(EG_SMG%d(t%d, s%d, tc, tdim[%d], %s, %s, %s), tc, %s, tdim[%d],"
+                    " tx[%d], tx[%d]), tsw[%d]);\n", bcf, k, k, k, k, fz, gh, gv, fz, k, 2 * k, 2 * k + 1, k);
+             }
+-        } else if (op == 0x18 || op == 0x1a) {
++        } else if (op >= 0x18 && op <= 0x1b) {
+             /* SAMPLE_C (glfeat shadow_compare: "SAMPLE_C R0.x___, R0.xy0z"): the reference is the coordinate's W
+              * select.  SAMPLE_C_LB (0x1a, piglit glsl-fs-shadow2D-bias: "SAMPLE_C_LB R0.x___, R0.xyzw"): the
+              * reference is the Z select and W carries the LOD bias instead (r600d.h:3756: src.xy texcoord,
+@@ -1197,15 +1197,18 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+              * sampler (each texel compared with the reference by the sampler's DEPTH_COMPARE_FUNCTION [24:22],
+              * then the filter — percentage-closer filtering, the hardware behaviour) when the draw binds the slot
+              * as a compare texture; the default define (below, the PRELUDE) samples, filters and compares with
+-             * tx[2k+1].z afterwards (exact for point sampling only).  Vertex-shader SAMPLE_C / SAMPLE_C_LB
+-             * stay refused. */
+-            char rf[32];            int rs = op == 0x1a ? ssel[2] : ssel[3];
++             * tx[2k+1].z afterwards (exact for point sampling only).  SAMPLE_C_L (0x19) keeps SAMPLE_C_LB's layout
++             * with the level in W (r600d.h:3755, Mesa sfn_instr_tex.cpp:722-729: txl / txb put the comparator in
++             * z); SAMPLE_C_LZ (0x1b) keeps SAMPLE_C's, the reference in W (sfn_instr_tex.cpp:730-733), at level 0
++             * (lv "0.0f", m 0): Wine's D3D9 shadow lookups under Apple's driver (3DMark06, 2026-12-18).
++             * Vertex-shader compare samples stay refused. */
++            char rf[32];            int rs = op == 0x1a || op == 0x19 ? ssel[2] : ssel[3];
+             if (rs < 4) {
+                 snprintf(rf, sizeof(rf), "R[%d].%c", src, CH[rs]);
+             } else {
+                 snprintf(rf, sizeof(rf), "%s", rs == 5 ? "1.0f" : "0.0f");
+             }
+-            const char *zf = op == 0x1a ? "0.0f" : fz;
++            const char *zf = op == 0x1a || op == 0x19 ? "0.0f" : fz;
+             bp(c->o, "      float4 t = tsw4(%s(float4(EG_SMC%d(t%d, s%d, tc, tdim[%d], %d, %s, %s, %s)), tc, %s,"
+                " tdim[%d], tx[%d], tx[%d]), tsw[%d]);\n", bcf, k, k, k, k, m, lvb, zf, rf, zf, k, 2 * k, 2 * k + 1, k);
+         } else {
+-- 
+2.54.0
+

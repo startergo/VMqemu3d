@@ -171,3 +171,7 @@
 0094-qemu-i386-tcg-x87-store-host-fp.patch
 # 0095 2026-12-17: QEMU 996b56768: the MMX entry as two TCG stores (VMvoodooW98 0027) — applies after 0094
 0095-qemu-i386-tcg-mmx-entry-inline.patch
+# 0096 2026-12-18: QEMU ae9474087: VS / PS constant banks wider than 256 constants (Wine D3D9 VS reach bank 15 constants 256-271; 3DMark06)
+0096-qemu-evergreen-wide-constant-banks.patch
+# 0097 2026-12-18: QEMU b1d70f245: pixel-shader SAMPLE_C_L / SAMPLE_C_LZ (Wine D3D9 shadow-map lookups; 3DMark06) — applies after 0096
+0097-qemu-evergreen-sample-c-l-lz.patch

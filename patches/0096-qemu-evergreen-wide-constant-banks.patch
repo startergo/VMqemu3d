@@ -1,0 +1,276 @@
+From ae947408749cb27af00b4a7fa93832c37a74d731 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 13:34:24 +0100
+Subject: [PATCH] ati-evergreen: VS / PS constant banks wider than 256
+ constants
+
+A vertex or pixel shader now indexes kc[] with a per-program bank span (EgxBind.kc_span, Ctx.kc_span): the highest
+kcache window its CF_ALU words lock, rounded up to 256 (at least 256, at most EGX_KC_SPAN_MAX 4352), found by
+kc_span_of() before translation. The refusal "kcache window N + M constants past the bank gather" now applies past
+that span. The host gathers 16 x kc_span bytes per VS / PS bank (both VS gathers, the PS gather, the KCON capture and
+input grading), and the main draw path binds kcv / kcp through a buffer above 4096 bytes, as the streamout and
+geometry paths already did. ES / GS / LS / HS banks and a geometry draw's VS stay at 256.
+
+Wine's Direct3D 9 vertex shaders under Apple's driver lock constants 256-271 of bank 15: 3DMark06 had 141 of 186
+refused programs for this reason. Programs that fit 256 constants give the same MSL as before (shader corpus: 0 of
+1703 combinations differ).
+---
+ hw/display/ati-evergreen-metal.h  |  2 +-
+ hw/display/ati-evergreen-metal.m  | 17 ++++++++--
+ hw/display/ati-evergreen-shader.c | 52 ++++++++++++++++++++++++++-----
+ hw/display/ati-evergreen-shader.h |  7 ++++-
+ hw/display/ati-evergreen-stub.c   | 35 +++++++++++----------
+ 5 files changed, 85 insertions(+), 28 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index d907985d6..a8fe4f3f4 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -213,7 +213,7 @@ typedef struct EgMetalDraw {
+     uint32_t vtdim[EGX_MAX_TEX][4];
+     uint32_t osw[4];                /* colour output channel selection (component swap of the target) */
+     const void *cf;                 /* 512 float4: PS constants 0..255, VS 256..511 */
+-    const void *kcv, *kcp;          /* VS / PS constant-buffer banks, 256 float4 each */
++    const void *kcv, *kcp;          /* VS / PS constant-buffer banks, EgxBind.kc_span float4 each (256 or more) */
+     size_t kcv_len, kcp_len;
+     const void *vb;
+     size_t vb_len;
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index f4c12326b..880312e44 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -2758,7 +2758,13 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         } else {
+             [enc setVertexBytes:d->cf length:512 * 16 atIndex:0];
+         }
+-        [enc setVertexBytes:d->kcv_len ? d->kcv : zero length:d->kcv_len ? d->kcv_len : 16 atIndex:1];
++        if (d->kcv_len > 4096) {     /* as the fragment constants below */
++            [enc setVertexBuffer:[[m->dev newBufferWithBytes:d->kcv length:d->kcv_len
++                                                     options:MTLResourceStorageModeShared] autorelease]
++                          offset:0 atIndex:1];
++        } else {
++            [enc setVertexBytes:d->kcv_len ? d->kcv : zero length:d->kcv_len ? d->kcv_len : 16 atIndex:1];
++        }
+         if (d->vb_buf) {
+             [enc setVertexBuffer:(id<MTLBuffer>)d->vb_buf offset:0 atIndex:2];
+         } else if (d->vb_vram) {
+@@ -2815,7 +2821,14 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         } else {
+             [enc setFragmentBytes:d->cf length:512 * 16 atIndex:0];
+         }
+-        [enc setFragmentBytes:d->kcp_len ? d->kcp : zero length:d->kcp_len ? d->kcp_len : 16 atIndex:1];
++        if (d->kcp_len > 4096) {     /* setBytes is documented for under 4 KiB: several banks, or a bank wider
++                                       * than 256 constants (EgxBind.kc_span), go through a buffer */
++            [enc setFragmentBuffer:[[m->dev newBufferWithBytes:d->kcp length:d->kcp_len
++                                                       options:MTLResourceStorageModeShared] autorelease]
++                            offset:0 atIndex:1];
++        } else {
++            [enc setFragmentBytes:d->kcp_len ? d->kcp : zero length:d->kcp_len ? d->kcp_len : 16 atIndex:1];
++        }
+         [enc setFragmentBytes:d->tsw length:sizeof(d->tsw) atIndex:2];
+         [enc setFragmentBytes:d->osw length:sizeof(d->osw) atIndex:3];
+         [enc setFragmentBytes:d->alpha length:sizeof(d->alpha) atIndex:7];
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 00a407c12..9b2a23b6a 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -86,6 +86,7 @@ typedef struct Ctx {
+     int ghv[2];                     /* the H / V gradient a following SAMPLE_G of this TEX clause consumes: the
+                                      * GPR + 1 of SET_GRADIENTS_H / _V (r600d.h:3741-3742), 0 when not set */
+     int gsel[2][4];                 /* its four source selects */
++    int kc_span;                    /* constants per kc[] bank slot: 256, or the VS / PS prescan's (kc_span_of) */
+ } Ctx;
+ 
+ static void fail(Ctx *c, const char *fmt, ...)
+@@ -220,7 +221,7 @@ static void src_expr(Ctx *c, char *out, size_t n, int sel, int chan, int neg, in
+         snprintf(e, sizeof(e), "R[%d].%c", sel, CH[chan]);
+     } else if (sel < 192) {
+         int bank = (sel - 128) / 32, k = kc_slot(c, kb[bank]);
+-        snprintf(e, sizeof(e), "kc[%d].%c", k * 256 + ka[bank] + (sel - 128) % 32, CH[chan]);
++        snprintf(e, sizeof(e), "kc[%d].%c", k * c->kc_span + ka[bank] + (sel - 128) % 32, CH[chan]);
+     } else if (sel == 248) {
+         snprintf(e, sizeof(e), "0.0f");
+     } else if (sel == 249) {
+@@ -1492,8 +1493,39 @@ static void cf_else(Ctx *c)
+              "      if (st == 0u) st = 1u; else if (st == 1u && top == 0u) st = 0u; }\n");
+ }
+ 
++/* The constants per bank a program's kcache windows reach, rounded up to 256 (at least 256, at most
++ * EGX_KC_SPAN_MAX): the same CF walk as program() below, CF_ALU words only, up to END_OF_PROGRAM. */
++static int kc_span_of(const uint8_t *p, size_t len)
++{
++    int top = 256;
++    for (size_t pc = 0; pc * 8 + 8 <= len; pc++) {
++        uint32_t w0 = (uint32_t)p[pc * 8] | (uint32_t)p[pc * 8 + 1] << 8 | (uint32_t)p[pc * 8 + 2] << 16 |
++                      (uint32_t)p[pc * 8 + 3] << 24;
++        uint32_t w1 = (uint32_t)p[pc * 8 + 4] | (uint32_t)p[pc * 8 + 5] << 8 | (uint32_t)p[pc * 8 + 6] << 16 |
++                      (uint32_t)p[pc * 8 + 7] << 24;
++        if ((w1 >> 29) & 1) {
++            int km[2] = { (w0 >> 30) & 3, w1 & 3 }, ka[2] = { ((w1 >> 2) & 0xff) * 16, ((w1 >> 10) & 0xff) * 16 };
++            for (int k = 0; k < 2; k++) {
++                if (km[k] == 1 || km[k] == 2) {
++                    int end = ka[k] + km[k] * 16;
++                    top = end > top ? end : top;
++                }
++            }
++            continue;
++        }
++        if ((w1 >> 21) & 1) {
++            break;
++        }
++    }
++    top = (top + 255) / 256 * 256;
++    return top > EGX_KC_SPAN_MAX ? EGX_KC_SPAN_MAX : top;
++}
++
+ static void program(Ctx *c, const uint8_t *fs, size_t fs_len, EgxBind *fsb)
+ {
++    if (!c->kc_span) {
++        c->kc_span = 256;
++    }
+     /* the walk bound follows the buffer the caller passed (the device's 64 KiB gather = 8192 CF slots; the
+      * unroll-explosion CF stream alone is ~2896 CFs).  A CF read past the end fails inside w32. */
+     for (uint32_t pc = 0; pc * 8 + 8 <= c->len && !c->err; pc++) {
+@@ -1518,14 +1550,14 @@ static void program(Ctx *c, const uint8_t *fs, size_t fs_len, EgxBind *fsb)
+                  * tests/kcache3/README.md - so it stays refused rather than guessed */
+                 fail(c, "kcache mode %d/%d (cf word %08x %08x at pc %u)", km[0], km[1], w0, w1, pc);
+             }
+-            /* the host gathers 256 constants (4 KiB) per bank slot: a kcache window (mode 1: 16 constants,
+-             * mode 2: 32, Mesa r600_asm.c r600_bytecode_alloc_inst_kcache_lines) that reaches past constant
+-             * 255 would read another slot's bank or past the whole constant buffer - refuse it instead of
+-             * decoding silently wrong values.  Unreachable for the guest's own programs so far (census
+-             * 2026-11-21: every SQ_ALU_CONST_CACHE_VS bank is programmed 1-2 lines = 256-512 B, the highest
+-             * window seen is constant 16). */
++            /* the host gathers kc_span constants (16 B each) per bank slot: a kcache window (mode 1: 16
++             * constants, mode 2: 32, Mesa r600_asm.c r600_bytecode_alloc_inst_kcache_lines) that reaches past
++             * it would read another slot's bank or past the whole constant buffer - refuse it instead of
++             * decoding silently wrong values.  A VS / PS gets a span covering its highest window (kc_span_of):
++             * Wine's D3D9 vertex shaders under Apple's driver lock constants 256-271 of bank 15 (3DMark06,
++             * 141 of 186 refused programs, 2026-12-18).  ES / GS / LS / HS stay at 256. */
+             for (int k = 0; k < 2; k++) {
+-                if (km[k] && ka[k] + km[k] * 16 > 256) {
++                if (km[k] && ka[k] + km[k] * 16 > c->kc_span) {
+                     fail(c, "kcache window %d + %d constants past the bank gather", ka[k], km[k] * 16);
+                 }
+             }
+@@ -2397,6 +2429,8 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     memset(&c, 0, sizeof(c));
+     c.o = &vbody; c.p = vs; c.len = vs_len; c.stage = 0; c.bind = vsb; c.vbind = &fsb; c.why = why; c.why_len = why_len;
+     c.ring = g ? (g->tess ? 6 : 3) : 0;
++    c.kc_span = g ? 256 : kc_span_of(vs, vs_len);   /* a geometry draw's VS banks are the ES's, gathered at 256 */
++    vsb->kc_span = c.kc_span;
+     c.loopc = vs_lc;
+     c.ar_used = &v_ar;
+     program(&c, g ? NULL : fs, g ? 0 : fs_len, &fsb);
+@@ -2448,6 +2482,8 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     memset(&c, 0, sizeof(c));
+     c.o = &pbody; c.p = ps; c.len = ps_len; c.stage = 2; c.bind = psb; c.why = why; c.why_len = why_len;
+     c.loopc = ps_lc;
++    c.kc_span = kc_span_of(ps, ps_len);
++    psb->kc_span = c.kc_span;
+     c.ar_used = &p_ar;
+     program(&c, NULL, 0, NULL);
+     scr_wrap(&pbody, c.scr);
+diff --git a/hw/display/ati-evergreen-shader.h b/hw/display/ati-evergreen-shader.h
+index 6cdb8401e..e60502c79 100644
+--- a/hw/display/ati-evergreen-shader.h
++++ b/hw/display/ati-evergreen-shader.h
+@@ -15,6 +15,8 @@
+ 
+ #define EGX_MAX_TEX     8
+ #define EGX_MAX_KC      8
++#define EGX_KC_SPAN_MAX 4352  /* constants per bank a VS / PS can reach: kcache ADDR [7:0] x 16 + mode 2's 32 = 4112,
++                                * rounded up to the 256-constant step the host gathers in */
+ #define EGX_MAX_VB      8
+ /* the CF MEM_STREAM writes of a vertex shader (captured varyings): the record writes happen in the
+  * streamout pass of ati-evergreen-stub (egso), one record per guest vertex */
+@@ -44,7 +46,10 @@ typedef struct EgxBind {
+     int tex_cmp[EGX_MAX_TEX];       /* the slot is sampled by SAMPLE_C (a depth compare; PS only: one Metal
+                                      * slot is one texture + one sampler, so a slot cannot mix the two) */
+     int nkc;
+-    int kc_bank[EGX_MAX_KC];        /* constant-buffer bank gathered at kc[256 * i] */
++    int kc_bank[EGX_MAX_KC];        /* constant-buffer bank gathered at kc[kc_span * i] */
++    int kc_span;                    /* VS / PS: constants gathered per bank, a multiple of 256 covering the
++                                     * highest kcache window the program locks (256 when none reaches past 255);
++                                     * ES / GS / LS / HS banks stay at 256 */
+     int nvb;
+     int vb_id[EGX_MAX_VB];          /* fetch-shader buffer ids used (resource 992 + id) */
+     int nparam;                     /* VS: parameters exported; PS: parameters read */
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 79687f9ff..714734303 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -4008,17 +4008,18 @@ static void eg_so_exec(AtiEgStub *s, EgProg *pg, uint32_t count, uint64_t ixa, u
+         md.ix_len = ixb ? len : 0;
+     }
+     {
+-        kcv = g_new0(float, 1024 * MAX(pg->vsb.nkc, 1));
++        const int vsp = pg->vsb.kc_span ? pg->vsb.kc_span : 256;     /* constants per bank (EgxBind.kc_span) */
++        kcv = g_new0(float, 4 * vsp * MAX(pg->vsb.nkc, 1));
+         for (int i = 0; i < pg->vsb.nkc; i++) {
+             uint64_t a = (uint64_t)CTX(0x28980 + 4 * pg->vsb.kc_bank[i]) << 8;
+             if (a) {
+-                eg_mem_rw(s, a, kcv + 1024 * i, 4096, false);
++                eg_mem_rw(s, a, kcv + 4 * vsp * i, 16 * vsp, false);
+             } else {
+-                memcpy(kcv + 1024 * i, s->st[1] + 1024, 4096);
++                memcpy(kcv + 4 * vsp * i, s->st[1] + 1024, 4096);
+             }
+         }
+         md.kcv = kcv;
+-        md.kcv_len = 4096 * pg->vsb.nkc;
++        md.kcv_len = 16 * vsp * pg->vsb.nkc;
+         vb = eg_gather_bufs(s, 992, &pg->vsb, &md.va, &md.vb_len, &md.vb_vram, &md.vb_buf);
+         md.vb = vb;
+     }
+@@ -5335,33 +5336,35 @@ have_programs:
+ 
+     /* constants */
+     md.cf = s->st[1];
+-    g_autofree float *kcv = g_new0(float, 1024 * MAX(pg->vsb.nkc, 1));
+-    g_autofree float *kcp = g_new0(float, 1024 * MAX(pg->psb.nkc, 1));
++    /* kc_span constants per bank (EgxBind.kc_span: 256, or more for a program whose kcache windows reach past 255) */
++    const int vsp = pg->vsb.kc_span ? pg->vsb.kc_span : 256, psp = pg->psb.kc_span ? pg->psb.kc_span : 256;
++    g_autofree float *kcv = g_new0(float, 4 * vsp * MAX(pg->vsb.nkc, 1));
++    g_autofree float *kcp = g_new0(float, 4 * psp * MAX(pg->psb.nkc, 1));
+     /* A bank whose SQ_ALU_CONST_CACHE_<stage>_<n> was never set reads the stage's SET_ALU_CONST constants:
+      * Apple's clear shader reads KC0[0] with no cache address programmed while SET_ALU_CONST put the clear
+      * colour in PS c0, as the blit VS reads its corners from the VS constants (buffer 128). */
+     for (int i = 0; i < pg->vsb.nkc; i++) {
+         uint64_t a = (uint64_t)CTX(0x28980 + 4 * pg->vsb.kc_bank[i]) << 8;
+         if (a) {
+-            eg_cap_mem(s, "KCON", a, 4096, false);
+-            eg_grade_in(s, 'k', a, 4096);
+-            eg_mem_rw(s, a, kcv + 1024 * i, 4096, false);
++            eg_cap_mem(s, "KCON", a, 16 * vsp, false);
++            eg_grade_in(s, 'k', a, 16 * vsp);
++            eg_mem_rw(s, a, kcv + 4 * vsp * i, 16 * vsp, false);
+         } else {
+-            memcpy(kcv + 1024 * i, s->st[1] + 1024, 4096);
++            memcpy(kcv + 4 * vsp * i, s->st[1] + 1024, 4096);
+         }
+     }
+     for (int i = 0; i < pg->psb.nkc; i++) {
+         uint64_t a = (uint64_t)CTX(0x28940 + 4 * pg->psb.kc_bank[i]) << 8;
+         if (a) {
+-            eg_cap_mem(s, "KCON", a, 4096, false);
+-            eg_grade_in(s, 'k', a, 4096);
+-            eg_mem_rw(s, a, kcp + 1024 * i, 4096, false);
++            eg_cap_mem(s, "KCON", a, 16 * psp, false);
++            eg_grade_in(s, 'k', a, 16 * psp);
++            eg_mem_rw(s, a, kcp + 4 * psp * i, 16 * psp, false);
+         } else {
+-            memcpy(kcp + 1024 * i, s->st[1], 4096);
++            memcpy(kcp + 4 * psp * i, s->st[1], 4096);
+         }
+     }
+-    md.kcv = kcv; md.kcv_len = 4096 * pg->vsb.nkc;
+-    md.kcp = kcp; md.kcp_len = 4096 * pg->psb.nkc;
++    md.kcv = kcv; md.kcv_len = 16 * vsp * pg->vsb.nkc;
++    md.kcp = kcp; md.kcp_len = 16 * psp * pg->psb.nkc;
+     g_autofree float *kcg = NULL;
+     md.ts_nseg = md.ts ? (uint32_t)pg->vsb.hs_nseg : 0;    /* the HS's barrier passes (eghs seg_) */
+     md.ts_hsw = 139u + (uint32_t)pg->vsb.hs_scr;
+-- 
+2.54.0
+
