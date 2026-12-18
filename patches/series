@@ -177,3 +177,5 @@
 0097-qemu-evergreen-sample-c-l-lz.patch
 # 0098 2026-12-18: QEMU a1f9d9890: pixel shaders with up to 16 textures (3DMark06 Firefly Forest terrain/rock) — applies after 0097
 0098-qemu-evergreen-sixteen-pixel-textures.patch
+# 0099 2026-12-18: QEMU c4c73dedd: per-draw CPU costs — BC decode / Metal texture / depth-copy caches, shadow maps bound as their depth planes, 4-way program cache, vertex windows, index-range cache (3DMark06 135 -> 2399) — applies after 0098
+0099-qemu-evergreen-per-draw-caches.patch

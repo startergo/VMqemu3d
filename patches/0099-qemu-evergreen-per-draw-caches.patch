@@ -1,0 +1,1099 @@
+From c4c73deddd06478bf3903a0c9fe3e206bdd5f82b Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 19:22:17 +0100
+Subject: [PATCH] ati-evergreen: per-draw CPU costs (decode / texture / depth
+ caches, shadow-map planes, vertex windows)
+
+The CP thread was the limit in 3DMark06 under Wine (0-1 fps in Proxycon). Each draw redid work whose input had
+not changed. Caches below are valid while the VRAM write log shows no write over their bytes (eg_written_since,
+the eg_vbc_get test).
+
+- eg_bcc: the CPU decode of a BC (FORMAT 0x31-0x35) texture in VRAM, faces and mip chain, kept per resource
+  words (64 entries, 512 MiB, LRU; entries dropped during a draw freed at its end).
+- EgMetalSurface.host_key: the executor keeps the Metal texture it made from such immutable host bytes
+  (mip_view host chain, view host path, depth_view) instead of replaceRegion on every draw.
+- eg_dcc: a compare (shadow) texture's depth copy keyed the same way.
+- eg_zimg / zplane_on: a compare texture that is exactly the unwritten depth-to-VRAM image of a Z_24 / 32_FLOAT
+  DB base binds that base's single-sample Depth32Float plane itself (no read-back wait, no upload); a Z_24 plane
+  is sampled unquantized.
+- Program pattern cache in sets of 4 ways (EG_PAT_WAYS): variants of one address triple no longer evict each
+  other (3DMark06: 15-27 misses a second, each hashing the 3 x 256 KiB windows, to 0).
+- Vertex windows: EgxBind.vb_ix / vb_end (translator: which fetches the fetch shader indexes by R0.x before R0 is
+  written, and how far past a record they read); eg_vb_window copies only the vertex range a plain draw reads
+  (DRAW_INDEX_AUTO count, or the indexed draw's min .. max index + VGT_INDX_OFFSET) for the vb-copy cache and the
+  gathered copy (3-5 GB/s of whole-buffer copies to ~100 MB/s).
+- eg_ix_range: an index buffer's min / max cached per VRAM range, scanned with vectorisable loops.
+- Perf-line counters for each (diag=perf).
+
+3DMark06 (Wine 11.23-mavericks r2, windowed 1280x1024): 135 (traced) -> 1658 -> 2174 -> 2399 3DMarks; Proxycon
+close-up 14 -> 32 fps. Translator: shader corpus 0 of 1703 differ, fuzz 20000 cases PASS.
+---
+ hw/display/ati-evergreen-metal.h  |  10 +
+ hw/display/ati-evergreen-metal.m  | 104 +++++-
+ hw/display/ati-evergreen-shader.c |  16 +
+ hw/display/ati-evergreen-shader.h |   6 +
+ hw/display/ati-evergreen-stub.c   | 579 ++++++++++++++++++++++++++++--
+ 5 files changed, 679 insertions(+), 36 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index a8fe4f3f4..97fb0108b 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -40,6 +40,12 @@ typedef struct EgMetalSurface {
+                                      * multisampled samples live in the executor's private texture, never VRAM */
+     const void *host;               /* data in guest system memory: uploaded (off unused); a render target in
+                                      * system memory is read back into rt_host after the draw */
++    uint64_t host_key;              /* nonzero: the host bytes never change under this key (the stub's bc-decode
++                                     * cache): the texture made from them is kept and reused (host_tex) */
++    int zplane_on;                  /* a compare texture whose VRAM bytes are the depth-to-VRAM image of DB base
++                                     * zplane, nothing written over them since: depth_view binds that base's
++                                     * single-sample depth plane itself (no read, no copy; eg_metal_zplane_ok) */
++    uint64_t zplane;
+     /* a texture in guest system memory, without the upload above: */
+     int gram;                       /* read in place: a linear view of guest RAM at byte gram_off
+                                      * (eg_metal_set_guest_ram), the pages being contiguous in guest RAM */
+@@ -309,6 +315,10 @@ bool eg_metal_set_guest_ram(EgMetal *m, void *base, uint64_t len);
+ /* a shared Metal buffer of len bytes for a texture gathered from guest memory (its CPU address in *contents);
+  * released with eg_metal_buf_free once the draw is encoded (the texture made from it keeps it alive) */
+ void *eg_metal_buf_new(EgMetal *m, size_t len, void **contents);
++/* true when the executor keeps a compare (depth) texture for surface s's host_key: the bytes need not be read */
++bool eg_metal_depth_kept(EgMetal *m, const EgMetalSurface *s);
++/* true when DB base zkey has a single-sample depth plane of exactly w x h (depth_view can bind it) */
++bool eg_metal_zplane_ok(EgMetal *m, uint64_t zkey, uint32_t w, uint32_t h);
+ void eg_metal_buf_free(void *b);
+ /* the same when the open batch is at least `ns` old */
+ void eg_metal_flush_old(EgMetal *m, uint64_t ns);
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index ddea5266a..7afd36627 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -50,6 +50,8 @@
+                                              (DB_Z_INFO FORMAT 2 — a D24S8 surface sampled by the D/S readback
+                                              extract as FMT_24_8) */
+     NSMutableDictionary *miptex;    /* "off/mip/w/h/fmt/nlev" -> private mipmapped texture (mip_view) */
++    NSMutableDictionary *hosttex;   /* host_key/view kind/w/h/fmt -> texture made from immutable host bytes */
++    uint64_t st_host_tex_made, st_host_tex_reuse, st_zplane_bind;
+     uint64_t st_mip_blits, st_mip_reuse;   /* mip_view fills, and uses without one */
+     NSMutableDictionary *mstex;     /* multisampled colour targets: "off/pitch/w/h/fmt/samples" -> 2DMultisample */
+     NSMutableDictionary *rpipe;    /* CB resolve pipelines by destination pixel format */
+@@ -214,6 +216,7 @@ static MTLPixelFormat fmt_of_surf(const EgMetalSurface *s)
+         m->zclear = [[NSMutableDictionary alloc] init];
+         m->sclear = [[NSMutableDictionary alloc] init];
+         m->miptex = [[NSMutableDictionary alloc] init];
++        m->hosttex = [[NSMutableDictionary alloc] init];
+         m->mstex = [[NSMutableDictionary alloc] init];
+         m->rpipe = [[NSMutableDictionary alloc] init];
+         m->vram_size = vram_size;
+@@ -276,6 +279,7 @@ void eg_metal_destroy(EgMetal *m)
+     [m->zclear release];
+     [m->sclear release];
+     [m->miptex release];
++    [m->hosttex release];
+     [m->mstex release];
+     [m->rpipe release];
+     [m->rlib release];
+@@ -511,6 +515,11 @@ static NSUInteger bpp_of_pf(MTLPixelFormat pf)
+     }
+ }
+ 
++static NSString *host_key_of(const EgMetalSurface *s, int kind, uint32_t nlev);
++static id<MTLTexture> depth_tex_single(EgMetal *m, uint64_t key);
++static id<MTLTexture> host_tex(EgMetal *m, const EgMetalSurface *s, int kind, uint32_t nlev);
++static void host_tex_keep(EgMetal *m, const EgMetalSurface *s, int kind, uint32_t nlev, id<MTLTexture> t);
++
+ static id<MTLTexture> view(EgMetal *m, const EgMetalSurface *s, MTLTextureUsage usage, char *why, size_t n)
+ {
+     MTLPixelFormat pf = fmt_of_surf(s);
+@@ -553,6 +562,23 @@ static NSUInteger bpp_of_pf(MTLPixelFormat pf)
+             return nil;
+         }
+     }
++    if (s->host && s->host_key && usage == MTLTextureUsageShaderRead) {
++        id<MTLTexture> kt = host_tex(m, s, 'v', 1);
++        if (kt) {
++            return kt;
++        }
++        /* made once: the host bytes never change under this key */
++        MTLTextureDescriptor *kd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:s->w
++                                                                                  height:s->h mipmapped:NO];
++        kd.usage = usage;
++        kd.storageMode = MTLStorageModeShared;
++        kt = [m->dev newTextureWithDescriptor:kd];
++        if (kt) {
++            [kt replaceRegion:MTLRegionMake2D(0, 0, s->w, s->h) mipmapLevel:0 withBytes:s->host bytesPerRow:s->pitch];
++            host_tex_keep(m, s, 'v', 1, kt);
++            return kt;
++        }
++    }
+     if (s->host) {
+         MTLTextureDescriptor *hd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:s->w
+                                                                                   height:s->h mipmapped:NO];
+@@ -594,6 +620,20 @@ static NSUInteger bpp_of_pf(MTLPixelFormat pf)
+  * eg_texc's hostbuf and gram / host surfaces are CPU bytes already. */
+ static id<MTLTexture> depth_view(EgMetal *m, const EgMetalSurface *s, char *why, size_t n)
+ {
++    /* zplane: the depth plane the VRAM image was converted from, bound as it is (the stub checked it with
++     * eg_metal_zplane_ok on this thread just before; the fences order it after the pass that wrote it) */
++    if (s->zplane_on) {
++        id<MTLTexture> zt = depth_tex_single(m, s->zplane);
++        if (zt && zt.width == s->w && zt.height == s->h) {
++            m->st_zplane_bind++;
++            return [zt retain];
++        }
++    }
++    /* host_key: the stub's depth-copy cache (eg_dcc) — the same bytes as the kept texture's */
++    id<MTLTexture> kt = host_tex(m, s, 'd', 1);
++    if (kt) {
++        return kt;
++    }
+     const void *p = s->gram ? m->gram + s->gram_off : s->hostbuf ? [(id<MTLBuffer>)s->hostbuf contents] :
+                    s->host ? s->host : s->off + (uint64_t)s->pitch * s->h <= m->vram_size ?
+                    (uint8_t *)[m->vram contents] + s->off : NULL;
+@@ -611,9 +651,24 @@ static NSUInteger bpp_of_pf(MTLPixelFormat pf)
+         return nil;
+     }
+     [t replaceRegion:MTLRegionMake2D(0, 0, s->w, s->h) mipmapLevel:0 withBytes:p bytesPerRow:s->pitch];
++    if (s->host) {
++        host_tex_keep(m, s, 'd', 1, t);
++    }
+     return t;      /* +1 like view(): released at out */
+ }
+ 
++bool eg_metal_zplane_ok(EgMetal *m, uint64_t zkey, uint32_t w, uint32_t h)
++{
++    id<MTLTexture> t = depth_tex_single(m, zkey);
++    return t && t.width == w && t.height == h && t.pixelFormat == MTLPixelFormatDepth32Float &&
++           (t.usage & MTLTextureUsageShaderRead);
++}
++
++bool eg_metal_depth_kept(EgMetal *m, const EgMetalSurface *s)
++{
++    return s->host_key && [m->hosttex objectForKey:host_key_of(s, 'd', 1)] != nil;
++}
++
+ #define EG_BATCH 256
+ 
+ static void cb_end(EgMetal *m, id<MTLCommandBuffer> cb);
+@@ -735,6 +790,45 @@ static uint32_t mip_levels(EgMetal *m, const EgMetalSurface *s, uint64_t *lo, ui
+     });
+ }
+ 
++/* host_tex: the texture kept for surface s's immutable host bytes (s->host_key) made by view kind kind ('v' view,
++ * 'm' mip_view), +1, or nil; host_tex_keep stores one.  Before it, every draw binding a texture of the stub's
++ * bc-decode cache copied it again (replaceRegion: AGX lossless compression, ~60% of the CP thread in 3DMark06
++ * Proxycon, 2026-12-18). */
++static NSString *host_key_of(const EgMetalSurface *s, int kind, uint32_t nlev)
++{
++    const uint64_t k[6] = { 2, s->host_key, (uint64_t)kind << 32 | nlev, s->w, s->h,
++                            (uint64_t)(uint32_t)s->fmt << 32 | (uint32_t)s->srgb };
++    return kstr(k, ^{
++        return [NSString stringWithFormat:@"h%llx/%c/%u/%u/%u/%d/%d", (unsigned long long)s->host_key, kind, nlev,
++                                          s->w, s->h, s->fmt, s->srgb];
++    });
++}
++
++static id<MTLTexture> host_tex(EgMetal *m, const EgMetalSurface *s, int kind, uint32_t nlev)
++{
++    if (!s->host_key) {
++        return nil;
++    }
++    id<MTLTexture> t = [m->hosttex objectForKey:host_key_of(s, kind, nlev)];
++    if (t) {
++        m->st_host_tex_reuse++;
++        return [t retain];
++    }
++    return nil;
++}
++
++static void host_tex_keep(EgMetal *m, const EgMetalSurface *s, int kind, uint32_t nlev, id<MTLTexture> t)
++{
++    if (!s->host_key || !t) {
++        return;
++    }
++    if (m->hosttex.count >= 128) {
++        [m->hosttex removeAllObjects];   /* (keys are never reused: an evicted entry's key just misses) */
++    }
++    [m->hosttex setObject:t forKey:host_key_of(s, kind, nlev)];
++    m->st_host_tex_made++;
++}
++
+ /* the filled texture mip_view would reuse as it is (no blit, so the draw may stay in the open pass), or nil: the same
+  * key and conditions as mip_view */
+ static id<MTLTexture> mip_reusable(EgMetal *m, const EgMetalSurface *s)
+@@ -766,7 +860,11 @@ static uint32_t mip_levels(EgMetal *m, const EgMetalSurface *s, uint64_t *lo, ui
+     if (s->host && s->lw && s->lh && bpp) {
+         /* a CPU-decoded mip chain (a compressed BC1-3 texture, ati-evergreen-stub.c's compressed branch): the
+          * levels are tight-packed in the host bytes, level l at sum_{j<l} (lw>>j)*(lh>>j)*bpp, its row pitch
+-         * (lw>>l)*bpp.  No mip_fresh cache: the decode itself is per draw, the bytes are fresh here. */
++         * (lw>>l)*bpp.  Kept when the bytes come from the stub's bc-decode cache (host_key). */
++        id<MTLTexture> kt = host_tex(m, s, 'm', nlev);
++        if (kt) {
++            return kt;
++        }
+         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:s->lw
+                                                                                   height:s->lh mipmapped:YES];
+         td.mipmapLevelCount = nlev;
+@@ -785,6 +883,7 @@ static uint32_t mip_levels(EgMetal *m, const EgMetalSurface *s, uint64_t *lo, ui
+             off += (uint64_t)p * h;
+         }
+         m->st_mip_blits++;
++        host_tex_keep(m, s, 'm', nlev, t);
+         return t;      /* +1 like the VRAM path's [t retain] */
+     }
+     if (!bpp || s->host || s->gram || s->hostbuf || !s->lw || !s->lh || s->pitch < s->w * bpp ||
+@@ -2444,7 +2543,8 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             uint64_t a = d->rt.off, b = d->rt.off + (uint64_t)d->rt.pitch * d->rt.h;
+             for (int i = 0; i < d->ntex && join; i++) {
+                 uint64_t ta = d->tex[i].off, tb = ta + (uint64_t)d->tex[i].pitch * d->tex[i].h;
+-                join = d->tex[i].host || mreuse[i] || tb <= a || ta >= b;
++                join = d->tex[i].host || d->tex[i].host_key || d->tex[i].zplane_on || mreuse[i] || tb <= a ||
++                       ta >= b;
+             }
+             for (int i = 0; i < d->nvtex && join; i++) {
+                 uint64_t ta = d->vtex[i].off, tb = ta + (uint64_t)d->vtex[i].pitch * d->vtex[i].h;
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index ee5c86027..42586ec3c 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -890,6 +890,17 @@ static void vfetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+      * array fetched from buffer 143, as the VS does), an LS buffer LS resource 656 + b (EG_FETCH_CONSTANTS_OFFSET_LS;
+      * tcs-input-float): they join the draw's buffer list, registered as id b - 496 / b - 336 */
+     int k = vb_slot(c, c->stage != 0 ? buf : c->ring == 5 ? buf - 496 : c->ring == 4 ? buf - 336 : buf - 816);
++    {   /* the index source and extent (EgxBind.vb_ix / vb_end): the fetch shader (stage 1) starts with R0 = (vertex,
++         * instance / STEP_RATE_0, instance / STEP_RATE_1, instance) */
++        EgxBind *vb = c->stage == 0 && c->vbind ? c->vbind : c->bind;
++        vb->vb_ix[k] |= c->stage == 1 && !vb->fs_r0w && src == 0 ? (sch == 0 ? 1 : 2) : 4;
++        if ((uint32_t)off + 16u > vb->vb_end[k]) {
++            vb->vb_end[k] = (uint32_t)off + 16u;
++        }
++        if (c->stage == 1 && dst == 0) {
++            vb->fs_r0w = 1;     /* (this fetch read R0 before writing it) */
++        }
++    }
+     if (constf) {   /* format and DST_SEL from the buffer resource (SQ_VTX_CONSTANT_WORD2/3), see vb_any */
+         bp(c->o, "    { float4 f = vb_any(vb, va.vbo[%d] + " FU("R[%d].%c") " * va.vbs[%d] + %du, va.vbf[%d]);\n",
+            k, src, CH[sch], k, off, k);
+@@ -1568,6 +1579,9 @@ static void program(Ctx *c, const uint8_t *fs, size_t fs_len, EgxBind *fsb)
+                 cf_push(c);
+             }
+             bp(c->o, "    // ALU @%u (CF ALU %d)\n", w0 & 0x3fffff, inst);
++            if (c->stage == 1) {
++                c->bind->fs_r0w = 1;    /* an ALU clause in the fetch shader: R0 may be anything after it */
++            }
+             if (inst == 13 || inst == 14) {
+                 bp(c->o, "    { uint st_b = st;\n");
+             }
+@@ -2480,6 +2494,8 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     vsb->nvb = fsb.nvb;
+     vsb->fs_used = fsb.used;
+     memcpy(vsb->vb_id, fsb.vb_id, sizeof(fsb.vb_id));
++    memcpy(vsb->vb_ix, fsb.vb_ix, sizeof(fsb.vb_ix));
++    memcpy(vsb->vb_end, fsb.vb_end, sizeof(fsb.vb_end));
+     int ccd = c.ccd;                   /* survives the PS stage's memset below */
+ 
+     memset(&c, 0, sizeof(c));
+diff --git a/hw/display/ati-evergreen-shader.h b/hw/display/ati-evergreen-shader.h
+index e39a24db2..34d6f47d3 100644
+--- a/hw/display/ati-evergreen-shader.h
++++ b/hw/display/ati-evergreen-shader.h
+@@ -54,6 +54,12 @@ typedef struct EgxBind {
+                                      * ES / GS / LS / HS banks stay at 256 */
+     int nvb;
+     int vb_id[EGX_MAX_VB];          /* fetch-shader buffer ids used (resource 992 + id) */
++    uint8_t vb_ix[EGX_MAX_VB];      /* what indexes each buffer's fetches: bit 0 the vertex (R0.x in the fetch shader
++                                     * before anything wrote R0), bit 1 an instance channel (R0.y / .z / .w, same
++                                     * condition), bit 2 anything else.  Only 1 lets the host copy the vertex range
++                                     * a draw reads instead of the whole resource (eg_gather_bufs) */
++    uint32_t vb_end[EGX_MAX_VB];    /* the furthest byte a fetch reads past its record start: max OFFSET + 16 */
++    uint8_t fs_r0w;                 /* fetch shader: R0 has been written (a fetch into R0, or any ALU clause) */
+     int nparam;                     /* VS: parameters exported; PS: parameters read */
+     uint32_t pread;                 /* PS: bit i = input i read (the routed interface carries only these) */
+     int routed;                     /* PS: the pair's interface is routed (VI.q_i per PS input, egx_translate) */
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 714734303..a637bb09c 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -768,7 +768,15 @@ none:
+ /* why the device waited (eg_perf): 0 VRAM access by the CPU side, 1 CP memory write, 2 scratch register,
+  * 3 viewer */
+ enum { EG_SYNC_VRAM, EG_SYNC_MEMW, EG_SYNC_SCRATCH, EG_SYNC_VIEW, EG_SYNC_N };
+-static uint64_t eg_vbc_hit, eg_vbc_miss, eg_vbc_small;     /* vb-copy cache (eg_vbc_get): perf counters */
++static uint64_t eg_vbc_hit, eg_vbc_miss, eg_vbc_small;
++static uint64_t eg_vbc_miss_stale, eg_vbc_miss_bytes;   /* misses whose key had an entry (written over); bytes copied */
++static uint64_t eg_gather_n, eg_gather_bytes;           /* fetch buffers copied per draw (not VRAM: no vb-copy cache) */
++static uint64_t eg_vbw_saved, eg_vbw_draws;             /* bytes the vertex windows left out; draws with a window */
++static uint64_t eg_ixr_hit, eg_ixr_scan;                /* index ranges from the cache / read and scanned */
++static uint64_t eg_pat_miss_new, eg_pat_miss_bytes, eg_pat_miss_gsd;     /* program-cache misses by kind */     /* vb-copy cache (eg_vbc_get): perf counters */
++static uint64_t eg_bcc_hit, eg_bcc_miss, eg_bcc_uncached, eg_bcc_bytes;
++static uint64_t eg_dcc_hit, eg_dcc_miss;   /* depth-copy cache (eg_dcc_find) */
++static uint64_t eg_zimg_hit;                /* compare textures bound as their depth plane (eg_zimg_find) */  /* bc-decode cache (eg_bcc_find) */
+ /* tex-copy (eg_texc): CPU-sourced VRAM textures copied (cached / small per-draw), and the ones left in place because
+  * the copy cannot stand in for them (mip levels, pitch alignment, a failed copy) */
+ static uint64_t eg_texc_cached, eg_texc_small, eg_texc_mip, eg_texc_align, eg_texc_fail;
+@@ -1437,8 +1445,25 @@ static void eg_perf(AtiEgStub *s)
+                 {
+                     static uint64_t h0, m0;
+                     static uint64_t s0;
+-                    fprintf(s->log, "# perf vb-copy cache hits %" PRIu64 ", misses %" PRIu64 ", small (copied) %" PRIu64
+-                            "\n", eg_vbc_hit - h0, eg_vbc_miss - m0, eg_vbc_small - s0);
++                    static uint64_t ms0, mb0, gn0, gb0;
++                    fprintf(s->log, "# perf vb-copy cache hits %" PRIu64 ", misses %" PRIu64 " (written over %" PRIu64
++                            ", KiB copied %" PRIu64 "), small (copied) %" PRIu64 "; gathered %" PRIu64 " (KiB %" PRIu64
++                            ")\n", eg_vbc_hit - h0, eg_vbc_miss - m0, eg_vbc_miss_stale - ms0,
++                            (eg_vbc_miss_bytes - mb0) >> 10, eg_vbc_small - s0, eg_gather_n - gn0,
++                            (eg_gather_bytes - gb0) >> 10);
++                    static uint64_t vs0, vd0;
++                    static uint64_t ih0, is0;
++                    fprintf(s->log, "# perf vertex windows: draws %" PRIu64 ", KiB not copied %" PRIu64
++                            "; index ranges cached %" PRIu64 ", scanned %" PRIu64 "\n", eg_vbw_draws - vd0,
++                            (eg_vbw_saved - vs0) >> 10, eg_ixr_hit - ih0, eg_ixr_scan - is0);
++                    ih0 = eg_ixr_hit;
++                    is0 = eg_ixr_scan;
++                    vs0 = eg_vbw_saved;
++                    vd0 = eg_vbw_draws;
++                    ms0 = eg_vbc_miss_stale;
++                    mb0 = eg_vbc_miss_bytes;
++                    gn0 = eg_gather_n;
++                    gb0 = eg_gather_bytes;
+                     h0 = eg_vbc_hit;
+                     m0 = eg_vbc_miss;
+                     s0 = eg_vbc_small;
+@@ -1451,6 +1476,19 @@ static void eg_perf(AtiEgStub *s)
+                     tm0 = eg_texc_mip;
+                     ta0 = eg_texc_align;
+                     tf0 = eg_texc_fail;
++                    static uint64_t bh0, bm0, bu0, dh0, dm0;
++                    static uint64_t zh0;
++                    fprintf(s->log, "# perf depth planes bound %" PRIu64 ", depth-copy cache hits %" PRIu64
++                            ", copies %" PRIu64 "\n", eg_zimg_hit - zh0, eg_dcc_hit - dh0, eg_dcc_miss - dm0);
++                    zh0 = eg_zimg_hit;
++                    dh0 = eg_dcc_hit;
++                    dm0 = eg_dcc_miss;
++                    fprintf(s->log, "# perf bc-decode cache hits %" PRIu64 ", decoded and kept %" PRIu64
++                            ", decoded not kept %" PRIu64 ", kept MiB %" PRIu64 "\n", eg_bcc_hit - bh0,
++                            eg_bcc_miss - bm0, eg_bcc_uncached - bu0, eg_bcc_bytes / MiB);
++                    bh0 = eg_bcc_hit;
++                    bm0 = eg_bcc_miss;
++                    bu0 = eg_bcc_uncached;
+                 }
+             }
+ #endif
+@@ -1494,8 +1532,13 @@ static void eg_perf(AtiEgStub *s)
+             memset(s->op_ns, 0, sizeof(s->op_ns));
+             fprintf(s->log, "# perf packet time ms (inclusive):%s\n", buf);
+         }
+-        fprintf(s->log, "# perf program cache hits %" PRIu64 ", misses %" PRIu64 "\n", s->st_pat_hit - s->st_pat_hit_prev,
+-                s->st_pat_miss - s->st_pat_miss_prev);
++        static uint64_t pn0, pb0, pg0;
++        fprintf(s->log, "# perf program cache hits %" PRIu64 ", misses %" PRIu64 " (no entry %" PRIu64 ", bytes changed %"
++                PRIu64 ", GS %" PRIu64 ")\n", s->st_pat_hit - s->st_pat_hit_prev, s->st_pat_miss - s->st_pat_miss_prev,
++                eg_pat_miss_new - pn0, eg_pat_miss_bytes - pb0, eg_pat_miss_gsd - pg0);
++        pn0 = eg_pat_miss_new;
++        pb0 = eg_pat_miss_bytes;
++        pg0 = eg_pat_miss_gsd;
+         s->st_pat_hit_prev = s->st_pat_hit;
+         s->st_pat_miss_prev = s->st_pat_miss;
+         fprintf(s->log, "# perf scratch writes deferred %" PRIu64 ", EOP fences deferred %" PRIu64 ", retire listeners %"
+@@ -1676,8 +1719,13 @@ typedef struct EgProgAt {
+     uint64_t esa, gsa;              /* a tessellation draw's LS / HS programs (0: not a tessellation entry) */
+     uint32_t tfp;                   /* and its VGT_TF_PARAM */
+     EgProg *pg;
++    uint64_t used;                  /* last hit or fill (eg_pat_tick): the way a miss replaces is the oldest */
+ } EgProgAt;
++/* EG_PAT_N entries in sets of EG_PAT_WAYS by address triple: the same program addresses with two variants (loop
++ * constants, flat, rop ...) alternating draw by draw each keep their own entry instead of evicting each other */
+ #define EG_PAT_N 512
++#define EG_PAT_WAYS 4
++static uint64_t eg_pat_tick;
+ 
+ #define CTX(reg)        (s->st[0][((reg) - 0x28000) / 4])
+ 
+@@ -2547,6 +2595,10 @@ static void eg_cbf_check(AtiEgStub *s)
+  * with DB_DEPTH_SIZE's pitch: DB_Z_INFO FORMAT 1 Z_16 as 16-bit unorm, 3 Z_32_FLOAT as float; Z_24 is not written
+  * (no capture of how it is sampled).
+  */
++#ifdef CONFIG_DARWIN
++static void eg_zimg_note(AtiEgStub *s, uint64_t zb, uint64_t off, uint64_t len, uint32_t bpitch);
++#endif
++
+ static void eg_depth_to_vram(AtiEgStub *s, uint64_t zb, uint32_t zinfo, uint32_t zsize, uint32_t rows)
+ {
+     uint32_t zf = zinfo & 3, pitch = ((zsize & 0x7ff) + 1) * 8, w = 0, h = 0, bpp = zf == 1 ? 2 : 4;
+@@ -2575,6 +2627,11 @@ static void eg_depth_to_vram(AtiEgStub *s, uint64_t zb, uint32_t zinfo, uint32_t
+         eg_note(s, note);
+     }
+     eg_pend(s, off, (uint64_t)pitch * bpp * h);
++#ifdef CONFIG_DARWIN
++    if (zf == 2 || zf == 3) {
++        eg_zimg_note(s, zb, off, (uint64_t)pitch * bpp * h, pitch * bpp);
++    }
++#endif
+     if (eg_on(s, EGD_READBACK)) {      /* (waits for the conversion: only while the category is on) */
+         eg_sync_range(s, off, (uint64_t)pitch * bpp * h, EG_SYNC_VRAM);
+         eg_rb_print(s, "depth to VRAM", zb, w, h, pitch * bpp, zf, (const uint8_t *)memory_region_get_ram_ptr(&s->vram) + off,
+@@ -2875,6 +2932,9 @@ static void *eg_vbc_get(AtiEgStub *s, int n, const uint64_t *addr, const uint64_
+             break;
+         }
+     }
++    if (i < EG_VBC_N) {
++        eg_vbc_miss_stale++;        /* (undone below on a hit) */
++    }
+     if (i < EG_VBC_N && qatomic_read(&s->dirty_log) && eg_vbc[i].gen >= s->wfloor) {
+         bool fresh = true;
+         for (int k = 0; k < n && fresh; k++) {
+@@ -2883,6 +2943,7 @@ static void *eg_vbc_get(AtiEgStub *s, int n, const uint64_t *addr, const uint64_
+         if (fresh) {
+             memcpy(lay, eg_vbc[i].lay, n * sizeof(*lay));
+             eg_vbc_hit++;
++            eg_vbc_miss_stale--;
+             return eg_vbc[i].buf;
+         }
+     }
+@@ -2921,12 +2982,236 @@ static void *eg_vbc_get(AtiEgStub *s, int n, const uint64_t *addr, const uint64_
+     eg_vbc[i].gen = s->wgen;
+     eg_vbc[i].buf = mb;
+     eg_vbc_miss++;
++    eg_vbc_miss_bytes += total;
+     return mb;
+ #else
+     return NULL;
+ #endif
+ }
+ 
++#ifdef CONFIG_DARWIN
++/* bc-decode cache: the CPU decode of a compressed (FORMAT 0x31-0x35) texture in VRAM, all faces and mip levels, kept
++ * while the VRAM write log shows no write over its block ranges since the read (eg_vbc's test: queued GPU draws, the
++ * device's own writes, the guest's stores found by the batch dirty scan).  Keyed by the 8 resource words and whether
++ * the mip chain was decoded.  The entry's bytes are bound as the draw's host texture (copied by the executor while
++ * the draw is encoded); an entry evicted during a draw is freed at the end of that draw (eg_bcc_reap).  Before it,
++ * every draw decoded every bound BC texture again (3DMark06 Proxycon, 2026-12-18: eg_bc_decode + eg_bc_rg ~38% of
++ * the device thread's samples). */
++#define EG_BCC_N 64
++#define EG_BCC_BYTES (512 * MiB)
++static struct {
++    uint32_t w[8];
++    int mipt;
++    int64_t voff, moff;
++    uint64_t vlen, mlen;
++    uint64_t gen, used;
++    uint32_t nlev;          /* mip levels decoded (0: level 0 only) */
++    uint64_t key;           /* unique per entry: the executor keeps its texture under it (EgMetalSurface.host_key) */
++    uint8_t *buf;
++    size_t len;
++} eg_bcc[EG_BCC_N];
++static uint64_t eg_bcc_tick;
++static uint8_t *eg_bcc_dead[EG_BCC_N];
++static int eg_bcc_ndead;
++
++static void eg_bcc_reap(void)
++{
++    while (eg_bcc_ndead) {
++        g_free(eg_bcc_dead[--eg_bcc_ndead]);
++    }
++}
++
++static void eg_bcc_drop(int k)
++{
++    if (!eg_bcc[k].buf) {
++        return;
++    }
++    if (eg_bcc_ndead < EG_BCC_N) {
++        eg_bcc_dead[eg_bcc_ndead++] = eg_bcc[k].buf;
++    } else {
++        g_free(eg_bcc[k].buf);          /* (cannot happen: at most EGX_MAX_TEX drops per draw) */
++    }
++    eg_bcc_bytes -= eg_bcc[k].len;
++    eg_bcc[k].buf = NULL;
++    eg_bcc[k].len = 0;
++}
++
++/* the cached decode of resource words w (mip chain decoded or not), or -1 */
++static int eg_bcc_find(AtiEgStub *s, const uint32_t *w, int mipt)
++{
++    if (!qatomic_read(&s->dirty_log)) {
++        return -1;
++    }
++    eg_cpu_scan_batch(s);
++    for (int k = 0; k < EG_BCC_N; k++) {
++        if (!eg_bcc[k].buf || eg_bcc[k].mipt != mipt || memcmp(eg_bcc[k].w, w, sizeof(eg_bcc[k].w))) {
++            continue;
++        }
++        if (eg_bcc[k].gen >= s->wfloor &&
++            eg_vram_flat(s, (uint64_t)w[2] << 8, eg_bcc[k].vlen) == eg_bcc[k].voff &&
++            !eg_written_since(s, eg_bcc[k].voff, eg_bcc[k].vlen, eg_bcc[k].gen) &&
++            (!eg_bcc[k].mlen || (eg_vram_flat(s, (uint64_t)w[3] << 8, eg_bcc[k].mlen) == eg_bcc[k].moff &&
++                                 !eg_written_since(s, eg_bcc[k].moff, eg_bcc[k].mlen, eg_bcc[k].gen)))) {
++            eg_bcc[k].used = ++eg_bcc_tick;
++            eg_bcc_hit++;
++            return k;
++        }
++        eg_bcc_drop(k);                 /* written over: decoded again below */
++        break;
++    }
++    return -1;
++}
++
++/* depth images: the VRAM range each depth-to-VRAM conversion wrote (eg_depth_to_vram) and the write-log generation
++ * just after it.  A compare texture over exactly that range, with nothing written over it since, is the plane's
++ * own image: depth_view binds the plane instead of reading VRAM back (the read waited for the GPU — eg_metal_wait
++ * 2271 of 7168 CP samples in 3DMark06 Proxycon, staging159 — and was uploaded again).  Z_24 and 32_FLOAT only:
++ * those images are the plane's values (Z_24 quantized to 24 bits: the plane is the unquantized value). */
++#define EG_ZIMG_N 16
++static struct {
++    uint64_t zb, off, len, gen;
++    uint32_t bpitch;
++} eg_zimg[EG_ZIMG_N];
++static uint32_t eg_zimg_next;
++
++static void eg_zimg_note(AtiEgStub *s, uint64_t zb, uint64_t off, uint64_t len, uint32_t bpitch)
++{
++    int k = -1;
++    for (int j = 0; j < EG_ZIMG_N && k < 0; j++) {
++        if (eg_zimg[j].len && eg_zimg[j].zb == zb) {
++            k = j;
++        }
++    }
++    if (k < 0) {
++        k = eg_zimg_next++ % EG_ZIMG_N;
++    }
++    eg_zimg[k].zb = zb;
++    eg_zimg[k].off = off;
++    eg_zimg[k].len = len;
++    eg_zimg[k].bpitch = bpitch;
++    eg_zimg[k].gen = s->wgen;       /* (the conversion's own log entry is this generation) */
++}
++
++/* the DB base whose depth image is exactly VRAM [off, off + len) at row pitch bpitch, unwritten since; else -1 */
++static int64_t eg_zimg_find(AtiEgStub *s, uint64_t off, uint64_t len, uint32_t bpitch)
++{
++    if (!qatomic_read(&s->dirty_log)) {
++        return -1;
++    }
++    eg_cpu_scan_batch(s);
++    for (int k = 0; k < EG_ZIMG_N; k++) {
++        if (eg_zimg[k].len && eg_zimg[k].off == off && eg_zimg[k].bpitch == bpitch && len <= eg_zimg[k].len &&
++            eg_zimg[k].gen >= s->wfloor && !eg_written_since(s, off, eg_zimg[k].len, eg_zimg[k].gen)) {
++            return (int64_t)eg_zimg[k].zb;
++        }
++    }
++    return -1;
++}
++
++/* depth-copy cache: the key of the compare texture the executor made from VRAM depth bytes [off, off + len) (pitch,
++ * w), valid while the write log shows no write over the range since the read — the shadow map sampled by many draws
++ * of a frame is read and copied once (3DMark06 Proxycon, staging158: depth_view replaceRegion 3722 of 6601 CP thread
++ * samples, plus the eg_mem_rw read and its wait). */
++#define EG_DCC_N 32
++static struct {
++    uint64_t off, len, gen, key;
++    uint32_t pitch, w;
++} eg_dcc[EG_DCC_N];
++static uint32_t eg_dcc_next;
++
++static uint64_t eg_dcc_find(AtiEgStub *s, uint64_t off, uint64_t len, uint32_t pitch, uint32_t w)
++{
++    if (!qatomic_read(&s->dirty_log)) {
++        return 0;
++    }
++    eg_cpu_scan_batch(s);
++    for (int k = 0; k < EG_DCC_N; k++) {
++        if (eg_dcc[k].key && eg_dcc[k].off == off && eg_dcc[k].len == len && eg_dcc[k].pitch == pitch &&
++            eg_dcc[k].w == w) {
++            if (eg_dcc[k].gen >= s->wfloor && !eg_written_since(s, off, len, eg_dcc[k].gen)) {
++                return eg_dcc[k].key;
++            }
++            eg_dcc[k].key = 0;
++            return 0;
++        }
++    }
++    return 0;
++}
++
++static uint64_t eg_dcc_put(AtiEgStub *s, uint64_t off, uint64_t len, uint32_t pitch, uint32_t w, uint64_t gen)
++{
++    if (!qatomic_read(&s->dirty_log)) {
++        return 0;
++    }
++    int k = -1;
++    for (int j = 0; j < EG_DCC_N && k < 0; j++) {
++        if (eg_dcc[j].off == off && eg_dcc[j].len == len && eg_dcc[j].pitch == pitch && eg_dcc[j].w == w) {
++            k = j;
++        }
++    }
++    if (k < 0) {
++        k = eg_dcc_next++ % EG_DCC_N;
++    }
++    eg_dcc[k].off = off;
++    eg_dcc[k].len = len;
++    eg_dcc[k].pitch = pitch;
++    eg_dcc[k].w = w;
++    eg_dcc[k].gen = gen;
++    eg_dcc[k].key = ++eg_bcc_tick;
++    return eg_dcc[k].key;
++}
++
++/* keep decode buf (len bytes) of resource words w; its key when the cache took it (the caller no longer frees it),
++ * else 0.
++ * Only when the block ranges are VRAM (blen bytes at w[2], mlen at w[3]): system-memory pages have no write log. */
++static uint64_t eg_bcc_put(AtiEgStub *s, const uint32_t *w, int mipt, uint32_t nlev, uint64_t blen, uint64_t mlen,
++                       uint8_t *buf, size_t len, uint64_t gen)
++{
++    int64_t voff = eg_vram_flat(s, (uint64_t)w[2] << 8, blen),
++            moff = mlen ? eg_vram_flat(s, (uint64_t)w[3] << 8, mlen) : 0;
++    if (!qatomic_read(&s->dirty_log) || voff < 0 || moff < 0 || len > EG_BCC_BYTES / 4) {
++        eg_bcc_uncached++;
++        return 0;
++    }
++    eg_bcc_miss++;
++    int k = -1;
++    for (;;) {                          /* a free slot within the byte budget; else drop the least recently used */
++        int lru = -1, fr = -1;
++        for (int j = 0; j < EG_BCC_N; j++) {
++            if (!eg_bcc[j].buf) {
++                fr = fr < 0 ? j : fr;
++            } else if (lru < 0 || eg_bcc[j].used < eg_bcc[lru].used) {
++                lru = j;
++            }
++        }
++        if (fr >= 0 && eg_bcc_bytes + len <= EG_BCC_BYTES) {
++            k = fr;
++            break;
++        }
++        if (lru < 0 || eg_bcc_ndead >= EGX_MAX_TEX) {
++            eg_bcc_uncached++;
++            return 0;
++        }
++        eg_bcc_drop(lru);
++    }
++    memcpy(eg_bcc[k].w, w, sizeof(eg_bcc[k].w));
++    eg_bcc[k].mipt = mipt;
++    eg_bcc[k].voff = voff;
++    eg_bcc[k].vlen = blen;
++    eg_bcc[k].moff = moff;
++    eg_bcc[k].mlen = mlen;
++    eg_bcc[k].gen = gen;
++    eg_bcc[k].used = ++eg_bcc_tick;
++    eg_bcc[k].nlev = nlev;
++    eg_bcc[k].buf = buf;
++    eg_bcc[k].len = len;
++    eg_bcc[k].key = ++eg_bcc_tick;
++    eg_bcc_bytes += len;
++    return eg_bcc[k].key;
++}
++
++#endif
++
+ /* tex-copy: VRAM texture i of the draw (resource words w, rows rows) is replaced by a copy made now when any of its
+  * pages was last written by the guest CPU.  GPU-written textures stay in place: the in-order queue already orders
+  * their writes before this draw.  Large copies are cached in eg_vbc (valid until the write log shows a write); a
+@@ -2987,11 +3272,140 @@ static void eg_texc(AtiEgStub *s, EgMetalDraw *md, const uint32_t *w, uint32_t s
+ #endif
+ }
+ 
++/* the bytes of fetch buffer i a draw reads: the whole resource (word 1 size, at most 16 MiB), or — when the draw's
++ * vertex range is known (vr: valid, first, last vertex index as the fetch shader sees it, VGT_INDX_OFFSET included)
++ * and every fetch of the buffer is indexed by the vertex (EgxBind.vb_ix 1) — the records of that range: from
++ * first x STRIDE to last x STRIDE + vb_end.  *lo is the window's start in the resource: the shader's offset for the
++ * buffer is its position in the copy minus *lo (uint arithmetic: vb_any's address wraps to the window).
++ * Before it, every draw of a 3DMark06 Proxycon frame copied whole streaming buffers (~260 KiB a draw, ~5 GB/s of
++ * copies at ~10000 draws/s, staging161 perf log) to read a few records. */
++static void eg_vb_window(AtiEgStub *s, int res_base, const EgxBind *b, int i, const uint32_t *vr, uint64_t *addr,
++                         uint32_t *len, uint32_t *lo)
++{
++    const uint32_t *w = &s->st[4][(res_base + b->vb_id[i]) * 8];
++    uint32_t full = MIN(w[1] + 1, 16 * MiB), stride = (w[2] >> 8) & 0x7ff;
++
++    *addr = ((uint64_t)(w[2] & 0xff) << 32) | w[0];
++    *len = full;
++    *lo = 0;
++    if (vr && vr[0] && b->vb_ix[i] == 1 && b->vb_end[i]) {
++        uint64_t a = stride ? (uint64_t)vr[1] * stride : 0,
++                 e = (stride ? (uint64_t)vr[2] * stride : 0) + b->vb_end[i];
++        if (e > full) {
++            e = full;
++        }
++        if (a < e) {
++            a &= ~15ull;                /* (keeps the copy's alignment) */
++            *addr += a;
++            *len = (uint32_t)(e - a);
++            *lo = (uint32_t)a;
++            eg_vbw_saved += full - *len;
++        }
++    }
++}
++
++/* smallest and largest index of count indices of isz bytes (the restart index rix left out when rst): plain loops
++ * the compiler vectorises (the per-element ldl/lduw form with the restart test in the loop was ~14% of the CP
++ * thread in 3DMark06 Proxycon, staging162) */
++static void eg_ix_minmax(const uint8_t *ib, uint32_t count, uint32_t isz, bool rst, uint32_t rix, uint32_t *mn,
++                         uint32_t *mx)
++{
++    uint32_t a = UINT32_MAX, b = 0;
++#if !HOST_BIG_ENDIAN
++    if (isz == 2 && !rst) {
++        const uint16_t *p = (const uint16_t *)ib;
++        uint16_t a16 = 0xffff, b16 = 0;
++        for (uint32_t k = 0; k < count; k++) {
++            a16 = p[k] < a16 ? p[k] : a16;
++            b16 = p[k] > b16 ? p[k] : b16;
++        }
++        *mn = count ? a16 : UINT32_MAX;
++        *mx = b16;
++        return;
++    }
++    if (isz == 4 && !rst) {
++        const uint32_t *p = (const uint32_t *)ib;
++        for (uint32_t k = 0; k < count; k++) {
++            a = p[k] < a ? p[k] : a;
++            b = p[k] > b ? p[k] : b;
++        }
++        *mn = a;
++        *mx = b;
++        return;
++    }
++#endif
++    for (uint32_t k = 0; k < count; k++) {
++        uint32_t x = isz == 4 ? ldl_le_p(ib + 4 * k) : lduw_le_p(ib + 2 * k);
++        if (rst && x == (isz == 4 ? rix : (rix & 0xffff))) {
++            continue;
++        }
++        a = MIN(a, x);
++        b = MAX(b, x);
++    }
++    *mn = a;
++    *mx = b;
++}
++
++/* index-range cache: a VRAM index buffer's smallest / largest index, kept while the write log shows no write over it
++ * (the same test as eg_vbc_get): a static mesh's indices are read and scanned once, not every frame */
++#define EG_IXR_N 256
++static struct {
++    int64_t off;
++    uint64_t gen;
++    uint32_t len, isz, rst, rix, mn, mx;
++} eg_ixr[EG_IXR_N];
++static bool eg_ix_range(AtiEgStub *s, uint64_t ixa, uint32_t count, uint32_t isz, bool rst, uint32_t rix,
++                        uint32_t *mn, uint32_t *mx)
++{
++    uint64_t ilen = (uint64_t)count * isz;
++    if (!count || ilen > 4 * MiB) {
++        return false;
++    }
++    int64_t off = eg_vram_flat(s, ixa, ilen);
++    uint32_t h = off >= 0 ? (uint32_t)(((uint64_t)off * 0x9e3779b97f4a7c15ull ^ ilen) >> 40) % EG_IXR_N : 0;
++#ifdef CONFIG_DARWIN
++    bool log = off >= 0 && qatomic_read(&s->dirty_log);
++#else
++    bool log = false;
++#endif
++    if (log) {
++#ifdef CONFIG_DARWIN
++        eg_cpu_scan_batch(s);
++        if (eg_ixr[h].off == off && eg_ixr[h].len == ilen && eg_ixr[h].isz == isz && eg_ixr[h].rst == rst &&
++            eg_ixr[h].rix == rix && eg_ixr[h].gen >= s->wfloor && !eg_written_since(s, off, ilen, eg_ixr[h].gen)) {
++            *mn = eg_ixr[h].mn;
++            *mx = eg_ixr[h].mx;
++            eg_ixr_hit++;
++            return true;
++        }
++#endif
++    }
++    uint64_t gen = s->wgen;
++    g_autofree uint8_t *ib = g_try_malloc(MAX(ilen, 4));
++    if (!ib || !eg_mem_rw(s, ixa, ib, (uint32_t)ilen, false)) {
++        return false;
++    }
++    eg_ix_minmax(ib, count, isz, rst, rix, mn, mx);
++    eg_ixr_scan++;
++    if (log) {
++        eg_ixr[h].off = off;
++        eg_ixr[h].len = (uint32_t)ilen;
++        eg_ixr[h].isz = isz;
++        eg_ixr[h].rst = rst;
++        eg_ixr[h].rix = rix;
++        eg_ixr[h].mn = *mn;
++        eg_ixr[h].mx = *mx;
++        eg_ixr[h].gen = gen;
++    }
++    return true;
++}
++
+ static uint8_t *eg_gather_bufs(AtiEgStub *s, int res_base, const EgxBind *b, EgxVArgs *va, size_t *len_out,
+-                               int *in_vram, void **mbuf)
++                               int *in_vram, void **mbuf, const uint32_t *vr)
+ {
+     size_t n = 0;
+     uint8_t *buf;
++    uint32_t wlo[EGX_MAX_VB] = { 0 };
+ 
+     *mbuf = NULL;
+     if (res_base == 992) {
+@@ -3003,9 +3417,7 @@ static uint8_t *eg_gather_bufs(AtiEgStub *s, int res_base, const EgxBind *b, Egx
+         uint32_t len[EGX_MAX_VB], lay[EGX_MAX_VB];
+         bool all = true;
+         for (int i = 0; i < b->nvb && all; i++) {
+-            const uint32_t *w = &s->st[4][(res_base + b->vb_id[i]) * 8];
+-            addr[i] = ((uint64_t)(w[2] & 0xff) << 32) | w[0];
+-            len[i] = MIN(w[1] + 1, 16 * MiB);
++            eg_vb_window(s, res_base, b, i, vr, &addr[i], &len[i], &wlo[i]);
+             int64_t o = eg_vram_flat(s, addr[i], len[i]);
+             all = o >= 0;
+             off[i] = o;
+@@ -3013,7 +3425,7 @@ static uint8_t *eg_gather_bufs(AtiEgStub *s, int res_base, const EgxBind *b, Egx
+         if (all && (*mbuf = eg_vbc_get(s, b->nvb, addr, off, len, lay))) {
+             for (int i = 0; i < b->nvb; i++) {
+                 const uint32_t *w = &s->st[4][(res_base + b->vb_id[i]) * 8];
+-                va->vbo[i] = lay[i];
++                va->vbo[i] = lay[i] - wlo[i];
+                 va->vbs[i] = (w[2] >> 8) & 0x7ff;
+                 va->vbf[i] = ((w[2] >> 20) & 0x3f) | ((w[2] >> 26) & 3) << 6 | ((w[2] >> 28) & 1) << 20 |
+                    ((w[3] >> 3) & 0xfff) << 8;   /* + FORMAT_COMP_ALL (word2 [28]) for vb_int */
+@@ -3049,18 +3461,22 @@ static uint8_t *eg_gather_bufs(AtiEgStub *s, int res_base, const EgxBind *b, Egx
+         return NULL;
+     }
+ 
++    uint64_t ga[EGX_MAX_VB];
++    uint32_t gl[EGX_MAX_VB];
+     for (int i = 0; i < b->nvb; i++) {
+-        const uint32_t *w = &s->st[4][(res_base + b->vb_id[i]) * 8];
+-        n = ROUND_UP(n, 16) + MIN(w[1] + 1, 16 * MiB);
++        eg_vb_window(s, res_base, b, i, vr, &ga[i], &gl[i], &wlo[i]);
++        n = ROUND_UP(n, 16) + gl[i];
+     }
+     buf = g_malloc0(MAX(n, 16));
++    eg_gather_n++;
++    eg_gather_bytes += n;
+     n = 0;
+     for (int i = 0; i < b->nvb; i++) {
+         const uint32_t *w = &s->st[4][(res_base + b->vb_id[i]) * 8];
+-        uint32_t len = MIN(w[1] + 1, 16 * MiB);
++        uint32_t len = gl[i];
+         n = ROUND_UP(n, 16);
+-        eg_mem_rw(s, ((uint64_t)(w[2] & 0xff) << 32) | w[0], buf + n, len, false);
+-        va->vbo[i] = n;
++        eg_mem_rw(s, ga[i], buf + n, len, false);
++        va->vbo[i] = n - wlo[i];
+         va->vbs[i] = (w[2] >> 8) & 0x7ff;
+         va->vbf[i] = ((w[2] >> 20) & 0x3f) | ((w[2] >> 26) & 3) << 6 | ((w[2] >> 28) & 1) << 20 |
+                    ((w[3] >> 3) & 0xfff) << 8;   /* + FORMAT_COMP_ALL (word2 [28]) for vb_int */
+@@ -4020,7 +4436,7 @@ static void eg_so_exec(AtiEgStub *s, EgProg *pg, uint32_t count, uint64_t ixa, u
+         }
+         md.kcv = kcv;
+         md.kcv_len = 16 * vsp * pg->vsb.nkc;
+-        vb = eg_gather_bufs(s, 992, &pg->vsb, &md.va, &md.vb_len, &md.vb_vram, &md.vb_buf);
++        vb = eg_gather_bufs(s, 992, &pg->vsb, &md.va, &md.vb_len, &md.vb_vram, &md.vb_buf, NULL);
+         md.vb = vb;
+     }
+ 
+@@ -4548,13 +4964,32 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         if (!s->pat) {
+             s->pat = g_new0(EgProgAt, EG_PAT_N);
+         }
+-        pa = &s->pat[(h >> 32) % EG_PAT_N];
++        pa = &s->pat[((h >> 32) % (EG_PAT_N / EG_PAT_WAYS)) * EG_PAT_WAYS];
+     }
+     pg = NULL;
+     /* a tessellation draw's entry also holds the LS / HS bytes the translation read: the full-window key below
+      * hashes 64 KB at each program address, which takes in whatever follows the programs (GpuTest TessMark:
+      * a new key, a new translation, on every draw) */
+     uint64_t tesa = tsd ? (uint64_t)CTX(0x288d0) << 8 : 0, tgsa = tsd ? (uint64_t)CTX(0x288b8) << 8 : 0;
++    {   /* the way that matches every variant field, else an empty way, else the least recently used */
++        EgProgAt *set = pa, *hit = NULL, *vic = NULL;
++        for (int k = 0; k < EG_PAT_WAYS && !hit; k++) {
++            EgProgAt *e = &set[k];
++            if (e->pg && e->rop == (uint32_t)md.rop && e->lch == lch && e->flat == flat && e->flat_in == flat_in &&
++                e->wind == pwind && e->dual == pdual && e->vsa == vsa && e->psa == psa && e->fsa == fsa &&
++                e->esa == tesa && e->gsa == tgsa && (!tsd || e->tfp == md.tfp)) {
++                hit = e;
++            } else if (!vic || (vic->pg && (!e->pg || e->used < vic->used))) {
++                vic = e;
++            }
++        }
++        pa = hit ? hit : vic;
++        if (gsd) {
++            eg_pat_miss_gsd++;
++        } else if (!hit) {
++            eg_pat_miss_new++;
++        }
++    }
+     if (!gsd && pa->pg && pa->rop == (uint32_t)md.rop && pa->lch == lch && pa->flat == flat && pa->flat_in == flat_in && pa->wind == pwind && pa->dual == pdual &&
+         pa->vsa == vsa && pa->psa == psa && pa->fsa == fsa && pa->esa == tesa && pa->gsa == tgsa &&
+         (!tsd || pa->tfp == md.tfp)) {
+@@ -4569,8 +5004,11 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         }
+         if (same) {
+             pg = pa->pg;
++        } else {
++            eg_pat_miss_bytes++;
+         }
+     }
++    pa->used = ++eg_pat_tick;
+     if (pg) {
+         s->st_pat_hit++;
+         key = pg->key;
+@@ -5409,8 +5847,33 @@ have_programs:
+         const uint32_t *w = &s->st[4][pg->psb.vb_id[i] * 8];
+         eg_grade_in(s, 'p', ((uint64_t)(w[2] & 0xff) << 32) | w[0], (uint64_t)w[1] + 1);
+     }
+-    g_autofree uint8_t *vb = eg_gather_bufs(s, 992, &pg->vsb, &md.va, &md.vb_len, &md.vb_vram, &md.vb_buf);
+-    g_autofree uint8_t *pvb = eg_gather_bufs(s, 0, &pg->psb, &md.pva, &md.pvb_len, &md.pvb_vram, &md.pvb_buf);
++    /* the vertex range the draw reads (eg_vb_window): DRAW_INDEX_AUTO's count vertices from VGT_INDX_OFFSET, an
++     * indexed draw's smallest to largest index (+ VGT_INDX_OFFSET; the primitive-restart index left out when
++     * VGT_MULTI_PRIM_IB_RESET_EN is on).  Plain draws only: GS and tessellation draws read their own way */
++    uint32_t vr[3] = { 0, 0, 0 };
++    if (!gsd && !tsd && count && qatomic_read(&s->vb_copy)) {
++        uint32_t io = CTX(0x28408);
++        if (op == 0x2d) {
++            vr[0] = 1;
++            vr[1] = io;
++            vr[2] = io + count - 1;
++        } else {
++            uint32_t isz = (s->index_type & 3) == 1 ? 4 : 2, mn = UINT32_MAX, mx = 0;
++            if (eg_ix_range(s, ixa, count, isz, CTX(0x28a94) & 1, CTX(0x2840c), &mn, &mx)) {
++                if (mn <= mx && (uint64_t)mx + io <= UINT32_MAX) {
++                    vr[0] = 1;
++                    vr[1] = mn + io;
++                    vr[2] = mx + io;
++                }
++            }
++        }
++        if (vr[0] && vr[1] > vr[2]) {
++            vr[0] = 0;      /* (wrapped) */
++        }
++        eg_vbw_draws += vr[0];
++    }
++    g_autofree uint8_t *vb = eg_gather_bufs(s, 992, &pg->vsb, &md.va, &md.vb_len, &md.vb_vram, &md.vb_buf, vr);
++    g_autofree uint8_t *pvb = eg_gather_bufs(s, 0, &pg->psb, &md.pva, &md.pvb_len, &md.pvb_vram, &md.pvb_buf, NULL);
+     /* PS inputs by semantic: SPI_PS_INPUT_CNTL_i [7:0] SEMANTIC, [9:8] DEFAULT_VAL; SPI_VS_OUT_ID_k byte b is the
+      * semantic of VS parameter 4k + b (Mesa evergreend.h S_028644_* / S_02861C_*).  Apple's compositor exports
+      * colour as parameter 0 and texture coordinates as parameter 1 and reads them the other way round. */
+@@ -6007,25 +6470,37 @@ have_programs:
+             uint32_t nface = cube ? 6 : 1, h0 = md.tex[i].h;
+             uint64_t fstride = (uint64_t)bpitch * (cube && (w[1] >> 28) >= 2 ? ROUND_UP(brows, 8) : brows);
+             uint64_t blen = fstride * (nface - 1) + (uint64_t)bpitch * brows;
+-            g_autofree uint8_t *blk = blen <= UINT32_MAX ? g_try_malloc(blen) : NULL;
+-            if (!blk || !eg_mem_rw(s, (uint64_t)w[2] << 8, blk, (uint32_t)blen, false)) {
++            /* BC4/BC5's SIGNED variants (WORD4 FORMAT_COMP_X [1:0] / _Y [3:2], evergreend.h; Mesa
++             * r600_state_common.c sets them for the *_SNORM RGTC/LATC formats) cannot live in an unorm
++             * byte: the block decodes to RGBA16F instead */
++            bool sgn = (bcf == 0x34 || bcf == 0x35) && (w[4] & 5) != 0;
++            /* the mip chain is decoded (the comment at the decode below) */
++            uint32_t samp0 = s->st[5][pg->psb.tex_samp[i] * 3];
++            int mipt = !cube && qatomic_read(&s->mips) && (w[4] >> 28) <= (w[5] & 0xf) && (w[5] & 0xf) && w[3] &&
++                       ((samp0 >> 15) & 3) && md.tex[i].w == md.tdim[i][0] && h0 == md.tdim[i][1] &&
++                       (w[5] & 0xf) <= 14;
++            int bci = eg_bcc_find(s, w, mipt);
++            uint64_t bgen = s->wgen;
++            g_autofree uint8_t *blk = bci >= 0 ? NULL : blen <= UINT32_MAX ? g_try_malloc(blen) : NULL;
++            if (bci < 0 && (!blk || !eg_mem_rw(s, (uint64_t)w[2] << 8, blk, (uint32_t)blen, false))) {
+                 snprintf(why, sizeof(why), "compressed texture res %d at %010" PRIx64 " not readable",
+                          pg->psb.tex_res[i], (uint64_t)w[2] << 8);
+                 eg_refuse(s, why);
+                 goto out;
+             }
+-            /* BC4/BC5's SIGNED variants (WORD4 FORMAT_COMP_X [1:0] / _Y [3:2], evergreend.h; Mesa
+-             * r600_state_common.c sets them for the *_SNORM RGTC/LATC formats) cannot live in an unorm
+-             * byte: the block decodes to RGBA16F instead */
+-            bool sgn = (bcf == 0x34 || bcf == 0x35) && (w[4] & 5) != 0;
+             md.tex[i].fmt = sgn ? EGM_RGBA16F : EGM_RGBA8;
+             md.tex[i].pitch = md.tex[i].w * (sgn ? 8 : 4);
+-            texbuf[i] = g_malloc0((size_t)md.tex[i].pitch * h0 * nface);
+-            for (uint32_t f = 0; f < nface; f++) {
+-                eg_bc_decode(bcf, blk + fstride * f, bpitch, md.tex[i].w, h0,
+-                             texbuf[i] + (size_t)md.tex[i].pitch * h0 * f, md.tex[i].pitch, sgn);
++            if (bci >= 0) {
++                md.tex[i].host = eg_bcc[bci].buf;           /* (texbuf[i] stays NULL: the cache owns the bytes) */
++                md.tex[i].host_key = eg_bcc[bci].key;
++            } else {
++                texbuf[i] = g_malloc0((size_t)md.tex[i].pitch * h0 * nface);
++                for (uint32_t f = 0; f < nface; f++) {
++                    eg_bc_decode(bcf, blk + fstride * f, bpitch, md.tex[i].w, h0,
++                                 texbuf[i] + (size_t)md.tex[i].pitch * h0 * f, md.tex[i].pitch, sgn);
++                }
++                md.tex[i].host = texbuf[i];
+             }
+-            md.tex[i].host = texbuf[i];
+             if (cube) {
+                 md.tex[i].h = h0 * 6;
+                 md.tex[i].cube = 1;
+@@ -6045,9 +6520,12 @@ have_programs:
+              * (bpitch) and its own height, no minimum.  Each level is decoded into the same host buffer as
+              * level 0, tight-packed (mip_view builds the Metal levels from it); the levels below BASE_LEVEL
+              * are decoded too and mbase skips them, as the uncompressed path does. */
+-            if (!cube && qatomic_read(&s->mips) && (w[4] >> 28) <= (w[5] & 0xf) && (w[5] & 0xf) && w[3] &&
+-                ((md.samp[i] >> 15) & 3) && md.tdim[i][2] == md.tdim[i][0] && md.tdim[i][3] == md.tdim[i][1] &&
+-                (w[5] & 0xf) <= 14) {
++            uint64_t mlo = 0;           /* bytes of the mip chain read (the cache's second range) */
++            uint32_t bcnlev = 0;
++            if (mipt && bci >= 0) {
++                /* cached: the chain was decoded with the level-0 bytes when the entry was made */
++                bcnlev = eg_bcc[bci].nlev;
++            } else if (mipt) {
+                 uint32_t nlev = (w[5] & 0xf) + 1, bs = (bcf == 0x31 || bcf == 0x34) ? 8 : 16,
+                          px = sgn ? 8 : 4;
+                 uint64_t need = (uint64_t)md.tex[i].pitch * md.tex[i].h, off = need,
+@@ -6089,6 +6567,24 @@ have_programs:
+                     off += (uint64_t)wl * hl * px;
+                     lo += (uint64_t)bw * bh * bs;
+                 }
++                mlo = lo;
++                bcnlev = ok ? nlev : 0;
++            }
++            if (bci < 0) {
++                size_t blen_out = bcnlev ? 0 : (size_t)md.tex[i].pitch * h0 * nface;
++                for (uint32_t l = 0; l < bcnlev; l++) {
++                    uint32_t wl = md.tex[i].w >> l ? md.tex[i].w >> l : 1, hl = md.tex[i].h >> l ? md.tex[i].h >> l : 1;
++                    blen_out += (size_t)wl * hl * (sgn ? 8 : 4);
++                }
++                md.tex[i].host_key = eg_bcc_put(s, w, mipt, bcnlev, blen, bcnlev ? mlo : 0, texbuf[i], blen_out,
++                                                bgen);
++                if (md.tex[i].host_key) {
++                    texbuf[i] = NULL;       /* the cache owns it; md.tex[i].host still points at it */
++                }
++            }
++            {
++                uint32_t nlev = bcnlev;
++                bool ok = nlev != 0;
+                 if (ok) {
+                     md.tex[i].nlev = nlev;
+                     md.tex[i].lw = md.tex[i].w;
+@@ -6274,13 +6770,27 @@ have_programs:
+                  * linear texture, so it is a copy): read through the GART, which waits for queued GPU draws
+                  * writing the range — this draw's own depth-to-VRAM conversion included */
+                 uint64_t len = (uint64_t)md.tex[i].pitch * rows;
+-                if (len > UINT32_MAX || !(texbuf[i] = g_try_malloc(len)) ||
++                int64_t zb = eg_zimg_find(s, md.tex[i].off, len, md.tex[i].pitch);
++                uint64_t dk = 0, dgen = s->wgen;
++                if (zb >= 0 && (uint64_t)zb != md.zkey && (uint64_t)zb != (uint64_t)CTX(0x28050) << 8 && s->mtl &&
++                    eg_metal_zplane_ok(s->mtl, (uint64_t)zb, md.tex[i].w, rows)) {
++                    md.tex[i].zplane_on = 1;    /* the plane itself: no read, no copy (md.tex[i].host stays NULL) */
++                    md.tex[i].zplane = (uint64_t)zb;
++                    md.tex[i].h = rows;
++                    eg_zimg_hit++;
++                } else if ((dk = eg_dcc_find(s, md.tex[i].off, len, md.tex[i].pitch, md.tex[i].w)) &&
++                           (md.tex[i].host_key = dk) && s->mtl && eg_metal_depth_kept(s->mtl, &md.tex[i])) {
++                    eg_dcc_hit++;           /* the executor's texture: no read, no copy (md.tex[i].host stays NULL) */
++                } else if (len > UINT32_MAX || !(texbuf[i] = g_try_malloc(len)) ||
+                     !eg_mem_rw(s, (uint64_t)w[2] << 8, texbuf[i], (uint32_t)len, false)) {
+                     g_free(texbuf[i]);
+                     texbuf[i] = NULL;
+                     md.tcmp[i] = 0;     /* the after-the-sample compare (approximation) */
++                    md.tex[i].host_key = 0;
+                 } else {
+                     md.tex[i].host = texbuf[i];
++                    md.tex[i].host_key = eg_dcc_put(s, md.tex[i].off, len, md.tex[i].pitch, md.tex[i].w, dgen);
++                    eg_dcc_miss++;
+                 }
+             }
+             if (!md.tex[i].host && !md.tex[i].hostbuf && md.tex[i].pitch % 16 &&
+@@ -7042,6 +7552,7 @@ have_programs:
+     }
+     s->fb_inval = true;
+ out:
++    eg_bcc_reap();          /* cache entries dropped during this draw: their bytes are encoded by now */
+     for (int i = 0; i < EGX_MAX_TEX; i++) {
+         g_free(texbuf[i]);
+         g_free(vtexbuf[i]);
+-- 
+2.54.0
+
