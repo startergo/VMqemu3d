@@ -1,0 +1,950 @@
+From f5d64d75ee6e561c0f1bafacd257e7000e65d630 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 23:37:44 +0100
+Subject: [PATCH] ati-evergreen: remaining emulator costs (buffer pool,
+ system-memory texture caches, native BC formats)
+
+- Metal buffer recycle pool (96 entries, 256 MiB, power-of-two sizes) for vertex-copy misses and large draw bytes;
+  draw bytes and constant banks through a ring or the pool.
+- BC decode cache 256 entries / 1 GiB; system-memory BC textures kept by content hash.
+- System-memory texture cache by content hash, an entry kept from the second sight of the same source.
+- The executor's host textures in an NSCache (1024 entries, 1 GiB, cost estimated when allocatedSize is 0).
+- vb-copy cache 1024 entries, 4-way with LRU.
+- Native Metal BC1-BC5 (sRGB for BC1-3) when the device supports them and the mip is block aligned; EG_BC_CPU forces
+  the CPU decode for an A/B on the same build.
+- diag=perf counters for the above.
+
+3DMark06 on these with engine patch 0008: SM2.0 2138 -> 3415, HDR/SM3.0 2005 -> 3108 (staging171 -> 173); the
+run completes, host swap flat.
+---
+ hw/display/ati-evergreen-metal.h |  16 +-
+ hw/display/ati-evergreen-metal.m | 200 +++++++++++++++++--
+ hw/display/ati-evergreen-stub.c  | 322 +++++++++++++++++++++++++++----
+ 3 files changed, 483 insertions(+), 55 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index 97fb0108b..8e6983826 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -21,7 +21,10 @@ typedef struct EgMetal EgMetal;
+ enum { EGM_BGRA8, EGM_RGBA8, EGM_R16, EGM_R8, EGM_RG8, EGM_B5G6R5, EGM_R32F, EGM_RGBA32F, EGM_R32UI, EGM_RGBA32UI, EGM_R8UI, EGM_R16UI,
+        EGM_RGBA16F, EGM_BGR5A1, EGM_ABGR4, EGM_A1BGR5, EGM_RGBA16, EGM_RG16, EGM_R16F, EGM_RG16F, EGM_RG32F,
+        EGM_RGB10A2, EGM_RG11B10F, EGM_RGB9E5F, EGM_RGB10A2_UNP,
+-       EGM_NONE /* no colour output (depth-only draw): a private dummy target, nothing written */ };
++       EGM_NONE /* no colour output (depth-only draw): a private dummy target, nothing written */,
++       /* the compressed formats' own blocks (FORMAT 0x31-0x35), uploaded as they are when the device samples BC
++        * (eg_metal_bc_native): host bytes are block rows, pitch = blocks per row x block bytes */
++       EGM_BC1, EGM_BC2, EGM_BC3, EGM_BC4, EGM_BC4S, EGM_BC5, EGM_BC5S };
+ 
+ /* EGM_RGB10A2_UNP: the CPU-unpacked view of a FMT_10_10_10_2 (GL_RGB10 / GL_RGB10_A2) word image: an RGBA16
+  * unorm buffer whose Metal r, g, b, a hold the hardware components W, Z, Y, X (r = bits [31:22], g = [21:12],
+@@ -309,6 +312,9 @@ void eg_metal_present_stats(EgMetal *m, uint64_t *snaps, uint64_t *composes, uin
+ void eg_metal_capture_state(EgMetal *m, char *buf, size_t len);
+ /* mipmapped textures filled and reused since the last call (perf line) */
+ void eg_metal_mip_stats(EgMetal *m, uint64_t *fills, uint64_t *reuses);
++/* since the last call: shared buffers taken from the recycle pool / made new; ring puts / ring fallbacks */
++void eg_metal_buf_stats(EgMetal *m, uint64_t *reused, uint64_t *made, uint64_t *ring, uint64_t *ring_fb,
++                        uint64_t *bytes_pool);
+ /* guest RAM as one no-copy Metal buffer, so textures the GART maps there can be viewed in place; false if Metal
+  * refuses it (alignment, maxBufferLength), and textures in system memory are then gathered */
+ bool eg_metal_set_guest_ram(EgMetal *m, void *base, uint64_t len);
+@@ -317,9 +323,17 @@ bool eg_metal_set_guest_ram(EgMetal *m, void *base, uint64_t len);
+ void *eg_metal_buf_new(EgMetal *m, size_t len, void **contents);
+ /* true when the executor keeps a compare (depth) texture for surface s's host_key: the bytes need not be read */
+ bool eg_metal_depth_kept(EgMetal *m, const EgMetalSurface *s);
++/* true when the executor keeps the plain (view) texture for surface s's host_key */
++bool eg_metal_view_kept(EgMetal *m, const EgMetalSurface *s);
++/* true when compressed textures are sampled in their own BC formats (the device supports them and EG_BC_CPU is not
++ * set in the environment): the stub then hands the blocks over instead of decoding them */
++bool eg_metal_bc_native(EgMetal *m);
+ /* true when DB base zkey has a single-sample depth plane of exactly w x h (depth_view can bind it) */
+ bool eg_metal_zplane_ok(EgMetal *m, uint64_t zkey, uint32_t w, uint32_t h);
+ void eg_metal_buf_free(void *b);
++/* give buffer b (from eg_metal_buf_new) back for reuse by a later eg_metal_buf_new once the GPU has finished every
++ * command buffer that can use it (the open one included); CP thread only */
++void eg_metal_buf_recycle(EgMetal *m, void *b);
+ /* the same when the open batch is at least `ns` old */
+ void eg_metal_flush_old(EgMetal *m, uint64_t ns);
+ /* block until the GPU has finished sequence number `seq` (safe without the caller's lock: reads only the event) */
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 7afd36627..071bf08b5 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -50,7 +50,10 @@
+                                              (DB_Z_INFO FORMAT 2 — a D24S8 surface sampled by the D/S readback
+                                              extract as FMT_24_8) */
+     NSMutableDictionary *miptex;    /* "off/mip/w/h/fmt/nlev" -> private mipmapped texture (mip_view) */
+-    NSMutableDictionary *hosttex;   /* host_key/view kind/w/h/fmt -> texture made from immutable host bytes */
++    NSCache *hosttex;               /* host_key/view kind/w/h/fmt -> texture made from immutable host bytes; an NSCache
++                                     * (cost = the texture's bytes, 3 GiB / 4096 entries) evicts a few at a time — the
++                                     * dictionary cleared itself whole at 512 entries, taking the kept system-memory
++                                     * and BC textures with it (staging168: 11246 system-memory copies, 186 hits) */
+     uint64_t st_host_tex_made, st_host_tex_reuse, st_zplane_bind;
+     uint64_t st_mip_blits, st_mip_reuse;   /* mip_view fills, and uses without one */
+     NSMutableDictionary *mstex;     /* multisampled colour targets: "off/pitch/w/h/fmt/samples" -> 2DMultisample */
+@@ -121,6 +124,13 @@
+     uint32_t ring_head, ring_chunk;
+     uint64_t ring_seq[32];
+     _Atomic uint64_t st_ring_put, st_ring_fallback;
++    /* recycled shared buffers (eg_metal_buf_recycle): reused once the GPU passed seq.  A new Metal buffer per
++     * vb-copy miss cost the resource creation (IOGPUResourceCreate) and first-touch faults on the copy into it
++     * (3DMark06 Proxycon, staging163: ~500 + ~480 of 6386 CP samples) */
++#define BPOOL_N 96
++    struct { id<MTLBuffer> b; NSUInteger len; uint64_t seq; } bpool[BPOOL_N];
++    int nbpool;
++    uint64_t bpool_bytes, st_bpool_reuse, st_bpool_new, st_bytes_pool;
+     /* failed command buffers: counted by every buffer's completion handler (status Error), the last 16 kept */
+     _Atomic uint64_t cb_failed, fail_slot;
+     _Atomic int fail_inject;        /* test (QOM gpu-selftest fail-next): the next completed buffer counts as failed */
+@@ -170,6 +180,13 @@ static MTLPixelFormat fmt_of(int f)
+     case EGM_RG11B10F: return MTLPixelFormatRG11B10Float;
+     case EGM_RGB9E5F: return MTLPixelFormatRGB9E5Float;
+     case EGM_NONE: return MTLPixelFormatR8Unorm;
++    case EGM_BC1: return MTLPixelFormatBC1_RGBA;
++    case EGM_BC2: return MTLPixelFormatBC2_RGBA;
++    case EGM_BC3: return MTLPixelFormatBC3_RGBA;
++    case EGM_BC4: return MTLPixelFormatBC4_RUnorm;
++    case EGM_BC4S: return MTLPixelFormatBC4_RSnorm;
++    case EGM_BC5: return MTLPixelFormatBC5_RGUnorm;
++    case EGM_BC5S: return MTLPixelFormatBC5_RGSnorm;
+     }
+     return MTLPixelFormatInvalid;
+ }
+@@ -186,9 +203,32 @@ static MTLPixelFormat fmt_of_surf(const EgMetalSurface *s)
+     if (s->srgb && (pf == MTLPixelFormatRGBA8Unorm || pf == MTLPixelFormatBGRA8Unorm)) {
+         return pf == MTLPixelFormatRGBA8Unorm ? MTLPixelFormatRGBA8Unorm_sRGB : MTLPixelFormatBGRA8Unorm_sRGB;
+     }
++    if (s->srgb) {      /* BC1-3 have _sRGB variants too (the decoded path was RGBA8 -> RGBA8Unorm_sRGB) */
++        switch (pf) {
++        case MTLPixelFormatBC1_RGBA: return MTLPixelFormatBC1_RGBA_sRGB;
++        case MTLPixelFormatBC2_RGBA: return MTLPixelFormatBC2_RGBA_sRGB;
++        case MTLPixelFormatBC3_RGBA: return MTLPixelFormatBC3_RGBA_sRGB;
++        default: break;
++        }
++    }
+     return pf;
+ }
+ 
++/* bytes per 4x4 block of a BC pixel format, 0 for any other */
++static NSUInteger bc_block_of(MTLPixelFormat pf)
++{
++    switch (pf) {
++    case MTLPixelFormatBC1_RGBA: case MTLPixelFormatBC1_RGBA_sRGB: case MTLPixelFormatBC4_RUnorm:
++    case MTLPixelFormatBC4_RSnorm:
++        return 8;
++    case MTLPixelFormatBC2_RGBA: case MTLPixelFormatBC2_RGBA_sRGB: case MTLPixelFormatBC3_RGBA:
++    case MTLPixelFormatBC3_RGBA_sRGB: case MTLPixelFormatBC5_RGUnorm: case MTLPixelFormatBC5_RGSnorm:
++        return 16;
++    default:
++        return 0;
++    }
++}
++
+ EgMetal *eg_metal_create(void *vram, uint64_t vram_size, const char **why)
+ {
+     EgMetal *m = g_new0(EgMetal, 1);
+@@ -216,7 +256,9 @@ static MTLPixelFormat fmt_of_surf(const EgMetalSurface *s)
+         m->zclear = [[NSMutableDictionary alloc] init];
+         m->sclear = [[NSMutableDictionary alloc] init];
+         m->miptex = [[NSMutableDictionary alloc] init];
+-        m->hosttex = [[NSMutableDictionary alloc] init];
++        m->hosttex = [[NSCache alloc] init];
++        m->hosttex.countLimit = 1024;
++        m->hosttex.totalCostLimit = (NSUInteger)1 << 30;
+         m->mstex = [[NSMutableDictionary alloc] init];
+         m->rpipe = [[NSMutableDictionary alloc] init];
+         m->vram_size = vram_size;
+@@ -250,7 +292,33 @@ bool eg_metal_set_guest_ram(EgMetal *m, void *base, uint64_t len)
+ void *eg_metal_buf_new(EgMetal *m, size_t len, void **contents)
+ {
+     @autoreleasepool {
+-        id<MTLBuffer> b = [m->dev newBufferWithLength:MAX(len, 16) options:MTLResourceStorageModeShared];
++        uint64_t done = m->ev ? m->ev.signaledValue : UINT64_MAX;
++        int best = -1;
++        for (int i = 0; i < m->nbpool; i++) {
++            if (m->bpool[i].len >= len && m->bpool[i].len <= MAX(2 * len, (size_t)16384) &&
++                m->bpool[i].seq <= done && (best < 0 || m->bpool[i].len < m->bpool[best].len)) {
++                best = i;
++            }
++        }
++        if (best >= 0) {
++            id<MTLBuffer> b = m->bpool[best].b;
++            m->bpool_bytes -= m->bpool[best].len;
++            m->bpool[best] = m->bpool[--m->nbpool];
++            m->st_bpool_reuse++;
++            *contents = [b contents];
++            return b;   /* +1 (the pool's reference) */
++        }
++        /* a new one, its length rounded up to a power of two (from 4 KiB) so a later request of a similar size
++         * can take it from the pool */
++        size_t rl = 4096;
++        while (rl < len && rl < ((size_t)1 << 62)) {
++            rl <<= 1;
++        }
++        if (len > 64 * 1024 * 1024) {
++            rl = len;
++        }
++        m->st_bpool_new++;
++        id<MTLBuffer> b = [m->dev newBufferWithLength:MAX(rl, 16) options:MTLResourceStorageModeShared];
+         *contents = b ? [b contents] : NULL;
+         return b;       /* +1 */
+     }
+@@ -261,11 +329,35 @@ void eg_metal_buf_free(void *b)
+     [(id<MTLBuffer>)b release];
+ }
+ 
++void eg_metal_buf_recycle(EgMetal *m, void *b)
++{
++    id<MTLBuffer> mb = (id<MTLBuffer>)b;
++    NSUInteger len = mb.length;
++    if (!m || len > 64 * 1024 * 1024 || m->bpool_bytes + len > 256ull * 1024 * 1024) {
++        [mb release];
++        return;
++    }
++    if (m->nbpool == BPOOL_N) {      /* full: the oldest entry goes */
++        m->bpool_bytes -= m->bpool[0].len;
++        [m->bpool[0].b release];
++        memmove(&m->bpool[0], &m->bpool[1], sizeof(m->bpool[0]) * (BPOOL_N - 1));
++        m->nbpool--;
++    }
++    m->bpool[m->nbpool].b = mb;     /* (keeps the +1) */
++    m->bpool[m->nbpool].len = len;
++    m->bpool[m->nbpool].seq = m->evn + 1;   /* every command buffer up to the open one */
++    m->bpool_bytes += len;
++    m->nbpool++;
++}
++
+ void eg_metal_destroy(EgMetal *m)
+ {
+     if (!m) {
+         return;
+     }
++    while (m->nbpool) {
++        [m->bpool[--m->nbpool].b release];
++    }
+     [m->pipes release];
+     [m->sotex release];
+     [m->ztex release];
+@@ -523,7 +615,8 @@ static NSUInteger bpp_of_pf(MTLPixelFormat pf)
+ static id<MTLTexture> view(EgMetal *m, const EgMetalSurface *s, MTLTextureUsage usage, char *why, size_t n)
+ {
+     MTLPixelFormat pf = fmt_of_surf(s);
+-    NSUInteger al = [m->dev minimumLinearTextureAlignmentForPixelFormat:pf];
++    /* (a compressed format has no linear texture: the alignment query is not made for it) */
++    NSUInteger al = bc_block_of(pf) ? 16 : [m->dev minimumLinearTextureAlignmentForPixelFormat:pf];
+ 
+     if (pf == MTLPixelFormatInvalid || !s->w || !s->h) {
+         snprintf(why, n, "surface format %d %ux%u", s->fmt, s->w, s->h);
+@@ -664,6 +757,20 @@ bool eg_metal_zplane_ok(EgMetal *m, uint64_t zkey, uint32_t w, uint32_t h)
+            (t.usage & MTLTextureUsageShaderRead);
+ }
+ 
++bool eg_metal_bc_native(EgMetal *m)
++{
++    static int env = -1;
++    if (env < 0) {
++        env = getenv("EG_BC_CPU") != NULL;      /* the decode path, for an A/B on the same build */
++    }
++    return !env && m && m->dev && m->dev.supportsBCTextureCompression;
++}
++
++bool eg_metal_view_kept(EgMetal *m, const EgMetalSurface *s)
++{
++    return s->host_key && [m->hosttex objectForKey:host_key_of(s, 'v', 1)] != nil;
++}
++
+ bool eg_metal_depth_kept(EgMetal *m, const EgMetalSurface *s)
+ {
+     return s->host_key && [m->hosttex objectForKey:host_key_of(s, 'd', 1)] != nil;
+@@ -822,10 +929,16 @@ static void host_tex_keep(EgMetal *m, const EgMetalSurface *s, int kind, uint32_
+     if (!s->host_key || !t) {
+         return;
+     }
+-    if (m->hosttex.count >= 128) {
+-        [m->hosttex removeAllObjects];   /* (keys are never reused: an evicted entry's key just misses) */
++    /* (keys are never reused: an evicted entry's key just misses and is made again from the host bytes) */
++    /* the cost is the texture's bytes as allocated, or estimated from its size when Metal reports none (a cost of 0
++     * never reaches the limit: staging171 grew to 19 GB) */
++    NSUInteger cost = (NSUInteger)t.allocatedSize;
++    if (!cost) {
++        NSUInteger bcb = bc_block_of(t.pixelFormat), bpp = bpp_of_pf(t.pixelFormat);
++        cost = bcb ? (t.width + 3) / 4 * ((t.height + 3) / 4) * bcb : t.width * t.height * (bpp ? bpp : 16);
++        cost = cost * (t.mipmapLevelCount > 1 ? 4 : 3) / 3 * MAX((NSUInteger)1, t.arrayLength);
+     }
+-    [m->hosttex setObject:t forKey:host_key_of(s, kind, nlev)];
++    [m->hosttex setObject:t forKey:host_key_of(s, kind, nlev) cost:cost];
+     m->st_host_tex_made++;
+ }
+ 
+@@ -857,7 +970,8 @@ static void host_tex_keep(EgMetal *m, const EgMetalSurface *s, int kind, uint32_
+     if (s->tarr > 1) {
+         return slice_mip_view(m, s, s->tarr, why, n);
+     }
+-    if (s->host && s->lw && s->lh && bpp) {
++    NSUInteger bcb = bc_block_of(pf);
++    if (s->host && s->lw && s->lh && (bpp || bcb)) {
+         /* a CPU-decoded mip chain (a compressed BC1-3 texture, ati-evergreen-stub.c's compressed branch): the
+          * levels are tight-packed in the host bytes, level l at sum_{j<l} (lw>>j)*(lh>>j)*bpp, its row pitch
+          * (lw>>l)*bpp.  Kept when the bytes come from the stub's bc-decode cache (host_key). */
+@@ -877,10 +991,12 @@ static void host_tex_keep(EgMetal *m, const EgMetalSurface *s, int kind, uint32_
+         }
+         uint64_t off = 0;
+         for (uint32_t l = 0; l < nlev; l++) {
+-            uint32_t w = MAX(1u, s->lw >> l), h = MAX(1u, s->lh >> l), p = w * (uint32_t)bpp;
++            /* a BC chain is block rows: level l is ceil(w/4) x ceil(h/4) blocks, tight-packed */
++            uint32_t w = MAX(1u, s->lw >> l), h = MAX(1u, s->lh >> l),
++                     p = bcb ? (w + 3) / 4 * (uint32_t)bcb : w * (uint32_t)bpp, rws = bcb ? (h + 3) / 4 : h;
+             [t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:l
+                     withBytes:(const uint8_t *)s->host + off bytesPerRow:p];
+-            off += (uint64_t)p * h;
++            off += (uint64_t)p * rws;
+         }
+         m->st_mip_blits++;
+         host_tex_keep(m, s, 'm', nlev, t);
+@@ -1213,6 +1329,30 @@ static void enc_close(EgMetal *m)
+     return m->ring;
+ }
+ 
++/* len bytes for the open command buffer as a buffer and *off: the staging ring when it takes them, else a buffer from
++ * the recycle pool (eg_metal_buf_new) given straight back to it, tagged with the open command buffer so nothing
++ * reuses it before the GPU is past this draw.  Before it, vertex bytes over RING_CHUNK / 4 and constant banks over
++ * 4 KiB made a new Metal buffer per draw (newBufferWithBytes: 3DMark06 Proxycon, staging164, ~280 CP samples) */
++static id<MTLBuffer> bytes_buf(EgMetal *m, const void *src, size_t len, NSUInteger *off)
++{
++    id<MTLBuffer> b = len <= UINT32_MAX ? ring_put(m, src, (uint32_t)len, off) : nil;
++    if (b) {
++        return b;
++    }
++    void *p = NULL;
++    b = (id<MTLBuffer>)eg_metal_buf_new(m, len, &p);
++    if (!b || !p) {
++        [b release];
++        return nil;
++    }
++    memcpy(p, src, len);
++    *off = 0;
++    m->st_bytes_pool++;
++    [[b retain] autorelease];       /* alive until the caller has bound it, even if the pool lets it go */
++    eg_metal_buf_recycle(m, b);     /* the binding keeps it alive after; the pool's tag keeps it unused */
++    return b;
++}
++
+ static id<MTLCommandBuffer> cb_begin(EgMetal *m)
+ {
+     enc_close(m);
+@@ -2861,9 +3001,15 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             [enc setVertexBytes:d->cf length:512 * 16 atIndex:0];
+         }
+         if (d->kcv_len > 4096) {     /* as the fragment constants below */
+-            [enc setVertexBuffer:[[m->dev newBufferWithBytes:d->kcv length:d->kcv_len
+-                                                     options:MTLResourceStorageModeShared] autorelease]
+-                          offset:0 atIndex:1];
++            NSUInteger ko = 0;
++            id<MTLBuffer> kb = bytes_buf(m, d->kcv, d->kcv_len, &ko);
++            if (kb) {
++                [enc setVertexBuffer:kb offset:ko atIndex:1];
++            } else {
++                [enc setVertexBuffer:[[m->dev newBufferWithBytes:d->kcv length:d->kcv_len
++                                                         options:MTLResourceStorageModeShared] autorelease]
++                              offset:0 atIndex:1];
++            }
+         } else {
+             [enc setVertexBytes:d->kcv_len ? d->kcv : zero length:d->kcv_len ? d->kcv_len : 16 atIndex:1];
+         }
+@@ -2871,7 +3017,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             [enc setVertexBuffer:(id<MTLBuffer>)d->vb_buf offset:0 atIndex:2];
+         } else if (d->vb_vram) {
+             [enc setVertexBuffer:m->vram offset:0 atIndex:2];
+-        } else if (d->vb_len > 4096 && (rgb = ring_put(m, d->vb, d->vb_len, &rgo))) {
++        } else if (d->vb_len > 4096 && (rgb = bytes_buf(m, d->vb, d->vb_len, &rgo))) {
+             [enc setVertexBuffer:rgb offset:rgo atIndex:2];
+         } else if (d->vb_len > 4096) {
+             id<MTLBuffer> b = [[m->dev newBufferWithBytes:d->vb length:d->vb_len options:MTLResourceStorageModeShared]
+@@ -2925,9 +3071,15 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         }
+         if (d->kcp_len > 4096) {     /* setBytes is documented for under 4 KiB: several banks, or a bank wider
+                                        * than 256 constants (EgxBind.kc_span), go through a buffer */
+-            [enc setFragmentBuffer:[[m->dev newBufferWithBytes:d->kcp length:d->kcp_len
+-                                                       options:MTLResourceStorageModeShared] autorelease]
+-                            offset:0 atIndex:1];
++            NSUInteger ko = 0;
++            id<MTLBuffer> kb = bytes_buf(m, d->kcp, d->kcp_len, &ko);
++            if (kb) {
++                [enc setFragmentBuffer:kb offset:ko atIndex:1];
++            } else {
++                [enc setFragmentBuffer:[[m->dev newBufferWithBytes:d->kcp length:d->kcp_len
++                                                           options:MTLResourceStorageModeShared] autorelease]
++                                offset:0 atIndex:1];
++            }
+         } else {
+             [enc setFragmentBytes:d->kcp_len ? d->kcp : zero length:d->kcp_len ? d->kcp_len : 16 atIndex:1];
+         }
+@@ -2939,7 +3091,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             [enc setFragmentBuffer:(id<MTLBuffer>)d->pvb_buf offset:0 atIndex:4];
+         } else if (d->pvb_vram) {
+             [enc setFragmentBuffer:m->vram offset:0 atIndex:4];
+-        } else if (d->pvb_len > 4096 && (rgb = ring_put(m, d->pvb, d->pvb_len, &rgo))) {
++        } else if (d->pvb_len > 4096 && (rgb = bytes_buf(m, d->pvb, d->pvb_len, &rgo))) {
+             [enc setFragmentBuffer:rgb offset:rgo atIndex:4];
+         } else if (d->pvb_len > 4096) {
+             id<MTLBuffer> b = [[m->dev newBufferWithBytes:d->pvb length:d->pvb_len
+@@ -3229,6 +3381,18 @@ void eg_metal_mip_stats(EgMetal *m, uint64_t *fills, uint64_t *reuses)
+     m->st_mip_blits = m->st_mip_reuse = 0;
+ }
+ 
++void eg_metal_buf_stats(EgMetal *m, uint64_t *reused, uint64_t *made, uint64_t *ring, uint64_t *ring_fb,
++                        uint64_t *bytes_pool)
++{
++    *bytes_pool = m->st_bytes_pool;
++    m->st_bytes_pool = 0;
++    *reused = m->st_bpool_reuse;
++    *made = m->st_bpool_new;
++    *ring = atomic_exchange(&m->st_ring_put, 0);
++    *ring_fb = atomic_exchange(&m->st_ring_fallback, 0);
++    m->st_bpool_reuse = m->st_bpool_new = 0;
++}
++
+ /* ---- GPU capture (diag label names what it shows) ------------------------------------------------------------- */
+ void eg_metal_capture_request(EgMetal *m, const char *path)
+ {
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index a637bb09c..50f1ef4d5 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -774,9 +774,12 @@ static uint64_t eg_gather_n, eg_gather_bytes;           /* fetch buffers copied
+ static uint64_t eg_vbw_saved, eg_vbw_draws;             /* bytes the vertex windows left out; draws with a window */
+ static uint64_t eg_ixr_hit, eg_ixr_scan;                /* index ranges from the cache / read and scanned */
+ static uint64_t eg_pat_miss_new, eg_pat_miss_bytes, eg_pat_miss_gsd;     /* program-cache misses by kind */     /* vb-copy cache (eg_vbc_get): perf counters */
+-static uint64_t eg_bcc_hit, eg_bcc_miss, eg_bcc_uncached, eg_bcc_bytes;
++static uint64_t eg_bcc_hit, eg_bcc_miss, eg_bcc_uncached, eg_bcc_bytes, eg_bcc_sys_hit;
+ static uint64_t eg_dcc_hit, eg_dcc_miss;   /* depth-copy cache (eg_dcc_find) */
+-static uint64_t eg_zimg_hit;                /* compare textures bound as their depth plane (eg_zimg_find) */  /* bc-decode cache (eg_bcc_find) */
++static uint64_t eg_zimg_hit;                /* compare textures bound as their depth plane (eg_zimg_find) */
++static uint64_t eg_stc_hit, eg_stc_miss;    /* system-memory textures kept by content hash (eg_tex_sysmem) */
++static uint64_t eg_stc_m_slot, eg_stc_m_hash, eg_stc_m_gone;   /* its misses: other texture in the slot / bytes
++                                                                 * changed / the executor no longer keeps it */  /* bc-decode cache (eg_bcc_find) */
+ /* tex-copy (eg_texc): CPU-sourced VRAM textures copied (cached / small per-draw), and the ones left in place because
+  * the copy cannot stand in for them (mip levels, pitch alignment, a failed copy) */
+ static uint64_t eg_texc_cached, eg_texc_small, eg_texc_mip, eg_texc_align, eg_texc_fail;
+@@ -1442,6 +1445,11 @@ static void eg_perf(AtiEgStub *s)
+                 uint64_t mf, mr;
+                 eg_metal_mip_stats(s->mtl, &mf, &mr);
+                 fprintf(s->log, "# perf mip textures filled %" PRIu64 ", reused %" PRIu64 "\n", mf, mr);
++                uint64_t br, bn, rp, rf, bp;
++                eg_metal_buf_stats(s->mtl, &br, &bn, &rp, &rf, &bp);
++                fprintf(s->log, "# perf shared buffers recycled %" PRIu64 ", new %" PRIu64 "; ring puts %" PRIu64
++                        ", ring fallbacks %" PRIu64 "; draw bytes through the pool %" PRIu64 "\n", br, bn, rp, rf,
++                        bp);
+                 {
+                     static uint64_t h0, m0;
+                     static uint64_t s0;
+@@ -1483,6 +1491,9 @@ static void eg_perf(AtiEgStub *s)
+                     zh0 = eg_zimg_hit;
+                     dh0 = eg_dcc_hit;
+                     dm0 = eg_dcc_miss;
++                    static uint64_t bsh0;
++                    fprintf(s->log, "# perf bc-decode cache system-memory hits %" PRIu64 "\n", eg_bcc_sys_hit - bsh0);
++                    bsh0 = eg_bcc_sys_hit;
+                     fprintf(s->log, "# perf bc-decode cache hits %" PRIu64 ", decoded and kept %" PRIu64
+                             ", decoded not kept %" PRIu64 ", kept MiB %" PRIu64 "\n", eg_bcc_hit - bh0,
+                             eg_bcc_miss - bm0, eg_bcc_uncached - bu0, eg_bcc_bytes / MiB);
+@@ -1553,6 +1564,20 @@ static void eg_perf(AtiEgStub *s)
+                     s->st_tex_bytes / 1e6, s->st_tex_bound);
+             s->st_tex_zc = s->st_tex_gather = s->st_tex_bytes = s->st_tex_bound = 0;
+         }
++        {
++            static uint64_t th0, tm0;
++            if (eg_stc_hit != th0 || eg_stc_miss != tm0) {
++                static uint64_t ms0, mh0, mg0;
++                fprintf(s->log, "# perf system-memory textures kept: hits %" PRIu64 ", copies %" PRIu64 " (other in"
++                        " slot %" PRIu64 ", bytes changed %" PRIu64 ", texture gone %" PRIu64 ")\n", eg_stc_hit - th0,
++                        eg_stc_miss - tm0, eg_stc_m_slot - ms0, eg_stc_m_hash - mh0, eg_stc_m_gone - mg0);
++                ms0 = eg_stc_m_slot;
++                mh0 = eg_stc_m_hash;
++                mg0 = eg_stc_m_gone;
++                th0 = eg_stc_hit;
++                tm0 = eg_stc_miss;
++            }
++        }
+         if (s->st_lat_n) {
+             fprintf(s->log, "# perf scratch latency: %" PRIu64 " applied, queue->apply avg %.3f max %.3f ms,"
+                     " metal-callback->apply avg %.3f max %.3f ms\n", s->st_lat_n,
+@@ -2281,6 +2306,16 @@ static void eg_bc_decode(int fmt, const uint8_t *src, uint32_t bpitch, uint32_t
+     }
+ }
+ 
++/* the blocks of a w x h image (rows of blocks every bpitch bytes) as tight block rows: ceil(w/4) blocks of bs
++ * bytes a row, ceil(h/4) rows — the host bytes of a texture sampled in its own BC format (EGM_BC*) */
++static void eg_bc_pack(const uint8_t *src, uint32_t bpitch, uint32_t w, uint32_t h, uint32_t bs, uint8_t *dst)
++{
++    uint32_t rb = (w + 3) / 4 * bs;
++    for (uint32_t by = 0; by < (h + 3) / 4; by++) {
++        memcpy(dst + (size_t)by * rb, src + (size_t)by * bpitch, rb);
++    }
++}
++
+ /* a PS texture slot's sampler extras for the shader (EgMetalDraw.tx): sampler WORD2 LOD_BIAS [13:0] (signed, 8
+  * fraction bits; evergreend.h S_03C008_LOD_BIAS) and, for a CLAMP_X / CLAMP_Y / CLAMP_Z in the border modes
+  * (4..7), the exact border blend (egt_bc in the shader; the Metal sampler takes edge / mirror-clamp for those
+@@ -2354,7 +2389,8 @@ static void eg_tex_extras(AtiEgStub *s, EgMetalDraw *md, int i, int samp, uint32
+      * decode of a compressed texture is such a format: its decompressed texels decode too).  Any other format
+      * keeps the shader's decode after the sample (flag 11 below, exact for point sampling) */
+     if ((w4 >> 11) & 1) {
+-        if (md->tex[i].fmt == EGM_RGBA8) {
++        if (md->tex[i].fmt == EGM_RGBA8 || md->tex[i].fmt == EGM_BC1 || md->tex[i].fmt == EGM_BC2 ||
++            md->tex[i].fmt == EGM_BC3) {
+             md->tex[i].srgb = 1;
+         } else {
+             f |= 1u << 11;
+@@ -2880,25 +2916,28 @@ static int64_t eg_vram_flat(AtiEgStub *s, uint64_t mc, uint64_t len)
+  * ranges since the copy (queued GPU draws: eg_pend; the device's own writes; the guest's stores, found by the
+  * batch's dirty scan, eg_cpu_scan_batch).  A miss copies through eg_mem_rw, which waits for queued draws writing the range.
+  * Metal keeps a buffer alive while queued work uses it, so replacing an entry never changes what that work reads. */
+-#define EG_VBC_N 64
++/* 1024 entries in sets of 4 by a hash of the ranges (LRU within a set): 64 entries scanned linearly thrashed on
++ * 3DMark06's hundreds of meshes a frame (staging169: 900-2700 misses a second, almost all new keys) */
++#define EG_VBC_N 1024
++#define EG_VBC_WAYS 4
+ static struct {
+     int n;
+     uint64_t addr[EGX_MAX_VB], off[EGX_MAX_VB];
+     uint32_t len[EGX_MAX_VB], lay[EGX_MAX_VB];
+-    uint64_t gen;
++    uint64_t gen, used;
+     void *buf;
+ } eg_vbc[EG_VBC_N];
+-static uint32_t eg_vbc_next;
++static uint64_t eg_vbc_tick;
+ /* evicted buffers, released when the next draw starts (a later lookup of the same draw must not release a buffer
+  * an earlier lookup returned before the draw is encoded) */
+ static void *eg_vbc_dead[3 * EGX_MAX_VB + EGX_MAX_TEX];
+ static int eg_vbc_ndead;
+ 
+-static void eg_vbc_reap(void)
++static void eg_vbc_reap(AtiEgStub *s)
+ {
+ #ifdef CONFIG_DARWIN
+     while (eg_vbc_ndead) {
+-        eg_metal_buf_free(eg_vbc_dead[--eg_vbc_ndead]);
++        eg_metal_buf_recycle(s->mtl, eg_vbc_dead[--eg_vbc_ndead]);  /* reused once the GPU is past it */
+     }
+ #endif
+ }
+@@ -2926,11 +2965,25 @@ static void *eg_vbc_get(AtiEgStub *s, int n, const uint64_t *addr, const uint64_
+     if (qatomic_read(&s->dirty_log)) {
+         eg_cpu_scan_batch(s);
+     }
+-    for (i = 0; i < EG_VBC_N; i++) {
++    uint64_t kh = (uint64_t)n * 0x9e3779b97f4a7c15ull;
++    for (int k = 0; k < n; k++) {
++        kh = (kh ^ off[k]) * 0xff51afd7ed558ccdull;
++        kh = (kh ^ len[k]) * 0xc4ceb9fe1a85ec53ull;
++    }
++    int set0 = (int)((kh >> 33) % (EG_VBC_N / EG_VBC_WAYS)) * EG_VBC_WAYS, vic = set0;
++    for (i = set0; i < set0 + EG_VBC_WAYS; i++) {
+         if (eg_vbc[i].buf && eg_vbc[i].n == n && !memcmp(eg_vbc[i].off, off, n * sizeof(*off)) &&
+             !memcmp(eg_vbc[i].len, len, n * sizeof(*len))) {
+             break;
+         }
++        if (eg_vbc[vic].buf && (!eg_vbc[i].buf || eg_vbc[i].used < eg_vbc[vic].used)) {
++            vic = i;
++        }
++    }
++    if (i == set0 + EG_VBC_WAYS) {
++        i = EG_VBC_N;       /* not found: the miss below fills vic */
++    } else {
++        eg_vbc[i].used = ++eg_vbc_tick;
+     }
+     if (i < EG_VBC_N) {
+         eg_vbc_miss_stale++;        /* (undone below on a hit) */
+@@ -2965,8 +3018,9 @@ static void *eg_vbc_get(AtiEgStub *s, int n, const uint64_t *addr, const uint64_
+         }
+     }
+     if (i == EG_VBC_N) {
+-        i = eg_vbc_next++ % EG_VBC_N;
++        i = vic;
+     }
++    eg_vbc[i].used = ++eg_vbc_tick;
+     if (eg_vbc[i].buf) {
+         if (eg_vbc_ndead == ARRAY_SIZE(eg_vbc_dead)) {
+             eg_metal_buf_free(mb);      /* (cannot happen: at most 3 + EGX_MAX_TEX lookups per draw) */
+@@ -2997,8 +3051,10 @@ static void *eg_vbc_get(AtiEgStub *s, int n, const uint64_t *addr, const uint64_
+  * the draw is encoded); an entry evicted during a draw is freed at the end of that draw (eg_bcc_reap).  Before it,
+  * every draw decoded every bound BC texture again (3DMark06 Proxycon, 2026-12-18: eg_bc_decode + eg_bc_rg ~38% of
+  * the device thread's samples). */
+-#define EG_BCC_N 64
+-#define EG_BCC_BYTES (512 * MiB)
++/* 256 entries / 1 GiB: 3DMark06's texture set with the system-memory entries filled 64 / 512 MiB and evicted
++ * 78-173 decodes a second (staging165) */
++#define EG_BCC_N 256
++#define EG_BCC_BYTES (1024 * MiB)
+ static struct {
+     uint32_t w[8];
+     int mipt;
+@@ -3007,6 +3063,8 @@ static struct {
+     uint64_t gen, used;
+     uint32_t nlev;          /* mip levels decoded (0: level 0 only) */
+     uint64_t key;           /* unique per entry: the executor keeps its texture under it (EgMetalSurface.host_key) */
++    int sys;                /* blocks in system memory (no write log): valid while chash matches what is there now */
++    uint64_t chash;         /* eg_h64 of the level-0 blocks, then the mip chain's (sys entries) */
+     uint8_t *buf;
+     size_t len;
+ } eg_bcc[EG_BCC_N];
+@@ -3036,6 +3094,54 @@ static void eg_bcc_drop(int k)
+     eg_bcc[k].len = 0;
+ }
+ 
++/* a streaming 64-bit content hash over len bytes (len a multiple of 8; 4 lanes, merged at the end of each call so
++ * hashing a range in pieces of multiples of 32 bytes or as one call gives the same value only when the pieces are
++ * the same: callers hash the same pieces on both sides) */
++static uint64_t eg_h64(uint64_t h, const uint8_t *p, size_t len)
++{
++    uint64_t a = h ^ 0x9e3779b97f4a7c15ull, b = h + 0xc2b2ae3d27d4eb4full, c = ~h, d = h * 0x165667b19e3779f9ull;
++    size_t i = 0;
++    for (; i + 32 <= len; i += 32) {
++        uint64_t x0, x1, x2, x3;
++        memcpy(&x0, p + i, 8);
++        memcpy(&x1, p + i + 8, 8);
++        memcpy(&x2, p + i + 16, 8);
++        memcpy(&x3, p + i + 24, 8);
++        a = (a ^ x0) * 0x9fb21c651e98df25ull;
++        b = (b ^ x1) * 0x9fb21c651e98df25ull;
++        c = (c ^ x2) * 0x9fb21c651e98df25ull;
++        d = (d ^ x3) * 0x9fb21c651e98df25ull;
++        a ^= a >> 29;
++        b ^= b >> 29;
++        c ^= c >> 29;
++        d ^= d >> 29;
++    }
++    for (; i + 8 <= len; i += 8) {
++        uint64_t x;
++        memcpy(&x, p + i, 8);
++        a = (a ^ x) * 0x9fb21c651e98df25ull;
++        a ^= a >> 29;
++    }
++    for (; i < len; i++) {
++        a = (a ^ p[i]) * 0x100000001b3ull;
++    }
++    h = a ^ (b * 3) ^ (c * 5) ^ (d * 7) ^ len;
++    h ^= h >> 31;
++    return h * 0x94d049bb133111ebull;
++}
++
++/* a system-memory entry for resource words w (mip chain decoded or not), or -1 (its content is checked by the
++ * caller: eg_bcc[k].chash against the bytes there now) */
++static int eg_bcc_find_sys(const uint32_t *w, int mipt)
++{
++    for (int k = 0; k < EG_BCC_N; k++) {
++        if (eg_bcc[k].buf && eg_bcc[k].sys && eg_bcc[k].mipt == mipt && !memcmp(eg_bcc[k].w, w, sizeof(eg_bcc[k].w))) {
++            return k;
++        }
++    }
++    return -1;
++}
++
+ /* the cached decode of resource words w (mip chain decoded or not), or -1 */
+ static int eg_bcc_find(AtiEgStub *s, const uint32_t *w, int mipt)
+ {
+@@ -3044,7 +3150,8 @@ static int eg_bcc_find(AtiEgStub *s, const uint32_t *w, int mipt)
+     }
+     eg_cpu_scan_batch(s);
+     for (int k = 0; k < EG_BCC_N; k++) {
+-        if (!eg_bcc[k].buf || eg_bcc[k].mipt != mipt || memcmp(eg_bcc[k].w, w, sizeof(eg_bcc[k].w))) {
++        if (!eg_bcc[k].buf || eg_bcc[k].sys || eg_bcc[k].mipt != mipt ||
++            memcmp(eg_bcc[k].w, w, sizeof(eg_bcc[k].w))) {
+             continue;
+         }
+         if (eg_bcc[k].gen >= s->wfloor &&
+@@ -3165,14 +3272,20 @@ static uint64_t eg_dcc_put(AtiEgStub *s, uint64_t off, uint64_t len, uint32_t pi
+  * else 0.
+  * Only when the block ranges are VRAM (blen bytes at w[2], mlen at w[3]): system-memory pages have no write log. */
+ static uint64_t eg_bcc_put(AtiEgStub *s, const uint32_t *w, int mipt, uint32_t nlev, uint64_t blen, uint64_t mlen,
+-                       uint8_t *buf, size_t len, uint64_t gen)
++                       uint8_t *buf, size_t len, uint64_t gen, int sys, uint64_t chash)
+ {
+-    int64_t voff = eg_vram_flat(s, (uint64_t)w[2] << 8, blen),
+-            moff = mlen ? eg_vram_flat(s, (uint64_t)w[3] << 8, mlen) : 0;
+-    if (!qatomic_read(&s->dirty_log) || voff < 0 || moff < 0 || len > EG_BCC_BYTES / 4) {
++    int64_t voff = sys ? 0 : eg_vram_flat(s, (uint64_t)w[2] << 8, blen),
++            moff = !sys && mlen ? eg_vram_flat(s, (uint64_t)w[3] << 8, mlen) : 0;
++    if ((!sys && !qatomic_read(&s->dirty_log)) || voff < 0 || moff < 0 || len > EG_BCC_BYTES / 4) {
+         eg_bcc_uncached++;
+         return 0;
+     }
++    if (sys) {      /* the old content of these words goes (else a lookup keeps finding it) */
++        int o = eg_bcc_find_sys(w, mipt);
++        if (o >= 0) {
++            eg_bcc_drop(o);
++        }
++    }
+     eg_bcc_miss++;
+     int k = -1;
+     for (;;) {                          /* a free slot within the byte budget; else drop the least recently used */
+@@ -3206,6 +3319,8 @@ static uint64_t eg_bcc_put(AtiEgStub *s, const uint32_t *w, int mipt, uint32_t n
+     eg_bcc[k].buf = buf;
+     eg_bcc[k].len = len;
+     eg_bcc[k].key = ++eg_bcc_tick;
++    eg_bcc[k].sys = sys;
++    eg_bcc[k].chash = chash;
+     eg_bcc_bytes += len;
+     return eg_bcc[k].key;
+ }
+@@ -3409,7 +3524,7 @@ static uint8_t *eg_gather_bufs(AtiEgStub *s, int res_base, const EgxBind *b, Egx
+ 
+     *mbuf = NULL;
+     if (res_base == 992) {
+-        eg_vbc_reap();      /* a new draw: the previous one is encoded */
++        eg_vbc_reap(s);     /* a new draw: the previous one is encoded */
+     }
+ #ifndef CONFIG_EG_OPTICS
+     if (qatomic_read(&s->vb_copy) && b->nvb > 0 && b->nvb <= EGX_MAX_VB) {
+@@ -4166,6 +4281,17 @@ static uint32_t eg_cube_rows(AtiEgStub *s, const uint32_t *w, uint32_t h)
+     return h;
+ }
+ 
++/* system-memory texture cache: a gathered texture (guest RAM contiguous through the GART) keyed by its address,
++ * pitch, size and format and checked by eg_h64 of the bytes there now (read in place, no copy); a match binds the
++ * texture the executor kept for the key (EgMetalSurface.host_key, view kind) — no copy, no upload.  Before it,
++ * 3DMark06 under Wine copied 0.4-7 GB of such textures a second in its slow stretches (s166p.log), with the vCPUs
++ * waiting on the device lock meanwhile. */
++#define EG_STC_N 256
++static struct {
++    uint64_t base, hash, key;
++    uint32_t pitch, w, h, fmt;
++} eg_stc[EG_STC_N];
++
+ static bool eg_tex_sysmem(AtiEgStub *s, EgMetalDraw *md, EgProg *pg, int i, uint32_t prim, uint64_t base,
+                           uint32_t tb, uint32_t *rows, void **mb)
+ {
+@@ -4213,6 +4339,76 @@ static bool eg_tex_sysmem(AtiEgStub *s, EgMetalDraw *md, EgProg *pg, int i, uint
+         s->st_tex_zc++;
+         return true;
+     }
++    uint64_t sro;
++    int sk = -1;
++    uint64_t sh = 0;
++    if (!bounded && s->gram_mr && eg_gart_ram(s, base, ext, &sro)) {
++        const uint8_t *src = (const uint8_t *)memory_region_get_ram_ptr(s->gram_mr) + sro;
++        sh = eg_h64(0, src, ext);
++        sk = (int)(((base * 0x9e3779b97f4a7c15ull) ^ ((uint64_t)t->pitch << 32 | need_r)) >> 40) % EG_STC_N;
++        bool same = eg_stc[sk].base == base && eg_stc[sk].pitch == t->pitch && eg_stc[sk].w == need_w &&
++                    eg_stc[sk].h == need_r && eg_stc[sk].fmt == (uint32_t)t->fmt && eg_stc[sk].hash == sh;
++        if (eg_stc[sk].key && same) {
++            EgMetalSurface q = *t;
++            q.w = need_w;
++            q.h = need_r;
++            q.host = src;
++            q.host_key = eg_stc[sk].key;
++            if (eg_metal_view_kept(s->mtl, &q)) {
++                *t = q;             /* the kept texture; host is never read for it */
++                *rows = need_r;
++                eg_stc_hit++;
++                return true;
++            }
++            eg_stc_m_gone++;
++        } else if (eg_stc[sk].key && eg_stc[sk].base == base && eg_stc[sk].pitch == t->pitch &&
++                   eg_stc[sk].w == need_w && eg_stc[sk].h == need_r) {
++            eg_stc_m_hash++;
++        } else {
++            eg_stc_m_slot++;
++        }
++        /* one copy, then the slot remembers it: the executor keeps the texture it makes from these bytes */
++        void *p = NULL;
++        *mb = eg_metal_buf_new(s->mtl, ext, &p);
++        if (!*mb || !p) {
++            return false;
++        }
++        memcpy(p, src, ext);
++        uint64_t h2 = eg_h64(0, p, ext);    /* (the copy's own hash: a store between the two reads is not kept) */
++        /* kept only from its second sight: a source seen once (an upload's staging bytes, new every time:
++         * staging169's 20879 "other in slot") is this draw's copy only — keeping every one grew the executor's
++         * kept textures to 19 GB (staging171) */
++        bool seen = same && !eg_stc[sk].key;
++        if (h2 != sh || !seen) {    /* first sight, or written while read: this draw's copy only, as before */
++            t->hostbuf = *mb;
++            if (h2 == sh) {         /* remembered without a texture: a second sight keeps it */
++                eg_stc[sk].base = base;
++                eg_stc[sk].pitch = t->pitch;
++                eg_stc[sk].w = need_w;
++                eg_stc[sk].h = need_r;
++                eg_stc[sk].fmt = (uint32_t)t->fmt;
++                eg_stc[sk].hash = sh;
++                eg_stc[sk].key = 0;
++            }
++        } else {
++            t->host = p;
++            eg_stc[sk].base = base;
++            eg_stc[sk].pitch = t->pitch;
++            eg_stc[sk].w = need_w;
++            eg_stc[sk].h = need_r;
++            eg_stc[sk].fmt = (uint32_t)t->fmt;
++            eg_stc[sk].hash = sh;
++            eg_stc[sk].key = ++eg_bcc_tick;
++            t->host_key = eg_stc[sk].key;
++        }
++        t->w = need_w;
++        t->h = need_r;
++        *rows = need_r;
++        s->st_tex_bytes += ext;
++        s->st_tex_gather++;
++        eg_stc_miss++;
++        return true;
++    }
+     void *p = NULL;
+     *mb = eg_metal_buf_new(s->mtl, ext, &p);
+     if (!*mb || !p) {
+@@ -6474,30 +6670,72 @@ have_programs:
+              * r600_state_common.c sets them for the *_SNORM RGTC/LATC formats) cannot live in an unorm
+              * byte: the block decodes to RGBA16F instead */
+             bool sgn = (bcf == 0x34 || bcf == 0x35) && (w[4] & 5) != 0;
++            /* native: the blocks themselves, sampled in Metal's BC formats (no decode; 4-8x fewer bytes kept and
++             * uploaded).  A cube's faces stack as 6 x height rows, so they must start on a block row (height a
++             * multiple of 4), and level 0 is kept to whole blocks (width and height multiples of 4: the D3D rule;
++             * the smaller mip levels are fine); else, and with EG_BC_CPU set, the decode as before.  The decode was ~11000 a run
++             * segment with the 1 GiB of decoded texels evicting (staging170) */
++            bool nbc = s->mtl && eg_metal_bc_native(s->mtl) && !(md.tex[i].w & 3) && !(h0 & 3);
++            uint32_t bsz = (bcf == 0x31 || bcf == 0x34) ? 8 : 16;
++            int nfmt = bcf == 0x31 ? EGM_BC1 : bcf == 0x32 ? EGM_BC2 : bcf == 0x33 ? EGM_BC3 :
++                       bcf == 0x34 ? (sgn ? EGM_BC4S : EGM_BC4) : (sgn ? EGM_BC5S : EGM_BC5);
+             /* the mip chain is decoded (the comment at the decode below) */
+             uint32_t samp0 = s->st[5][pg->psb.tex_samp[i] * 3];
+             int mipt = !cube && qatomic_read(&s->mips) && (w[4] >> 28) <= (w[5] & 0xf) && (w[5] & 0xf) && w[3] &&
+                        ((samp0 >> 15) & 3) && md.tex[i].w == md.tdim[i][0] && h0 == md.tdim[i][1] &&
+                        (w[5] & 0xf) <= 14;
+-            int bci = eg_bcc_find(s, w, mipt);
+-            uint64_t bgen = s->wgen;
++            /* blocks in system memory have no write log: their entry is checked by a hash of the bytes there now
++             * (read anyway, as the decode would) — the decode and the upload are what a hit saves */
++            int bsys = eg_vram_flat(s, (uint64_t)w[2] << 8, blen) < 0;
++            int bci = bsys ? -1 : eg_bcc_find(s, w, mipt);
++            uint64_t bgen = s->wgen, chash = 0;
+             g_autofree uint8_t *blk = bci >= 0 ? NULL : blen <= UINT32_MAX ? g_try_malloc(blen) : NULL;
+-            if (bci < 0 && (!blk || !eg_mem_rw(s, (uint64_t)w[2] << 8, blk, (uint32_t)blen, false))) {
++            bool bread = false;
++            if (bsys && blk && eg_mem_rw(s, (uint64_t)w[2] << 8, blk, (uint32_t)blen, false)) {
++                bread = true;
++                chash = eg_h64(0, blk, blen);
++                int k = eg_bcc_find_sys(w, mipt);
++                if (k >= 0) {
++                    uint64_t ch = chash;
++                    bool ok = true;
++                    if (eg_bcc[k].mlen) {
++                        g_autofree uint8_t *mb = g_try_malloc(eg_bcc[k].mlen);
++                        ok = mb && eg_mem_rw(s, (uint64_t)w[3] << 8, mb, (uint32_t)eg_bcc[k].mlen, false);
++                        ch = ok ? eg_h64(ch, mb, eg_bcc[k].mlen) : 0;
++                    }
++                    if (ok && ch == eg_bcc[k].chash) {
++                        bci = k;
++                        eg_bcc[k].used = ++eg_bcc_tick;
++                        eg_bcc_hit++;
++                        eg_bcc_sys_hit++;
++                    }
++                }
++            }
++            if (bci < 0 && !bread && (!blk || !eg_mem_rw(s, (uint64_t)w[2] << 8, blk, (uint32_t)blen, false))) {
+                 snprintf(why, sizeof(why), "compressed texture res %d at %010" PRIx64 " not readable",
+                          pg->psb.tex_res[i], (uint64_t)w[2] << 8);
+                 eg_refuse(s, why);
+                 goto out;
+             }
+-            md.tex[i].fmt = sgn ? EGM_RGBA16F : EGM_RGBA8;
+-            md.tex[i].pitch = md.tex[i].w * (sgn ? 8 : 4);
++            md.tex[i].fmt = nbc ? nfmt : sgn ? EGM_RGBA16F : EGM_RGBA8;
++            md.tex[i].pitch = nbc ? (md.tex[i].w + 3) / 4 * bsz : md.tex[i].w * (sgn ? 8 : 4);
++            /* bytes of level l (w >> l x h >> l) in the host layout: block rows, or texels */
++#define EG_BCLVL(l) (nbc ? (uint64_t)((MAX(1u, md.tex[i].w >> (l)) + 3) / 4) * bsz * \
++                           ((MAX(1u, h0 >> (l)) + 3) / 4) : \
++                           (uint64_t)MAX(1u, md.tex[i].w >> (l)) * MAX(1u, h0 >> (l)) * (sgn ? 8 : 4))
+             if (bci >= 0) {
+                 md.tex[i].host = eg_bcc[bci].buf;           /* (texbuf[i] stays NULL: the cache owns the bytes) */
+                 md.tex[i].host_key = eg_bcc[bci].key;
+             } else {
+-                texbuf[i] = g_malloc0((size_t)md.tex[i].pitch * h0 * nface);
++                texbuf[i] = g_malloc0((size_t)EG_BCLVL(0) * nface);
+                 for (uint32_t f = 0; f < nface; f++) {
+-                    eg_bc_decode(bcf, blk + fstride * f, bpitch, md.tex[i].w, h0,
+-                                 texbuf[i] + (size_t)md.tex[i].pitch * h0 * f, md.tex[i].pitch, sgn);
++                    if (nbc) {
++                        eg_bc_pack(blk + fstride * f, bpitch, md.tex[i].w, h0, bsz,
++                                   texbuf[i] + (size_t)EG_BCLVL(0) * f);
++                    } else {
++                        eg_bc_decode(bcf, blk + fstride * f, bpitch, md.tex[i].w, h0,
++                                     texbuf[i] + (size_t)md.tex[i].pitch * h0 * f, md.tex[i].pitch, sgn);
++                    }
+                 }
+                 md.tex[i].host = texbuf[i];
+             }
+@@ -6528,7 +6766,7 @@ have_programs:
+             } else if (mipt) {
+                 uint32_t nlev = (w[5] & 0xf) + 1, bs = (bcf == 0x31 || bcf == 0x34) ? 8 : 16,
+                          px = sgn ? 8 : 4;
+-                uint64_t need = (uint64_t)md.tex[i].pitch * md.tex[i].h, off = need,
++                uint64_t need = EG_BCLVL(0), off = need,
+                          lo = 0, ok = 1, mx = 0;      /* level 1 is at MIP_ADDRESS + 0 (measured) */
+                 for (uint32_t l = 1; l < nlev; l++) {
+                     uint32_t wl = md.tex[i].w >> l ? md.tex[i].w >> l : 1,
+@@ -6545,11 +6783,12 @@ have_programs:
+                      * wrote them 64/32/16 — every level of the NPOT subtests sampled the wrong bytes. */
+                     uint64_t slot = (uint64_t)egm_pow2_at_least((wl + 3) / 4, 8) *
+                                     egm_pow2_at_least((hl + 3) / 4, 8) * bs;
+-                    need += (uint64_t)wl * hl * px;
++                    need += EG_BCLVL(l);
++                    (void)px;
+                     mx = MAX(mx, slot);
+                 }
+                 uint8_t *nb = g_malloc0(need);
+-                memcpy(nb, texbuf[i], (size_t)md.tex[i].pitch * md.tex[i].h);
++                memcpy(nb, texbuf[i], (size_t)EG_BCLVL(0));
+                 g_free(texbuf[i]);
+                 texbuf[i] = nb;
+                 md.tex[i].host = texbuf[i];
+@@ -6563,21 +6802,31 @@ have_programs:
+                         ok = 0;
+                         break;
+                     }
+-                    eg_bc_decode(bcf, lvb, bw * bs, wl, hl, texbuf[i] + off, wl * px, sgn);
+-                    off += (uint64_t)wl * hl * px;
++                    if (nbc) {
++                        eg_bc_pack(lvb, bw * bs, wl, hl, bs, texbuf[i] + off);
++                    } else {
++                        eg_bc_decode(bcf, lvb, bw * bs, wl, hl, texbuf[i] + off, wl * px, sgn);
++                    }
++                    off += EG_BCLVL(l);
+                     lo += (uint64_t)bw * bh * bs;
+                 }
+                 mlo = lo;
+                 bcnlev = ok ? nlev : 0;
+             }
+             if (bci < 0) {
+-                size_t blen_out = bcnlev ? 0 : (size_t)md.tex[i].pitch * h0 * nface;
++                size_t blen_out = bcnlev ? 0 : (size_t)EG_BCLVL(0) * nface;
+                 for (uint32_t l = 0; l < bcnlev; l++) {
+-                    uint32_t wl = md.tex[i].w >> l ? md.tex[i].w >> l : 1, hl = md.tex[i].h >> l ? md.tex[i].h >> l : 1;
+-                    blen_out += (size_t)wl * hl * (sgn ? 8 : 4);
++                    blen_out += (size_t)EG_BCLVL(l);
++                }
++                uint64_t ph = chash;
++                bool pok = true;
++                if (bsys && bcnlev && mlo) {    /* the chain's hash as one piece, as the lookup reads it */
++                    g_autofree uint8_t *mb = g_try_malloc(mlo);
++                    pok = mb && eg_mem_rw(s, (uint64_t)w[3] << 8, mb, (uint32_t)mlo, false);
++                    ph = pok ? eg_h64(ph, mb, mlo) : 0;
+                 }
+-                md.tex[i].host_key = eg_bcc_put(s, w, mipt, bcnlev, blen, bcnlev ? mlo : 0, texbuf[i], blen_out,
+-                                                bgen);
++                md.tex[i].host_key = !pok || (bsys && !bread) ? 0 :
++                    eg_bcc_put(s, w, mipt, bcnlev, blen, bcnlev ? mlo : 0, texbuf[i], blen_out, bgen, bsys, ph);
+                 if (md.tex[i].host_key) {
+                     texbuf[i] = NULL;       /* the cache owns it; md.tex[i].host still points at it */
+                 }
+@@ -6599,6 +6848,7 @@ have_programs:
+                     }
+                 }
+             }
++#undef EG_BCLVL
+             for (int k = 0; k < 4; k++) {
+                 md.tsw[i][k] = (w[4] >> (16 + 3 * k)) & 7;
+             }
+-- 
+2.54.0
+
