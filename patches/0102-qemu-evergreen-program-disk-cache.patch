@@ -1,0 +1,314 @@
+From 0b37efb61ae8d757db6c97454235fcc56049164c Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 09:49:13 +0100
+Subject: [PATCH] ati-evergreen: compiled programs kept on disk
+
+A program compiled from MSL on the draw path is written to ~/Library/Caches/VMqemu3d/msl/<GPU>-<OS version>/ as a
+binary archive holding the draw's pipeline functions (vmain, vmain_ix when present, fmain as the draw specialized it),
+on a serial dispatch queue after the pipeline is built; later draws with the same MSL text and function-constant values
+load it with newLibraryWithURL instead of compiling. The key is SHA-256 of the text and the two constant values: a
+library loaded from an archive keeps the specialization it was saved with and ignores values asked for later. Plain
+draws only (geometry-shader and tessellation draws take other functions from the library). A load touches its file; at
+start, .tmp leftovers go and past EG_MSL_CACHE_MB (default 512) the least recently used programs go down to 3/4 of it.
+EG_MSL_CACHE=0 turns it off. Perf line: loaded / not there / written.
+
+3DMark06 graphics tests with Metal's compiler cache emptied: 427 compiles (58.7 s), 66.2 s of device-busy stretches,
+SM2.0 2959 (cache off) -> 0 compiles, 431 loads (0.2 s), 5.1 s, SM2.0 3540 (cache warm). Image Quality frames GT1 2095
+and GT2 1139 identical with the cache on and off.
+---
+ hw/display/ati-evergreen-metal.h |   2 +
+ hw/display/ati-evergreen-metal.m | 193 ++++++++++++++++++++++++++++---
+ hw/display/ati-evergreen-stub.c  |   4 +
+ 3 files changed, 186 insertions(+), 13 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index 0afc407fa..525b177bf 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -323,6 +323,8 @@ bool eg_metal_set_guest_ram(EgMetal *m, void *base, uint64_t len);
+ void eg_metal_set_compile_hooks(EgMetal *m, void (*leave)(void *), void (*enter)(void *), void *opaque);
+ /* since the last call: libraries compiled and pipelines built on the draw path, and the time in them (us) */
+ void eg_metal_compile_stats(EgMetal *m, uint64_t *libs, uint64_t *lib_us, uint64_t *pipes, uint64_t *pipe_us);
++/* since the last call: programs loaded from the disk cache, not found there, written to it; time loading (us) */
++void eg_metal_dcache_stats(EgMetal *m, uint64_t *hit, uint64_t *miss, uint64_t *put, uint64_t *load_us);
+ /* a shared Metal buffer of len bytes for a texture gathered from guest memory (its CPU address in *contents);
+  * released with eg_metal_buf_free once the draw is encoded (the texture made from it keeps it alive) */
+ void *eg_metal_buf_new(EgMetal *m, size_t len, void **contents);
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index c66617de6..b0fcd2794 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -11,6 +11,8 @@
+ #include <os/lock.h>
+ #import <Metal/Metal.h>
+ #import <objc/runtime.h>
++#include <CommonCrypto/CommonDigest.h>
++#include <sys/time.h>
+ #include "ati-evergreen-metal.h"
+ 
+ #define EGM_VIS_SLOTS 4096
+@@ -135,6 +137,11 @@
+     void (*cleave)(void *), (*center)(void *);
+     void *copaque;
+     uint64_t st_libs, st_lib_us, st_pipes, st_pipe_us;
++    /* compiled programs kept on disk (dcache_*): a binary archive per MSL text and function-constant values, loaded
++     * back as a library (newLibraryWithURL) instead of compiling; written on dcq, off the CP thread */
++    NSString *dcache_dir;
++    dispatch_queue_t dcq;
++    uint64_t st_dhit, st_dmiss, st_dput, st_dload_us;
+     /* failed command buffers: counted by every buffer's completion handler (status Error), the last 16 kept */
+     _Atomic uint64_t cb_failed, fail_slot;
+     _Atomic int fail_inject;        /* test (QOM gpu-selftest fail-next): the next completed buffer counts as failed */
+@@ -233,6 +240,8 @@ static NSUInteger bc_block_of(MTLPixelFormat pf)
+     }
+ }
+ 
++static void dcache_prune(NSString *dir, uint64_t limit);
++
+ EgMetal *eg_metal_create(void *vram, uint64_t vram_size, const char **why)
+ {
+     EgMetal *m = g_new0(EgMetal, 1);
+@@ -252,6 +261,23 @@ static NSUInteger bc_block_of(MTLPixelFormat pf)
+         }
+         m->vis = [m->dev newBufferWithLength:EGM_VIS_SLOTS * 8 options:MTLResourceStorageModeShared];
+         m->libs = [[NSMutableDictionary alloc] init];
++        /* the program cache on disk, per GPU and OS build (an archive holds GPU code for both); EG_MSL_CACHE=0 off */
++        const char *dc = getenv("EG_MSL_CACHE");
++        if (!dc || strcmp(dc, "0")) {
++            NSString *os = [[NSProcessInfo processInfo] operatingSystemVersionString];
++            NSString *tag = [[NSString stringWithFormat:@"%@-%@", m->dev.name, os]
++                             stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
++            NSString *base = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject];
++            NSString *dir = [[base stringByAppendingPathComponent:@"VMqemu3d/msl"] stringByAppendingPathComponent:tag];
++            if ([[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil
++                                                                error:nil]) {
++                m->dcache_dir = [dir retain];
++                m->dcq = dispatch_queue_create("eg.msl-cache", DISPATCH_QUEUE_SERIAL);
++                const char *mb = getenv("EG_MSL_CACHE_MB");
++                uint64_t lim = (mb && atoi(mb) > 0 ? (uint64_t)atoi(mb) : 512) * 1024 * 1024;
++                dispatch_async(m->dcq, ^{ dcache_prune(dir, lim); });
++            }
++        }
+         m->pipes = [[NSMutableDictionary alloc] init];
+         m->ztex = [[NSMutableDictionary alloc] init];
+         m->stex = [[NSMutableDictionary alloc] init];
+@@ -2389,6 +2415,131 @@ void eg_metal_compile_stats(EgMetal *m, uint64_t *libs, uint64_t *lib_us, uint64
+     return p;
+ }
+ 
++/* At start, on dcq: leftover .tmp files go; past LIMIT bytes, the least recently used programs (modification time:
++ * a load touches its file) go until three quarters of it remain */
++static void dcache_prune(NSString *dir, uint64_t limit)
++{
++    @autoreleasepool {
++        NSFileManager *fm = [NSFileManager defaultManager];
++        NSMutableArray *files = [NSMutableArray array];
++        uint64_t total = 0;
++        for (NSString *n in [fm contentsOfDirectoryAtPath:dir error:nil]) {
++            NSString *p = [dir stringByAppendingPathComponent:n];
++            if ([n hasSuffix:@".tmp"]) {
++                [fm removeItemAtPath:p error:nil];
++                continue;
++            }
++            if (![n hasSuffix:@".metallib"]) {
++                continue;
++            }
++            NSDictionary *a = [fm attributesOfItemAtPath:p error:nil];
++            total += [a fileSize];
++            [files addObject:@[ [a fileModificationDate] ?: [NSDate distantPast], p, @([a fileSize]) ]];
++        }
++        if (total <= limit) {
++            return;
++        }
++        [files sortUsingComparator:^NSComparisonResult(NSArray *x, NSArray *y) { return [x[0] compare:y[0]]; }];
++        for (NSArray *f in files) {
++            if (total <= limit / 4 * 3) {
++                break;
++            }
++            if ([fm removeItemAtPath:f[1] error:nil]) {
++                total -= [f[2] unsignedLongLongValue];
++            }
++        }
++    }
++}
++
++/* The disk key of a program: SHA-256 of its MSL text and the values of its two function constants (a library loaded
++ * back from an archive keeps the specialization it was saved with and ignores the values asked for later) */
++static NSString *dcache_key(NSString *src, uint32_t posaddr, uint32_t ffw)
++{
++    const char *u = [src UTF8String];
++    uint32_t fc[2] = { posaddr, ffw };
++    CC_SHA256_CTX c;
++    unsigned char h[CC_SHA256_DIGEST_LENGTH];
++    CC_SHA256_Init(&c);
++    CC_SHA256_Update(&c, u, (CC_LONG)strlen(u));
++    CC_SHA256_Update(&c, fc, sizeof fc);
++    CC_SHA256_Final(h, &c);
++    NSMutableString *k = [NSMutableString stringWithCapacity:2 * CC_SHA256_DIGEST_LENGTH];
++    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
++        [k appendFormat:@"%02x", h[i]];
++    }
++    return k;
++}
++
++static id<MTLLibrary> dcache_load(EgMetal *m, NSString *key)
++{
++    NSString *p = [m->dcache_dir stringByAppendingPathComponent:[key stringByAppendingString:@".metallib"]];
++    if (![[NSFileManager defaultManager] fileExistsAtPath:p]) {
++        m->st_dmiss++;
++        return nil;
++    }
++    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    NSError *err = nil;
++    id<MTLLibrary> lib = [m->dev newLibraryWithURL:[NSURL fileURLWithPath:p] error:&err];
++    m->st_dload_us += (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000;
++    if (lib && [[lib functionNames] containsObject:@"fmain"] && [[lib functionNames] containsObject:@"vmain"]) {
++        m->st_dhit++;
++        NSString *keep = [p retain];
++        dispatch_async(m->dcq, ^{      /* used: last to go when the cache is pruned */
++            utimes([keep fileSystemRepresentation], NULL);
++            [keep release];
++        });
++        return lib;
++    }
++    [lib release];
++    m->st_dmiss++;
++    return nil;
++}
++
++/* The draw's pipeline functions (fmain specialized as this draw has it, vmain and vmain_ix when the library has it)
++ * into an archive written as KEY.metallib, on dcq: renamed into place when complete, so a reader sees all or nothing */
++static void dcache_put(EgMetal *m, NSString *key, MTLRenderPipelineDescriptor *pd, id<MTLLibrary> lib)
++{
++    MTLRenderPipelineDescriptor *c = [pd copy];
++    [lib retain];
++    NSString *dir = m->dcache_dir;
++    id<MTLDevice> dev = m->dev;
++    m->st_dput++;
++    dispatch_async(m->dcq, ^{
++        @autoreleasepool {
++            NSError *err = nil;
++            id<MTLBinaryArchive> ar = [[dev newBinaryArchiveWithDescriptor:[[MTLBinaryArchiveDescriptor new] autorelease]
++                                                                     error:&err] autorelease];
++            bool ok = ar != nil;
++            if (ok) {
++                c.vertexFunction = [[lib newFunctionWithName:@"vmain"] autorelease];
++                ok = c.vertexFunction && [ar addRenderPipelineFunctionsWithDescriptor:c error:&err];
++            }
++            if (ok && [[lib functionNames] containsObject:@"vmain_ix"]) {
++                c.vertexFunction = [[lib newFunctionWithName:@"vmain_ix"] autorelease];
++                [ar addRenderPipelineFunctionsWithDescriptor:c error:&err];   /* optional: a miss falls back to vmain */
++            }
++            NSString *f = [dir stringByAppendingPathComponent:[key stringByAppendingString:@".metallib"]];
++            NSString *t = [f stringByAppendingFormat:@".%d.tmp", getpid()];
++            if (ok && [ar serializeToURL:[NSURL fileURLWithPath:t] error:&err]) {
++                rename([t fileSystemRepresentation], [f fileSystemRepresentation]);
++            } else {
++                unlink([t fileSystemRepresentation]);
++            }
++            [c release];
++            [lib release];
++        }
++    });
++}
++
++void eg_metal_dcache_stats(EgMetal *m, uint64_t *hit, uint64_t *miss, uint64_t *put, uint64_t *load_us)
++{
++    *hit = m->st_dhit;
++    *miss = m->st_dmiss;
++    *put = m->st_dput;
++    *load_us = m->st_dload_us;
++    m->st_dhit = m->st_dmiss = m->st_dput = m->st_dload_us = 0;
++}
++
+ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, uint64_t *gpu_us, int *compiled)
+ {
+     int ret = -1;
+@@ -2467,6 +2618,16 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                                                                        (unsigned long long)volk, d->npmask,
+                                                                        (unsigned long long)vkk, nobc, rt_int]; });
+         id<MTLLibrary> lib = d->key ? [m->libs objectForKey:lk] : nil;
++        /* the function constants (eg_posaddr, eg_ffinfo in the translation), here for the disk key too */
++        uint32_t posaddr = d->pva.pos[0] ? (d->pva.pos[1] & 127u) : 128u;
++        uint32_t ffw = d->pva.pos[2] & 0x8000u ? d->pva.pos[2] : 0u;
++        /* the disk cache: plain draws only (a GS or tessellation draw takes other functions from the library) */
++        NSString *lk2 = d->key && m->dcache_dir && !d->gs && !d->ts ?
++                        [lk stringByAppendingFormat:@"/pa%x/ff%x", posaddr, ffw] : nil;
++        NSString *dkey = nil;      /* set when this draw compiled the program and should write it to disk */
++        if (!lib && lk2) {
++            lib = [m->libs objectForKey:lk2];
++        }
+         if (!lib) {
+             NSMutableString *src = [NSMutableString string];
+             for (int i = 0; i < d->nvtex; i++) {   /* typed vertex / GS slots read by LD (EgMetalDraw.vkind) */
+@@ -2555,26 +2716,29 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                 }
+             }
+             [src appendString:@(d->msl)];
+-            lib = compile_lib(m, src, &err);
+-            if (!lib) {
+-                snprintf(why, why_len, "MSL compile: %s", [[err localizedDescription] UTF8String]);
+-                return -1;
+-            }
+-            if (d->key) {
+-                [m->libs setObject:lib forKey:lk];
++            NSString *dk = lk2 ? dcache_key(src, posaddr, ffw) : nil;
++            if (dk && (lib = dcache_load(m, dk))) {
++                [m->libs setObject:lib forKey:lk2];     /* specialized: only under its constants' key */
++                [lib autorelease];
++            } else {
++                lib = compile_lib(m, src, &err);
++                if (!lib) {
++                    snprintf(why, why_len, "MSL compile: %s", [[err localizedDescription] UTF8String]);
++                    return -1;
++                }
++                if (d->key) {
++                    [m->libs setObject:lib forKey:lk];
++                }
++                [lib autorelease];
++                *compiled = 1;
++                dkey = dk;
+             }
+-            [lib autorelease];
+-            *compiled = 1;
+         }
+-        /* the fragment program's position GPR, a function constant (eg_posaddr in the translation) */
+-        uint32_t posaddr = d->pva.pos[0] ? (d->pva.pos[1] & 127u) : 128u;
+         /* does this draw test or write the stencil plane? (funcs front [2:0] back [30:28]; ops — KEEP is 0 —
+          * at [6:4],[10:8],[14:12] front and [18:16],[22:20],[26:24] back; disabled = Always + KEEP everywhere,
+          * e.g. 70200207 = REPLACE(2) on both zpass slots).  Computed here: the pipeline it keys (the pass it
+          * must match) and the stencil binding below both need it. */
+         bool st_use = (d->st_ctl & 7) != 7 || (d->st_ctl >> 28) != 7 || (d->st_ctl & 0x07777770) != 0;
+-        /* the front-face GPR/channel, another function constant (eg_ffinfo; the word is pva.pos[2]) */
+-        uint32_t ffw = d->pva.pos[2] & 0x8000u ? d->pva.pos[2] : 0u;
+         /* per-target formats and blend words of an MRT draw, folded into the pipeline key (0 for a single-target
+          * draw: those keys are unchanged) */
+         uint64_t mfold = 0;
+@@ -2689,6 +2853,9 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                 snprintf(why, why_len, "pipeline: %s", [[err localizedDescription] UTF8String]);
+                 return -1;
+             }
++            if (dkey) {
++                dcache_put(m, dkey, pd, lib);
++            }
+             [m->pipes setObject:pipe forKey:pk];
+             [pipe release];
+         }
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index f96acd120..2effd8660 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -1449,6 +1449,10 @@ static void eg_perf(AtiEgStub *s)
+                 eg_metal_compile_stats(s->mtl, &cl, &clu, &cp, &cpu);
+                 fprintf(s->log, "# perf shader compiles %" PRIu64 " (%" PRIu64 " ms), pipelines built %" PRIu64 " (%" PRIu64
+                         " ms), the device lock released over them\n", cl, clu / 1000, cp, cpu / 1000);
++                uint64_t dh, dm, dp, dl;
++                eg_metal_dcache_stats(s->mtl, &dh, &dm, &dp, &dl);
++                fprintf(s->log, "# perf program cache on disk: loaded %" PRIu64 " (%" PRIu64 " ms), not there %" PRIu64
++                        ", written %" PRIu64 "\n", dh, dl / 1000, dm, dp);
+                 uint64_t br, bn, rp, rf, bp;
+                 eg_metal_buf_stats(s->mtl, &br, &bn, &rp, &rf, &bp);
+                 fprintf(s->log, "# perf shared buffers recycled %" PRIu64 ", new %" PRIu64 "; ring puts %" PRIu64
+-- 
+2.54.0
+

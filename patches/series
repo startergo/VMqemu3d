@@ -183,3 +183,5 @@
 0100-qemu-evergreen-buffer-pool-sysmem-caches-native-bc.patch
 # 0101 2026-12-19: QEMU 750b6b5c6: the device lock released over shader compiles and pipeline builds (3DMark06 first run: vCPU lock wait in compile stretches 41.6 s -> 6.1 s) — applies after 0100
 0101-qemu-evergreen-unlock-over-shader-compiles.patch
+# 0102 2026-12-19: QEMU 0b37efb61: compiled programs kept on disk (~/Library/Caches/VMqemu3d/msl; 3DMark06 with Metal's cache cold: 427 compiles -> 0, SM2.0 2959 -> 3540) — applies after 0101
+0102-qemu-evergreen-program-disk-cache.patch
