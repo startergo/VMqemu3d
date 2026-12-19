@@ -121,6 +121,10 @@ struct MachineConfig: Codable, Equatable {
     var toolsDisk: Bool = true
     /// Run guest code through the hybrid x86 engine (Hypervisor.framework) when QEMU carries it; off: TCG only
     var hybridEngine: Bool = true
+    /// The HD 5870's video memory in MB (QEMU ati-evergreen-stub vram-mb; backed by this Mac's memory).  1024, the
+    /// card's own: with 256 Apple's driver paged 3DMark06's larger texture sets out to system memory
+    var vramMB: Int = 1024
+    static let vramChoices = [256, 512, 1024]
     var mac: String = MachineConfig.randomMAC()
     /// An Install DVD attached as the machine's optical drive (path), or nil
     var installer: String?
@@ -149,6 +153,7 @@ struct MachineConfig: Codable, Equatable {
         sshPort = try c.decodeIfPresent(Int.self, forKey: .sshPort) ?? 2222
         toolsDisk = try c.decodeIfPresent(Bool.self, forKey: .toolsDisk) ?? true
         hybridEngine = try c.decodeIfPresent(Bool.self, forKey: .hybridEngine) ?? true
+        vramMB = try c.decodeIfPresent(Int.self, forKey: .vramMB) ?? 1024
         mac = try c.decodeIfPresent(String.self, forKey: .mac) ?? MachineConfig.randomMAC()
         installer = try c.decodeIfPresent(String.self, forKey: .installer)
         installerLabel = try c.decodeIfPresent(String.self, forKey: .installerLabel)
@@ -549,7 +554,8 @@ enum Engine {
     /// The HD 5870: its ROM (Machine.cardROM) and, for diagnostics, VMQEMU3D_EG_PROPS in place of "diag="
     /// (e.g. "log=/tmp/eg.log,diag=regs")
     static func cardArgument(_ m: Machine) -> String {
-        var s = "ati-evergreen-stub,id=eg0,addr=0x6,"
+        let vram = MachineConfig.vramChoices.contains(m.config.vramMB) ? m.config.vramMB : 1024
+        var s = "ati-evergreen-stub,id=eg0,addr=0x6,vram-mb=\(vram),"
         if let rom = m.cardROM {
             s += "romfile=" + rom.path.replacingOccurrences(of: ",", with: ",,") + ","
         }

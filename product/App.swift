@@ -516,6 +516,11 @@ struct MachineView: View {
                 }
                 Text("The card's video BIOS. The Mac Edition ROM shows the startup screens on the card and lets the 10.6.4 install DVD's display driver start. A ROM you choose is copied into the machine.")
                     .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Picker("Video memory", selection: $cfg.vramMB) {
+                    ForEach(MachineConfig.vramChoices, id: \.self) { Text("\($0) MB").tag($0) }
+                }
+                Text("The card's memory, taken from this Mac's memory while the machine runs. 1024 MB is the HD 5870's own; with less, games with many textures (3DMark06) slow down while Mac OS X moves textures in and out of it.")
+                    .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             .disabled(isRunning)
             .fileImporter(isPresented: $choosingROM, allowedContentTypes: [.data]) { r in
