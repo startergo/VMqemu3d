@@ -1,0 +1,204 @@
+From 750b6b5c6c17250eef7f35b63be7c56eaa4397f2 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 08:22:29 +0100
+Subject: [PATCH] ati-evergreen: the device lock released over shader compiles
+
+newLibraryWithSource and newRenderPipelineStateWithDescriptor on the draw path go through compile_lib / build_pipe,
+which call hooks around them; the stub's hooks drop the device lock on the CP thread and take it back after, as eg_sync
+does over a GPU wait. Nothing in eg_metal_draw before the pipeline holds encoder or texture state, so another holder of
+the lock finds the executor as a packet boundary leaves it. A perf line counts compiles and pipeline builds and their
+time.
+
+3DMark06 graphics tests, first run of a build: device-lock wait inside the compile stretches 41.6 s of 48.8 s (0.1.7)
+-> 6.1 s of 68.2 s (450 compiles, 62.9 s). A second run of the same build compiles in 52 ms in total (Metal's cache).
+---
+ hw/display/ati-evergreen-metal.h |  5 +++
+ hw/display/ati-evergreen-metal.m | 60 +++++++++++++++++++++++++++++---
+ hw/display/ati-evergreen-stub.c  | 35 +++++++++++++++++++
+ 3 files changed, 96 insertions(+), 4 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index 8e6983826..0afc407fa 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -318,6 +318,11 @@ void eg_metal_buf_stats(EgMetal *m, uint64_t *reused, uint64_t *made, uint64_t *
+ /* guest RAM as one no-copy Metal buffer, so textures the GART maps there can be viewed in place; false if Metal
+  * refuses it (alignment, maxBufferLength), and textures in system memory are then gathered */
+ bool eg_metal_set_guest_ram(EgMetal *m, void *base, uint64_t len);
++/* around each shader compile and pipeline build on the draw path: leave(opaque) before, enter(opaque) after.  The
++ * stub drops the device lock there (a compile takes 0.1 s to seconds; the vCPUs must not queue behind it) */
++void eg_metal_set_compile_hooks(EgMetal *m, void (*leave)(void *), void (*enter)(void *), void *opaque);
++/* since the last call: libraries compiled and pipelines built on the draw path, and the time in them (us) */
++void eg_metal_compile_stats(EgMetal *m, uint64_t *libs, uint64_t *lib_us, uint64_t *pipes, uint64_t *pipe_us);
+ /* a shared Metal buffer of len bytes for a texture gathered from guest memory (its CPU address in *contents);
+  * released with eg_metal_buf_free once the draw is encoded (the texture made from it keeps it alive) */
+ void *eg_metal_buf_new(EgMetal *m, size_t len, void **contents);
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 071bf08b5..c66617de6 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -131,6 +131,10 @@
+     struct { id<MTLBuffer> b; NSUInteger len; uint64_t seq; } bpool[BPOOL_N];
+     int nbpool;
+     uint64_t bpool_bytes, st_bpool_reuse, st_bpool_new, st_bytes_pool;
++    /* shader compiles on the draw path (eg_metal_set_compile_hooks, eg_metal_compile_stats) */
++    void (*cleave)(void *), (*center)(void *);
++    void *copaque;
++    uint64_t st_libs, st_lib_us, st_pipes, st_pipe_us;
+     /* failed command buffers: counted by every buffer's completion handler (status Error), the last 16 kept */
+     _Atomic uint64_t cb_failed, fail_slot;
+     _Atomic int fail_inject;        /* test (QOM gpu-selftest fail-next): the next completed buffer counts as failed */
+@@ -2337,6 +2341,54 @@ static int ts_pre(EgMetal *m, const EgMetalDraw *d, id<MTLLibrary> lib, NSString
+     return 0;
+ }
+ 
++void eg_metal_set_compile_hooks(EgMetal *m, void (*leave)(void *), void (*enter)(void *), void *opaque)
++{
++    m->cleave = leave;
++    m->center = enter;
++    m->copaque = opaque;
++}
++
++void eg_metal_compile_stats(EgMetal *m, uint64_t *libs, uint64_t *lib_us, uint64_t *pipes, uint64_t *pipe_us)
++{
++    *libs = m->st_libs;
++    *lib_us = m->st_lib_us;
++    *pipes = m->st_pipes;
++    *pipe_us = m->st_pipe_us;
++    m->st_libs = m->st_lib_us = m->st_pipes = m->st_pipe_us = 0;
++}
++
++/* A compile with the hooks around it: nothing of m but the device is touched in between (the device is thread
++ * safe), so whoever takes the device lock meanwhile finds m as a packet boundary leaves it */
++static id<MTLLibrary> compile_lib(EgMetal *m, NSString *src, NSError **err)
++{
++    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    if (m->cleave) {
++        m->cleave(m->copaque);
++    }
++    id<MTLLibrary> lib = [m->dev newLibraryWithSource:src options:nil error:err];
++    if (m->center) {
++        m->center(m->copaque);
++    }
++    m->st_libs++;
++    m->st_lib_us += (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000;
++    return lib;
++}
++
++static id<MTLRenderPipelineState> build_pipe(EgMetal *m, MTLRenderPipelineDescriptor *pd, NSError **err)
++{
++    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    if (m->cleave) {
++        m->cleave(m->copaque);
++    }
++    id<MTLRenderPipelineState> p = [m->dev newRenderPipelineStateWithDescriptor:pd error:err];
++    if (m->center) {
++        m->center(m->copaque);
++    }
++    m->st_pipes++;
++    m->st_pipe_us += (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000;
++    return p;
++}
++
+ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, uint64_t *gpu_us, int *compiled)
+ {
+     int ret = -1;
+@@ -2503,7 +2555,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                 }
+             }
+             [src appendString:@(d->msl)];
+-            lib = [m->dev newLibraryWithSource:src options:nil error:&err];
++            lib = compile_lib(m, src, &err);
+             if (!lib) {
+                 snprintf(why, why_len, "MSL compile: %s", [[err localizedDescription] UTF8String]);
+                 return -1;
+@@ -2632,7 +2684,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                     return -1;
+                 }
+             }
+-            pipe = [m->dev newRenderPipelineStateWithDescriptor:pd error:&err];
++            pipe = build_pipe(m, pd, &err);
+             if (!pipe) {
+                 snprintf(why, why_len, "pipeline: %s", [[err localizedDescription] UTF8String]);
+                 return -1;
+@@ -3196,7 +3248,7 @@ int eg_metal_gs_records(EgMetal *m, const EgMetalDraw *d, uint32_t **list, uint3
+         NSString *lk = [NSString stringWithFormat:@"%llx/so", (unsigned long long)d->key];
+         id<MTLLibrary> lib = [m->libs objectForKey:lk];
+         if (!lib) {
+-            lib = [m->dev newLibraryWithSource:@(d->msl) options:nil error:&err];
++            lib = compile_lib(m, @(d->msl), &err);
+             if (!lib) {
+                 snprintf(why, why_len, "streamout MSL compile: %s", [[err localizedDescription] UTF8String]);
+                 return -1;
+@@ -3258,7 +3310,7 @@ int eg_metal_so(EgMetal *m, const EgMetalDraw *d, uint32_t count, void *so, size
+         NSString *lk = [NSString stringWithFormat:@"%llx/so", (unsigned long long)d->key];
+         id<MTLLibrary> lib = [m->libs objectForKey:lk];
+         if (!lib) {
+-            lib = [m->dev newLibraryWithSource:@(d->msl) options:nil error:&err];
++            lib = compile_lib(m, @(d->msl), &err);
+             if (!lib) {
+                 snprintf(why, why_len, "streamout MSL compile: %s", [[err localizedDescription] UTF8String]);
+                 return -1;
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 50f1ef4d5..f96acd120 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -1445,6 +1445,10 @@ static void eg_perf(AtiEgStub *s)
+                 uint64_t mf, mr;
+                 eg_metal_mip_stats(s->mtl, &mf, &mr);
+                 fprintf(s->log, "# perf mip textures filled %" PRIu64 ", reused %" PRIu64 "\n", mf, mr);
++                uint64_t cl, clu, cp, cpu;
++                eg_metal_compile_stats(s->mtl, &cl, &clu, &cp, &cpu);
++                fprintf(s->log, "# perf shader compiles %" PRIu64 " (%" PRIu64 " ms), pipelines built %" PRIu64 " (%" PRIu64
++                        " ms), the device lock released over them\n", cl, clu / 1000, cp, cpu / 1000);
+                 uint64_t br, bn, rp, rf, bp;
+                 eg_metal_buf_stats(s->mtl, &br, &bn, &rp, &rf, &bp);
+                 fprintf(s->log, "# perf shared buffers recycled %" PRIu64 ", new %" PRIu64 "; ring puts %" PRIu64
+@@ -8294,6 +8298,34 @@ static void eg_unlock(AtiEgStub *s)
+     }
+ }
+ 
++#ifdef CONFIG_DARWIN
++/* The executor's compile hooks: the CP thread holds the device lock while it executes a draw, and a shader compile
++ * in it takes 0.1 s to seconds (3DMark06 Deep Freeze, first run of a build: 44.7 s of device-busy intervals, the vCPUs
++ * in __psynch_mutexwait).  Released over the compile, as eg_sync releases it over a GPU wait; anyone else holding the
++ * device meanwhile finds the executor as a packet boundary leaves it */
++static __thread bool eg_compile_unlocked;
++
++static void eg_compile_leave(void *opaque)
++{
++    AtiEgStub *s = opaque;
++
++    eg_compile_unlocked = s->cp_started && qemu_thread_is_self(&s->cp_thread);
++    if (eg_compile_unlocked) {
++        qemu_mutex_unlock(&s->lock);
++    }
++}
++
++static void eg_compile_enter(void *opaque)
++{
++    AtiEgStub *s = opaque;
++
++    if (eg_compile_unlocked) {
++        eg_compile_unlocked = false;
++        qemu_mutex_lock(&s->lock);
++    }
++}
++#endif
++
+ static void eg_irq_bh(void *opaque)
+ {
+     /* under the BQL, like every other caller of eg_ih_update_irq; reads the ring pointers the CP thread wrote before
+@@ -8977,6 +9009,9 @@ static void eg_realize(PCIDevice *dev, Error **errp)
+         if (s->mtl && s->rt_private_on) {
+             eg_metal_set_rt_private(s->mtl);   /* Route B */
+         }
++        if (s->mtl) {
++            eg_metal_set_compile_hooks(s->mtl, eg_compile_leave, eg_compile_enter, s);
++        }
+         if (s->mtl) {
+             MachineState *ms = MACHINE(qdev_get_machine());
+             if (ms->ram && eg_metal_set_guest_ram(s->mtl, memory_region_get_ram_ptr(ms->ram),
+-- 
+2.54.0
+

@@ -181,3 +181,5 @@
 0099-qemu-evergreen-per-draw-caches.patch
 # 0100 2026-12-18: QEMU f5d64d75e: remaining emulator costs — Metal buffer pool, system-memory texture caches, bounded BC / host-texture caches, native BC1-BC5 (3DMark06 SM2.0 2138 -> 3415, HDR 2005 -> 3108 with hybrid-engine 0008) — applies after 0099
 0100-qemu-evergreen-buffer-pool-sysmem-caches-native-bc.patch
+# 0101 2026-12-19: QEMU 750b6b5c6: the device lock released over shader compiles and pipeline builds (3DMark06 first run: vCPU lock wait in compile stretches 41.6 s -> 6.1 s) — applies after 0100
+0101-qemu-evergreen-unlock-over-shader-compiles.patch
