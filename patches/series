@@ -187,3 +187,5 @@
 0102-qemu-evergreen-program-disk-cache.patch
 # 0103 2026-12-19: QEMU 187547fef: Apple's vertex copy (key c7af9ff9879add0d) bounded to the texels it reads (3DMark06: system-memory gathers 180,583 MB -> 31,811 MB, device-busy stretches 10 -> 0) — applies after 0102
 0103-qemu-evergreen-vertex-copy-bound.patch
+# 0104 2026-12-19: QEMU b3f882abf: ati-evergreen-stub vram-mb default 256 -> 1024, the HD 5870's (3DMark06 GT2 slowest tenth 9776 -> 41005 draws/s; SM2.0 3442 -> 3673, HDR 3364 -> 3812) — applies after 0103
+0104-qemu-evergreen-vram-1g.patch

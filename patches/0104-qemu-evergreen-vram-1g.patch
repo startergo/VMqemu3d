@@ -1,0 +1,36 @@
+From b3f882abf17262d270341c8ceb380ee9304a29f8 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 20:27:51 +0100
+Subject: [PATCH] ati-evergreen: 1 GiB of VRAM by default, the HD 5870's
+
+With 256 MiB Apple's driver paged 3DMark06's larger texture sets between
+VRAM and system memory: in GT2 (Firefly Forest) 12352 BC textures decoded
+again and 52210 system-memory texture gathers a run, the device thread
+saturated at ~20000 draws/s in those seconds.  With vram-mb=1024: 443 and
+947; GT2's slowest tenth of seconds 9776 -> 41005 draws/s, Deep Freeze's
+16493 -> 39833; SM2.0 3442 -> 3673, HDR 3364 -> 3812.
+
+vram-mb=2048 does not boot (the firmware finds no bootable device).
+---
+ hw/display/ati-evergreen-stub.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 6af2a6b1a..742d9837f 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -9105,7 +9105,10 @@ static const Property eg_properties[] = {
+     DEFINE_PROP_UINT16("device-id", AtiEgStub, dev_id, 0x6898),
+     DEFINE_PROP_UINT16("subsystem-vendor-id", AtiEgStub, sub_vendor, 0x106b),
+     DEFINE_PROP_UINT16("subsystem-id", AtiEgStub, sub_id, 0x0000),
+-    DEFINE_PROP_UINT32("vram-mb", AtiEgStub, vram_mb, 256),
++    /* 1 GiB, the HD 5870's: with 256 MiB Apple's driver paged 3DMark06 GT2's and Deep Freeze's textures between VRAM
++     * and system memory (GT2 12352 BC re-decodes and 52210 system-memory gathers a run; with 1024 443 and 947,
++     * GT2's slowest tenth of seconds 9776 -> 41005 draws/s) */
++    DEFINE_PROP_UINT32("vram-mb", AtiEgStub, vram_mb, 1024),
+     DEFINE_PROP_UINT32("log-each", AtiEgStub, log_each, 16),
+     DEFINE_PROP_UINT32("hpd", AtiEgStub, hpd, 1u << 26),     /* HPD5: the DVI-I connector */
+     DEFINE_PROP_UINT32("edid-xres", AtiEgStub, edid_xres, 1920),
+-- 
+2.54.0
+
