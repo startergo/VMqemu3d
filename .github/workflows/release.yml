@@ -116,7 +116,7 @@ jobs:
           scripts/prepare-qemu.sh
           QEMU_PREFIX="$PWD/prefix-qemu" scripts/build-qemu.sh
           ls -la prefix-qemu/bin/qemu-system-x86_64 prefix-qemu/share/qemu/vgabios-ati-hd5870.bin
-          nm prefix-qemu/bin/qemu-system-x86_64 | grep -q ' _engine_create$' ||
+          nm prefix-qemu/bin/qemu-system-x86_64 | grep ' _engine_create$' >/dev/null ||
             { echo "::error::QEMU was linked without the hybrid engine"; exit 1; }
           # the app's display is cocoa gl=es (EGL on ANGLE): configure turns EGL off silently when <epoxy/egl.h> does
           # not compile, so fail here, not when a VM starts
