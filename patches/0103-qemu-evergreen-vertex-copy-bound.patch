@@ -1,0 +1,79 @@
+From 187547fef7ff0386fe9d2606166e0d35d4c40725 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 17:03:49 +0100
+Subject: [PATCH] ati-evergreen: Apple's vertex copy bounded to the texels it
+ reads
+
+A second Apple copy program (key c7af9ff9879add0d) draws a system-memory
+buffer viewed as a 16384-wide FMT_32_32_32_32 texture into a VRAM vertex
+buffer.  Its VS writes position = c[v] and texture coordinate = c[v + 4]
+(v = the vertex index, VGT_INDX_OFFSET included); the RECTLIST's fourth
+corner is derived from the first three.  Each copy gathered 34-256 rows of
+256 KB (8.9-67 MB) to read part of row 0.
+
+The existing c4..c7 bound now covers both copy programs and reads c[v + 4]
+over the draw's vertex range; a draw whose range is unknown is not bounded.
+
+3DMark06 (CPU tests off): system-memory texture bytes gathered 180,583 MB ->
+31,811 MB, device-busy stretches 10 (10.9 s) -> 0, vCPU device-lock wait
+27.1 s -> 9.5 s, SM2.0 3329 -> 3427, HDR 3190 -> 3361.  All 3965 logged copy
+draws (GT1, GT2, HDR2) are DRAW_INDEX_AUTO, count 4, offset 0.  IQ GT1 is
+bit-identical in every render.
+---
+ hw/display/ati-evergreen-stub.c | 16 ++++++++++++----
+ 1 file changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 2effd8660..6af2a6b1a 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -4262,6 +4262,11 @@ static void eg_draw_exec(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+  * False: not handled (the caller uploads as before).
+  */
+ #define EG_KEY_APPLE_COPY 0x5b20100ebca764a9ull
++/* Apple's vertex copy (a buffer in system memory viewed as a 16384-wide FMT_32_32_32_32 texture, drawn into a VRAM
++ * vertex buffer): the same RECTLIST and VS constant layout, texture coordinates in c4..c7.  Measured (EG_GATHER_LOG,
++ * 3DMark06 GT1, 693 gathers of this key): y of all four corners 3.05176e-05 (row 0 of the declared 16384), x up to
++ * 0.234375 (3840 texels, 61 KB), while the gather copied 34-256 rows of 256 KB (8.9-67 MB) */
++#define EG_KEY_APPLE_VCOPY 0xc7af9ff9879add0dull
+ /* rows from one cube face to the next: faces one after another, each the face height padded to the 8-row micro
+  * tile when ARRAY_MODE >= 2 (measured with guest/gltest/cubetest, face sizes 1..256).  Each cube resource is
+  * logged once as a note with its words. */
+@@ -4301,7 +4306,7 @@ static struct {
+ } eg_stc[EG_STC_N];
+ 
+ static bool eg_tex_sysmem(AtiEgStub *s, EgMetalDraw *md, EgProg *pg, int i, uint32_t prim, uint64_t base,
+-                          uint32_t tb, uint32_t *rows, void **mb)
++                          uint32_t tb, uint32_t *rows, void **mb, const uint32_t *vr)
+ {
+ #ifdef CONFIG_DARWIN
+     EgMetalSurface *t = &md->tex[i];
+@@ -4311,11 +4316,14 @@ static bool eg_tex_sysmem(AtiEgStub *s, EgMetalDraw *md, EgProg *pg, int i, uint
+     if (!tb || !need_r) {
+         return false;
+     }
+-    if (md->key == EG_KEY_APPLE_COPY && prim == 0x11 && i == 0) {
++    /* the corners are c[v + 4] for the draw's vertex indices v (VGT_INDX_OFFSET included: the VS reads the vertex
++     * index), and the RECTLIST's fourth corner the one after the last; an unknown range is not bounded */
++    if ((md->key == EG_KEY_APPLE_COPY || md->key == EG_KEY_APPLE_VCOPY) && prim == 0x11 && i == 0 && vr && vr[0] &&
++        vr[2] - vr[1] < 8 && (uint64_t)MAX(vr[2], vr[1] + 3) + 4 < 256) {
+         const float *c = (const float *)md->cf + 1024;     /* VS constants: cf[256 + k] */
+         float u1 = 0, v1 = 0;
+         bool ok = true;
+-        for (int k = 4; k < 8; k++) {
++        for (uint32_t k = vr[1] + 4; k <= MAX(vr[2], vr[1] + 3) + 4; k++) {
+             float u = c[4 * k], v = c[4 * k + 1];
+             ok &= isfinite(u) && isfinite(v) && u >= 0 && v >= 0;
+             u1 = MAX(u1, u);
+@@ -7081,7 +7089,7 @@ have_programs:
+                     texbuf[i] = NULL;
+                 }
+             }
+-        } else if (eg_tex_sysmem(s, &md, pg, i, prim, (uint64_t)w[2] << 8, tb, &rows, &texmb[i])) {
++        } else if (eg_tex_sysmem(s, &md, pg, i, prim, (uint64_t)w[2] << 8, tb, &rows, &texmb[i], vr)) {
+             /* in place (guest RAM) or gathered into a Metal buffer: rows and md.tex[i].w are what the draw reads */
+         } else {    /* system memory through the GART (window backing stores): uploaded for this draw */
+             uint32_t maxr = 64 * MiB / md.tex[i].pitch;
+-- 
+2.54.0
+

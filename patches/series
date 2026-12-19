@@ -185,3 +185,5 @@
 0101-qemu-evergreen-unlock-over-shader-compiles.patch
 # 0102 2026-12-19: QEMU 0b37efb61: compiled programs kept on disk (~/Library/Caches/VMqemu3d/msl; 3DMark06 with Metal's cache cold: 427 compiles -> 0, SM2.0 2959 -> 3540) — applies after 0101
 0102-qemu-evergreen-program-disk-cache.patch
+# 0103 2026-12-19: QEMU 187547fef: Apple's vertex copy (key c7af9ff9879add0d) bounded to the texels it reads (3DMark06: system-memory gathers 180,583 MB -> 31,811 MB, device-busy stretches 10 -> 0) — applies after 0102
+0103-qemu-evergreen-vertex-copy-bound.patch
