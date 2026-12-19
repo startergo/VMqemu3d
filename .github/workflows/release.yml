@@ -84,18 +84,20 @@ jobs:
         uses: actions/cache@v4
         with:
           path: prefix-angle
-          key: angle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-angle.sh') }}
+          key: angle-${{ runner.os }}-${{ runner.arch }}-${{ github.workspace }}-${{ hashFiles('scripts/build-angle.sh') }}
 
       - name: ANGLE (Metal)
         if: steps.angle.outputs.cache-hit != 'true'
         run: scripts/build-angle.sh
 
       - name: Cache libepoxy and virglrenderer
+        # The workspace path is in the key: prefix/lib/pkgconfig and the install names hold absolute paths, so a cache built
+        # at another path (the self-hosted runner's) points the compiler at headers that are not there.
         id: gl
         uses: actions/cache@v4
         with:
           path: prefix
-          key: gl-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-angle.sh', 'scripts/build-epoxy.sh', 'scripts/build-virgl.sh') }}
+          key: gl-${{ runner.os }}-${{ runner.arch }}-${{ github.workspace }}-${{ hashFiles('scripts/build-angle.sh', 'scripts/build-epoxy.sh', 'scripts/build-virgl.sh') }}
 
       - name: libepoxy and virglrenderer
         if: steps.gl.outputs.cache-hit != 'true'
