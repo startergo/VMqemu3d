@@ -1,0 +1,50 @@
+From 8076ac553abf73846c1859b67f65910a32d8c76c Mon Sep 17 00:00:00 2001
+From: startergo <startergo@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 04:09:20 +0000
+Subject: [PATCH] engine: two bit-flag constants written out (Swift type-check
+ time on GitHub's macos-15 runner)
+
+Engine.swift's TCR_EL1 value and FlatGuest.swift's CPUID leaf 1 EDX were chains of ten shifted literals joined by |;
+Xcode 26.3 on the macos-15 runner stopped with "unable to type-check this expression in reasonable time" on both. The
+same values as hex constants (0x10_B510_3510 with ips << 32 added, 0x0708_A170), the chains kept in comments.
+---
+ Source/HybridHypervisor/Sources/Engine/Engine.swift    | 6 ++++--
+ Source/HybridHypervisor/Sources/Engine/FlatGuest.swift | 5 +++--
+ 2 files changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/Source/HybridHypervisor/Sources/Engine/Engine.swift b/Source/HybridHypervisor/Sources/Engine/Engine.swift
+index 7ab4b896..3d144c95 100644
+--- a/Source/HybridHypervisor/Sources/Engine/Engine.swift
++++ b/Source/HybridHypervisor/Sources/Engine/Engine.swift
+@@ -456,8 +456,10 @@ public final class Engine {
+         try sys(HV_SYS_REG_MAIR_EL1, 0xFF)
+         // 48-bit VA both ways, 4 KB granule, 16-bit ASIDs from TTBR0, 36-bit or 40-bit IPA.
+         let ips: UInt64 = useLargeIPA ? 2 : 1
+-        let tcr: UInt64 =
+-            16 | 16 << 16 | 3 << 12 | 1 << 10 | 1 << 8 | 3 << 28 | 1 << 26 | 1 << 24 | 2 << 30 | ips << 32 | 1 << 36
++        // 16 | 16 << 16 | 3 << 12 | 1 << 10 | 1 << 8 | 3 << 28 | 1 << 26 | 1 << 24 | 2 << 30 | 1 << 36, written out: the
++        // literal chain exceeds the type checker's time limit on slower hosts.
++        let tcrFixed: UInt64 = 0x10_B510_3510
++        let tcr: UInt64 = tcrFixed | ips << 32
+         try sys(HV_SYS_REG_TCR_EL1, tcr)
+         try sys(HV_SYS_REG_TTBR0_EL1, bootTTBR)
+         try sys(HV_SYS_REG_TTBR1_EL1, bootTTBR)
+diff --git a/Source/HybridHypervisor/Sources/Engine/FlatGuest.swift b/Source/HybridHypervisor/Sources/Engine/FlatGuest.swift
+index c2b096d9..a2a63040 100644
+--- a/Source/HybridHypervisor/Sources/Engine/FlatGuest.swift
++++ b/Source/HybridHypervisor/Sources/Engine/FlatGuest.swift
+@@ -180,8 +180,9 @@ public enum CPUIDModel {
+             return (1, 0x756E_6547, 0x6C65_746E, 0x4965_6E69)  // GenuineIntel
+         case 1:
+             // Family 6, cx8, cmov, fxsr, sse, sse2, tsc, msr, pae, pge, clflush. cx16 and popcnt in ecx.
+-            let edx: UInt32 =
+-                1 << 4 | 1 << 5 | 1 << 6 | 1 << 8 | 1 << 13 | 1 << 15 | 1 << 19 | 1 << 24 | 1 << 25 | 1 << 26
++            // 1 << 4 | 1 << 5 | 1 << 6 | 1 << 8 | 1 << 13 | 1 << 15 | 1 << 19 | 1 << 24 | 1 << 25 | 1 << 26, written out:
++            // the literal chain exceeds the type checker's time limit on slower hosts.
++            let edx: UInt32 = 0x0708_A170
+             let ecx: UInt32 = 1 | 1 << 9 | 1 << 13 | 1 << 23  // sse3, ssse3, cx16, popcnt
+             return (0x0006_06A6, 0x0001_0800, ecx, edx)
+         case 0x8000_0000:
+-- 
+2.43.0
+
