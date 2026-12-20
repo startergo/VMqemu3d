@@ -1,0 +1,136 @@
+From 70c5ca7435a23be3a7555c47db22fd7cc548f99f Mon Sep 17 00:00:00 2001
+From: startergo <startergo@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 12:52:02 +0100
+Subject: [PATCH 12/12] engine: fsin, fcos and fsincos of tiny arguments in the
+ monitor
+
+The trig core takes 2^-32 <= |x| < 2^30; smaller normal arguments went to TCG. For 2^-16382 <= |x| < 2^-32, sin x and
+cos x lie below x and below 1 by less than half a unit in the last of 64 bits, so x (or 1) less any smaller positive
+amount rounds as the true value does under every RC: norm_round of m * 2^64 - 1 at x's exponent, and of 2^127 - 1.
+
+Tests/x86/t_x87_sincos.c gains a tiny class (exponents -16382 .. -33, powers of two, four RC) checked against the
+expected value (x or 1, one unit toward zero where RC rounds that way; PE set, C2 clear) for fsin, fcos and fsincos:
+2,004 cases differ 0 on the engine and on Rosetta; the engine before this stops at the first tiny fsin.
+---
+ Source/HybridHypervisor/Monitor/x87.c         | 21 ++++++++
+ .../HybridHypervisor/Tests/x86/t_x87_sincos.c | 51 +++++++++++++++++++
+ 2 files changed, 72 insertions(+)
+
+diff --git a/Source/HybridHypervisor/Monitor/x87.c b/Source/HybridHypervisor/Monitor/x87.c
+index 34c34864..b0df1188 100644
+--- a/Source/HybridHypervisor/Monitor/x87.c
++++ b/Source/HybridHypervisor/Monitor/x87.c
+@@ -900,6 +900,15 @@ static bool fp_area_write(u64 va, const void *in, u32 n) {
+     return guest_write(va, in, n, access);
+ }
+ 
++// sin and cos of 2^-16382 <= |x| < 2^-32 (normal), which the core leaves out: sin x = x (1 - x^2/6) and cos x = 1 - x^2/2
++// lie below x and below 1 by less than half a unit in the last of 64 bits, so x, or 1, less any positive amount
++// smaller than that rounds as the true value does under every RC: m * 2^64 - 1 and 2^127 - 1 in norm_round's terms.
++static inline bool trig_tiny(F a) {
++    return !f_isdenorm(a) && !f_unsupported(a) && !f_iszero(a) && f_exp(a) != EXPMAX && (i32)f_exp(a) - BIAS < -32;
++}
++static inline F tiny_sin(F a) { return norm_round(f_sign(a), (i32)f_exp(a), ((u128)a.m << 64) - 1, 64); }
++static inline F tiny_cos(void) { return norm_round(0, BIAS, ((u128)1 << 127) - 1, 64); }
++
+ _Noreturn static void fp_cannot(u64 rip, u32 op, u32 why, u32 code) {
+     if (c->hybrid)
+         stop(STOP_FALLBACK, rip, why, op, 0);
+@@ -1312,6 +1321,11 @@ static bool x87_one(void) {
+                         st_set(s, 0, m == 0xFE ? a : f_make(0, BIAS, BIT63));
+                         break;
+                     }
++                    if (!e0 && trig_tiny(a)) {
++                        st.fsw &= ~(u32)FC2;
++                        st_set(s, 0, m == 0xFE ? tiny_sin(a) : tiny_cos());
++                        break;
++                    }
+                     if (e0 || f_isdenorm(a) || f_unsupported(a) || f_exp(a) == EXPMAX || f_iszero(a) ||
+                         !x87_trig_q127(a.m, (i32)f_exp(a) - BIAS, m == 0xFF, &mag, &neg))
+                         fp_cannot(rip, op, FB_X87, 20);
+@@ -1330,6 +1344,13 @@ static bool x87_one(void) {
+                         st_push(s, f_make(0, BIAS, BIT63));
+                         break;
+                     }
++                    if (!e0 && !st_full(s) && trig_tiny(a)) {
++                        st.fsw &= ~(u32)FC2;
++                        F sv = tiny_sin(a), cv = tiny_cos();
++                        st_set(s, 0, sv);
++                        st_push(s, cv);
++                        break;
++                    }
+                     if (e0 || st_full(s) || f_isdenorm(a) || f_unsupported(a) || f_exp(a) == EXPMAX || f_iszero(a) ||
+                         !x87_trig_q127(a.m, (i32)f_exp(a) - BIAS, false, &ms, &ns) ||
+                         !x87_trig_q127(a.m, (i32)f_exp(a) - BIAS, true, &mc, &nc))
+diff --git a/Source/HybridHypervisor/Tests/x86/t_x87_sincos.c b/Source/HybridHypervisor/Tests/x86/t_x87_sincos.c
+index ec376353..4b52a5a7 100644
+--- a/Source/HybridHypervisor/Tests/x86/t_x87_sincos.c
++++ b/Source/HybridHypervisor/Tests/x86/t_x87_sincos.c
+@@ -79,6 +79,52 @@ static void full(long double x) {
+            (unsigned long long)m1);
+ }
+ 
++
++// Tiny arguments, 2^-16382 <= |x| < 2^-32: sin x and cos x lie below x and 1 by less than half a unit in the last
++// place, so the result is x or 1 under RC nearest, and one unit toward zero where RC rounds that way (down for a
++// positive sin, up for a negative one, chop for both; down and chop for cos). PE set, C2 clear. Checked for fsin,
++// fcos and fsincos under each RC; a mismatch prints TINY-DIFFER.
++static unsigned long tiny_cases, tiny_differ;
++static void below(uint64_t *m, uint16_t *se) { // one unit toward zero of a normal value
++    if (*m == 1ULL << 63) {
++        *m = ~0ULL;
++        *se = (uint16_t)(*se - 1);
++    } else
++        *m -= 1;
++}
++static void tiny(long double x) {
++    static const uint16_t cws[] = {0x037f, 0x077f, 0x0b7f, 0x0f7f};
++    for (int c = 0; c < 4; c++) {
++        uint16_t cw = cws[c], sw1, sw2, sw3;
++        long double s1, c1, s2, c2;
++        __asm__ volatile("fninit\n fldcw %2\n fldt %3\n fsin\n fnstsw %1\n fstpt %0" : "=m"(s2), "=m"(sw1) : "m"(cw), "m"(x) : "memory");
++        __asm__ volatile("fninit\n fldcw %2\n fldt %3\n fcos\n fnstsw %1\n fstpt %0" : "=m"(c2), "=m"(sw2) : "m"(cw), "m"(x) : "memory");
++        __asm__ volatile("fninit\n fldcw %3\n fldt %4\n fsincos\n fnstsw %2\n fstpt %1\n fstpt %0"
++                         : "=m"(s1), "=m"(c1), "=m"(sw3) : "m"(cw), "m"(x) : "memory");
++        uint64_t xm, em = 1ULL << 63, a, b, d, e;
++        uint16_t xe, ee = 0x3fff, ae, be, de, ef;
++        bits(x, &xm, &xe);
++        uint64_t sm = xm;
++        uint16_t sse = xe;
++        int neg = xe >> 15, rc = c;
++        if (rc == 3 || (rc == 1 && !neg) || (rc == 2 && neg))
++            below(&sm, &sse);
++        if (rc == 1 || rc == 3)
++            below(&em, &ee);
++        bits(s2, &a, &ae);
++        bits(c2, &b, &be);
++        bits(s1, &d, &de);
++        bits(c1, &e, &ef);
++        int bad = a != sm || ae != sse || b != em || be != ee || d != sm || de != sse || e != em || ef != ee ||
++                  ((sw1 | sw2 | sw3) & 0x400) || !(sw1 & 0x20) || !(sw2 & 0x20) || !(sw3 & 0x20);
++        tiny_cases++;
++        tiny_differ += bad;
++        printf("tiny cw %04x x %04x %016llx sin %04x %016llx cos %04x %016llx sw %04x %04x %04x%s\n", cw, xe,
++               (unsigned long long)xm, ae, (unsigned long long)a, be, (unsigned long long)b, sw1, sw2, sw3,
++               bad ? " TINY-DIFFER" : "");
++    }
++}
++
+ int flat_main(unsigned long a0, unsigned long a1) {
+     unsigned long n = a0 ? a0 : 2000;
+     int mon = a1 == 1;
+@@ -111,6 +157,11 @@ int flat_main(unsigned long a0, unsigned long a1) {
+         full(make(0, 0, pio2));
+         full(make(0, -16383, 0));
+     }
++    for (unsigned long i = 0; i < n / 4 + 1; i++) { // tiny: exponents -16382 .. -33, the edges included
++        int e = i == 0 ? -16382 : i == 1 ? -33 : -33 - (int)(next() % 16350);
++        tiny(make(next() & 1, e, (i & 2) ? 1ULL << 63 : next() | 1ULL << 63));
++    }
++    printf("tiny cases %lu differ %lu\n", tiny_cases, tiny_differ);
+     printf("cases %lu differ %lu\n", cases, differ);
+     return 0;
+ }
+-- 
+2.54.0
+

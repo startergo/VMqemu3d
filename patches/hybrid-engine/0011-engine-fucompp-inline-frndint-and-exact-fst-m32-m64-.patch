@@ -1,0 +1,289 @@
+From ff177361459ec1f0342a2b34dec87cc2ef7c81c2 Mon Sep 17 00:00:00 2001
+From: startergo <startergo@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 12:52:02 +0100
+Subject: [PATCH 11/12] engine: fucompp inline; frndint and exact fst m32/m64
+ inline under directed RC
+
+AquaMark3's monitor entries (~700,000 a second) came from the C runtime's floor: fldcw 0x173f (RC down), fld m64,
+frndint, fstp m64, fld m64, fucompp, fnstsw, fldcw back. rndint_inline and store_inline required RC nearest, and
+fucompp (DA E9) had no inline path.
+
+- fucompp goes to compare_inline like fcompp: ordinary() sends NaN and the other operands where fucom and fcom differ
+  to the monitor.
+- store_inline checks the masks without RC; under RC down, up or chop a value whose dropped bits are zero stays
+  inline (frndint's integral result always does), an inexact one takes the monitor.
+- rndint_inline rounds under every RC: directed rounding goes away from zero exactly when RC + sign is 2 (down for
+  a negative, up for a positive value; chop never), |x| < 1 likewise to 1 or a signed zero, PE always and C1 when
+  the magnitude grew.
+
+Tests/x86/t_x87_rc.c: frndint, fst m32, fstp m64 and fucompp under 14 control words (RC x PC, 0x173f, 0x1b3f) over
+random, short-significand, near-last-bit and special values: 129,584 lines identical to the engine before this
+change (where the monitor did these) and to Rosetta. The floor sequence: 198 -> 20.6 ns. AquaMark3 (census on):
+x87 monitor entries -73 %, 28.47 -> 29.70 fps.
+---
+ .../Sources/CEngine/emit_x87.c                |  53 ++++++--
+ Source/HybridHypervisor/Tests/x86/t_x87_rc.c  | 119 ++++++++++++++++++
+ 2 files changed, 159 insertions(+), 13 deletions(-)
+ create mode 100644 Source/HybridHypervisor/Tests/x86/t_x87_rc.c
+
+diff --git a/Source/HybridHypervisor/Sources/CEngine/emit_x87.c b/Source/HybridHypervisor/Sources/CEngine/emit_x87.c
+index ad036f36..e3e73a72 100644
+--- a/Source/HybridHypervisor/Sources/CEngine/emit_x87.c
++++ b/Source/HybridHypervisor/Sources/CEngine/emit_x87.c
+@@ -196,16 +196,15 @@ static void load_inline(const Insn *in, bool raw80, int integer) {
+ // as the monitor does; returns the branch over the monitor call to patch.
+ static u32 *store_inline(const Insn *in, bool m80, bool pop) {
+     int fraction = in->sub == 1 ? 23 : 52, exponent = in->sub == 1 ? 8 : 11, drop = 63 - fraction;
+-    u32 *slow[12];
++    u32 *slow[13];
+     unsigned n = 0;
+     ldst(1, 8, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, cr0)});
+     movimm(S5, 0xC);
+     logic_reg(1, 0, 0, S1, S1, S5);
+     slow[n++]=tr_cc; cbz(1, 1, S1, 0);
+     ldst(1, 2, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fcw)});
+-    movimm(S5, 0xC3F); // every exception masked and RC to nearest
++    movimm(S5, 0x3F); // every exception masked; RC is checked below, where only an inexact value needs it
+     logic_reg(0, 0, 0, S1, S1, S5);
+-    movimm(S5, 0x3F);
+     logic_reg(0, 2, 0, S1, S1, S5);
+     slow[n++]=tr_cc; cbz(1, 0, S1, 0);
+     ldst(1, 4, S3, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fp_top)});
+@@ -242,6 +241,14 @@ static u32 *store_inline(const Insn *in, bool m80, bool pop) {
+         add_imm(0, 0, 0, S1, S5, 3);
+         lsr_imm(0, S1, S1, exponent);
+         slow[n++]=tr_cc; cbz(1, 0, S1, 0);
++        // Under RC down, up or chop only a value that narrows exactly stays here (floor and ceil in the C runtime
++        // store frndint's integral result under RC down / up); an inexact one takes the monitor.
++        ldst(1, 2, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fcw)});
++        ubfx(0, S1, S1, 10, 2);
++        u32 *nearest=tr_cc; cbz(0, 0, S1, 0);
++        ubfx(1, S1, S0, 0, drop);
++        slow[n++]=tr_cc; cbz(1, 1, S1, 0);
++        x87_land(nearest);
+         // Round the 64-bit significand to the format's bits, ties to even, as to_fp does under RC nearest.
+         // S4 ends as the flags: bit 0 inexact (PE), bit 1 rounded up (C1).
+         ubfx(1, S1, S0, 0, drop); // dropped bits
+@@ -313,9 +320,10 @@ static u32 *store_inline(const Insn *in, bool m80, bool pop) {
+     return done;
+ }
+ 
+-// frndint of a normal, finite ST0 under RC nearest with every exception masked and none pending, as f_rndint
+-// does: integral values unchanged, otherwise round half to even, PE, and C1 when rounded up. libm floor starts
+-// with one. Anything else takes the monitor. No flag-setting instruction: guest EFLAGS live in NZCV.
++// frndint of a normal, finite ST0 with every exception masked and none pending, as f_rndint does: integral values
++// unchanged, otherwise rounded under RC (nearest: half to even; down, up, chop: directed), PE, and C1 when the
++// magnitude was rounded up. libm floor starts with one under nearest; the C runtime's floor and ceil run it under RC
++// down and up. Anything else takes the monitor. No flag-setting instruction: guest EFLAGS live in NZCV. AD holds RC.
+ static u32 *rndint_inline(const Insn *in) {
+     u32 *slow[9];
+     unsigned n = 0;
+@@ -324,9 +332,9 @@ static u32 *rndint_inline(const Insn *in) {
+     logic_reg(1, 0, 0, S1, S1, S5);
+     slow[n++]=tr_cc; cbz(1, 1, S1, 0);
+     ldst(1, 2, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fcw)});
+-    movimm(S5, 0xC3F);
+-    logic_reg(0, 0, 0, S1, S1, S5);
++    ubfx(0, AD, S1, 10, 2); // RC
+     movimm(S5, 0x3F);
++    logic_reg(0, 0, 0, S1, S1, S5);
+     logic_reg(0, 2, 0, S1, S1, S5);
+     slow[n++]=tr_cc; cbz(1, 0, S1, 0);
+     ldst(1, 4, S3, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fp_top)});
+@@ -361,15 +369,25 @@ static u32 *rndint_inline(const Insn *in) {
+     add_reg(0, 1, 0, S1, XZR, S1, 0); // -shift: lsl by it is lsl by 64 - shift
+     var_shift(1, 0, S1, S0, S1); // rest, the bits shifted out, at the top
+     u32 *exact=tr_cc; cbz(0, 1, S1, 0);
++    // Directed RC: away from zero (one more) exactly when RC + sign is 2, down for a negative or up for a positive
++    // value; chop (3) never.
++    u32 *rnear=tr_cc; cbz(0, 0, AD, 0);
++    ubfx(0, S1, S4, 15, 1);
++    add_reg(0, 0, 0, S1, S1, AD, 0);
++    movimm(AD, 2);
++    logic_reg(0, 2, 0, S1, S1, AD);
++    u32 *dinc=tr_cc; cbz(0, 0, S1, 0);
++    u32 *dnoinc=tr_cc; b_rel(0);
++    x87_land(rnear);
+     u32 *noinc=tr_cc; tbz(0, S1, 63, 0);
+     lsl_imm(1, S1, S1, 1);
+     u32 *inc=tr_cc; cbz(1, 1, S1, 0);
+     u32 *noinc2=tr_cc; tbz(0, S5, 0, 0);
+-    x87_land(inc);
++    x87_land(inc); x87_land(dinc);
+     add_imm(1, 0, 0, S5, S5, 1);
+     movimm(S1, 1u<<25);
+     logic_reg(0, 1, 0, S3, S3, S1); // C1: rounded up
+-    x87_land(noinc); x87_land(noinc2);
++    x87_land(noinc); x87_land(noinc2); x87_land(dnoinc);
+     movimm(S1, 1u<<21);
+     logic_reg(0, 1, 0, S3, S3, S1); // PE
+     clz(1, S1, S5);
+@@ -379,20 +397,29 @@ static u32 *rndint_inline(const Insn *in) {
+     ubfx(0, S1, S4, 15, 1);
+     bfi(0, S5, S1, 15, 1);
+     u32 *write1=tr_cc; b_rel(0);
+-    x87_land(small); // 0.5 < |x| < 1 rounds to 1; |x| <= 0.5 to zero
++    x87_land(small); // nearest: 0.5 < |x| < 1 rounds to 1, |x| <= 0.5 to zero; directed: as above, 1 or zero
+     ubfx(0, S5, S4, 15, 1);
+     lsl_imm(0, S5, S5, 15);
++    u32 *snear=tr_cc; cbz(0, 0, AD, 0);
++    ubfx(0, S1, S4, 15, 1);
++    add_reg(0, 0, 0, S1, S1, AD, 0);
++    movimm(AD, 2);
++    logic_reg(0, 2, 0, S1, S1, AD);
++    u32 *sone=tr_cc; cbz(0, 0, S1, 0);
++    u32 *szero=tr_cc; b_rel(0);
++    x87_land(snear);
+     add_imm(0, 1, 0, S1, S1, 64);
+     u32 *zero=tr_cc; cbz(1, 0, S1, 0);
+     lsl_imm(1, S1, S0, 1);
+     u32 *zero2=tr_cc; cbz(0, 1, S1, 0);
++    x87_land(sone);
+     movimm(S0, 1ULL<<63);
+     movimm(S1, 16383);
+     logic_reg(0, 1, 0, S5, S5, S1);
+     movimm(S1, (1u<<25) | (1u<<21));
+     logic_reg(0, 1, 0, S3, S3, S1);
+     u32 *write2=tr_cc; b_rel(0);
+-    x87_land(zero); x87_land(zero2);
++    x87_land(zero); x87_land(zero2); x87_land(szero);
+     movimm(S0, 0);
+     movimm(S1, 1u<<21);
+     logic_reg(0, 1, 0, S3, S3, S1);
+@@ -1528,7 +1555,7 @@ void emit_x87(const Insn *in) {
+             done = const_inline(in, 1ULL << 63, 0x3FFF);
+         else if (in->sub == 1 && m == 0xEE) // fldz
+             done = const_inline(in, 0, 0);
+-        else if (in->sub == 6 && m == 0xD9) // fcompp
++        else if ((in->sub == 6 && m == 0xD9) || (in->sub == 2 && m == 0xE9)) // fcompp, fucompp: alike for ordinary operands
+             done = compare_inline(in, false, 2, false);
+         else if (in->sub == 3 && m == 0xE2) // fnclex
+             done = fnclex_inline();
+diff --git a/Source/HybridHypervisor/Tests/x86/t_x87_rc.c b/Source/HybridHypervisor/Tests/x86/t_x87_rc.c
+new file mode 100644
+index 00000000..b03b74bf
+--- /dev/null
++++ b/Source/HybridHypervisor/Tests/x86/t_x87_rc.c
+@@ -0,0 +1,119 @@
++// frndint, fst/fstp m32 and m64, and fucompp under every rounding control: the forms the C runtime's floor and ceil
++// run under RC down and up (fldcw 0x173f / 0x1b3f, frndint, fstp m64, fucompp). Values: integers, halves and other
++// fractions, |x| < 1, ties, both signs, exponents up to 2^70, zeros, denormals, infinities, NaNs. Each case starts
++// from fninit and a control word (four RC x three PC, all exceptions masked) and prints the result bits and FSW,
++// so the lines are compared between engine builds (the build before inline directed RC handed these cases to the
++// monitor, whose results the inline paths must reproduce). a0 = random values per class (default 3000); with a1 = n,
++// time n floor-like sequences instead and print "time" lines.
++#include "flatlibc.h"
++
++typedef struct {
++    uint64_t m;
++    uint16_t se;
++} __attribute__((packed)) X80;
++
++static uint64_t rnd = 0x9e3779b97f4a7c15ULL, hash;
++static uint64_t next(void) { rnd ^= rnd << 13; rnd ^= rnd >> 7; rnd ^= rnd << 17; return rnd; }
++static void mix(uint64_t v) { hash = (hash ^ v) * 0x100000001b3ULL; hash ^= hash >> 31; }
++
++static long double make(int neg, int e, uint64_t m) {
++    X80 x = {m, (uint16_t)((neg ? 0x8000 : 0) | (e + 16383))};
++    long double v;
++    memcpy(&v, &x, 10);
++    return v;
++}
++static void bits(long double v, uint64_t *m, uint16_t *se) {
++    X80 x;
++    memcpy(&x, &v, 10);
++    *m = x.m;
++    *se = x.se;
++}
++
++static const uint16_t cws[] = {0x037f, 0x077f, 0x0b7f, 0x0f7f, 0x027f, 0x067f, 0x0a7f, 0x0e7f,
++                               0x007f, 0x047f, 0x087f, 0x0c7f, 0x173f, 0x1b3f};
++
++static void one(long double x, long double y) {
++    for (unsigned c = 0; c < sizeof cws / sizeof cws[0]; c++) {
++        uint16_t cw = cws[c], sw1, sw2, sw3, sw4;
++        long double r;
++        double d;
++        float f;
++        __asm__ volatile("fninit\n fldcw %3\n fldt %4\n frndint\n fnstsw %1\n fstpt %0\n fnstsw %2"
++                         : "=m"(r), "=m"(sw1), "=m"(sw2)
++                         : "m"(cw), "m"(x)
++                         : "memory");
++        __asm__ volatile("fninit\n fldcw %2\n fldt %3\n fstpl %0\n fnstsw %1" : "=m"(d), "=m"(sw3) : "m"(cw), "m"(x) : "memory");
++        __asm__ volatile("fninit\n fldcw %2\n fldt %3\n fsts %0\n fnstsw %1\n fstp %%st(0)" : "=m"(f), "=m"(sw4) : "m"(cw), "m"(x) : "memory");
++        uint16_t sw5;
++        __asm__ volatile("fninit\n fldcw %1\n fldt %3\n fldt %2\n fucompp\n fnstsw %0" : "=m"(sw5) : "m"(cw), "m"(x), "m"(y) : "memory");
++        uint64_t rm, dm, fm = 0;
++        uint16_t re;
++        bits(r, &rm, &re);
++        memcpy(&dm, &d, 8);
++        memcpy(&fm, &f, 4);
++        printf("cw %04x rnd %04x %016llx %04x %04x m64 %016llx %04x m32 %08llx %04x ucpp %04x\n", cw, re,
++               (unsigned long long)rm, sw1, sw2, (unsigned long long)dm, sw3, (unsigned long long)fm, sw4, sw5);
++        mix(rm ^ (uint64_t)re << 48 ^ (uint64_t)sw1 << 32 ^ dm ^ (uint64_t)sw3 << 16 ^ fm ^ sw4 ^ (uint64_t)sw5 << 40);
++    }
++}
++
++static double now(void) {
++    struct timeval t;
++    gettimeofday(&t, 0);
++    return (double)t.tv_sec + (double)t.tv_usec * 1e-6;
++}
++
++// The C runtime's floor as AquaMark3 has it: RC down, frndint, fstp m64, fld m64, fucompp, RC back.
++static void bench(unsigned long n) {
++    static const uint16_t down = 0x173f, back = 0x127f;
++    double v = 3.75, out = 0, tmp;
++    uint16_t sw;
++    double t0 = now();
++    for (unsigned long i = 0; i < n; i++) {
++        __asm__ volatile("fldcw %3\n fldl %4\n frndint\n fstpl %1\n fldl %1\n fldl %4\n fucompp\n fnstsw %2\n"
++                         " fldcw %5\n fldl %1\n fstpl %0"
++                         : "=m"(out), "=m"(tmp), "=m"(sw)
++                         : "m"(down), "m"(v), "m"(back)
++                         : "memory");
++        v += 0.25;
++    }
++    printf("time floor-like %.1f ns each (last %g)\n", (now() - t0) * 1e9 / (double)n, out);
++}
++
++int flat_main(unsigned long a0, unsigned long a1) {
++    if (a1) {
++        bench(a1);
++        bench(a1);
++        return 0;
++    }
++    unsigned long n = a0 ? a0 : 3000;
++    for (unsigned long i = 0; i < n; i++) { // ordinary: exponents -4 .. 70
++        int e = (int)(next() % 75) - 4;
++        uint64_t m = next() | 1ULL << 63;
++        one(make(next() & 1, e, m), make(next() & 1, e + (int)(next() % 3) - 1, next() | 1ULL << 63));
++    }
++    for (unsigned long i = 0; i < n; i++) { // short significands: integers, halves, quarters, ties, |x| < 1
++        int bitsn = (int)(next() % 12) + 1, e = (int)(next() % 14) - 3;
++        uint64_t m = (next() | 1ULL << 63) & ~((1ULL << (63 - bitsn)) - 1);
++        long double x = make(next() & 1, e, m);
++        one(x, (next() & 3) == 0 ? x : make(next() & 1, e, m ^ 1ULL << (63 - bitsn)));
++    }
++    // m64 / m32 exact and inexact around the narrow formats' last bit
++    for (unsigned long i = 0; i < n; i++) {
++        int e = (int)(next() % 40) - 20;
++        uint64_t m = (next() | 1ULL << 63) & ~((1ULL << 11) - 1);
++        if (next() & 1)
++            m |= next() & ((1ULL << 11) - 1);
++        one(make(next() & 1, e, m), make(0, e, m));
++    }
++    long double sp[] = {make(0, -16383, 0), make(1, -16383, 0), make(0, -16383, 1), make(0, 16384, 1ULL << 63),
++                        make(1, 16384, 1ULL << 63), make(0, 16384, 3ULL << 62), make(0, 63, 1ULL << 63),
++                        make(1, -1, 1ULL << 63), make(0, -1, 1ULL << 63), make(0, -1, 3ULL << 62),
++                        make(1, -2, 3ULL << 62), make(0, 1023, 1ULL << 63), make(0, 1024, 1ULL << 63),
++                        make(0, -1022, 1ULL << 63), make(0, -1023, 1ULL << 63), make(0, 127, ~0ULL)};
++    for (unsigned i = 0; i < sizeof sp / sizeof sp[0]; i++)
++        for (unsigned j = 0; j < sizeof sp / sizeof sp[0]; j++)
++            one(sp[i], sp[j]);
++    printf("hash %016llx\n", (unsigned long long)hash);
++    return 0;
++}
+-- 
+2.54.0
+
