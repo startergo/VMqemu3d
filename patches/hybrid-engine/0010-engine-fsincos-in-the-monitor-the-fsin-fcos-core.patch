@@ -1,0 +1,207 @@
+From 2c5569ffd2291bbc81c4539bf91f72cc28784d4e Mon Sep 17 00:00:00 2001
+From: startergo <startergo@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 12:08:52 +0100
+Subject: [PATCH] engine: fsincos in the monitor (the fsin / fcos core)
+
+x86_decode.c kept D9 FB on TCG among the forms "nothing has shown to be hot". AquaMark3's sin/cos helper
+(aquamark.exe 0x4c7ac3) runs it ~30,000 times a second: 7.64 M TCG fallbacks in one 250 s measurement, 33 s of TCG.
+
+Monitor/x87.c takes fsincos beside fsin and fcos: x87_trig_q127 for sin and for cos of the same argument, sin into
+ST0, cos pushed (ST0 = cos, ST1 = sin), C2 clear, each rounded to 64 bits; +-0 exact (sin = the zero, cos = +1). An
+empty ST0, ST7 in use, and every argument fsin / fcos leave to TCG stay with TCG.
+
+Tests/x86/t_x87_sincos.c: fsincos against fsin and fcos of the same argument, bit for bit, with C2 and TOP; a1 = 1
+keeps the arguments the monitor takes (engine-run has no TCG). engine-run: 22,003 cases, differ 0; the engine
+before this change stops at the first fsincos.
+
+AquaMark3 (VMqemu3d, HD 5870, Mavericks guest, wine): 22.07 -> 28.89 fps, TRISCORE 22,073 -> 28,886.
+---
+ Source/HybridHypervisor/Monitor/x87.c         |  22 ++++
+ .../Sources/CEngine/x86_decode.c              |   6 +-
+ .../HybridHypervisor/Tests/x86/t_x87_sincos.c | 116 ++++++++++++++++++
+ 3 files changed, 141 insertions(+), 3 deletions(-)
+ create mode 100644 Source/HybridHypervisor/Tests/x86/t_x87_sincos.c
+
+diff --git a/Source/HybridHypervisor/Monitor/x87.c b/Source/HybridHypervisor/Monitor/x87.c
+index d5fe7782..34c34864 100644
+--- a/Source/HybridHypervisor/Monitor/x87.c
++++ b/Source/HybridHypervisor/Monitor/x87.c
+@@ -1319,6 +1319,28 @@ static bool x87_one(void) {
+                         neg = !neg;
+                     st.fsw &= ~(u32)FC2; // in range
+                     st_set(s, 0, norm_round(neg, BIAS, mag, 64));
++                } else if (m == 0xFB) { // fsincos: ST0 = sin, then cos pushed (ST0 = cos, ST1 = sin)
++                    // The same core and range as fsin / fcos above. A full stack (ST7 in use), an empty ST0 and the
++                    // arguments fsin / fcos leave to TCG stay with TCG here too.
++                    trig_u128 ms, mc;
++                    bool ns, nc;
++                    if (!e0 && !st_full(s) && f_iszero(a)) { // exact: sin(+-0) = +-0, cos(+-0) = +1
++                        st.fsw &= ~(u32)FC2;
++                        st_set(s, 0, a);
++                        st_push(s, f_make(0, BIAS, BIT63));
++                        break;
++                    }
++                    if (e0 || st_full(s) || f_isdenorm(a) || f_unsupported(a) || f_exp(a) == EXPMAX || f_iszero(a) ||
++                        !x87_trig_q127(a.m, (i32)f_exp(a) - BIAS, false, &ms, &ns) ||
++                        !x87_trig_q127(a.m, (i32)f_exp(a) - BIAS, true, &mc, &nc))
++                        fp_cannot(rip, op, FB_X87, 20);
++                    if (f_sign(a)) // sin is odd, cos even
++                        ns = !ns;
++                    st.fsw &= ~(u32)FC2; // in range
++                    F sv = norm_round(ns, BIAS, ms, 64);
++                    F cv = norm_round(nc, BIAS, mc, 64);
++                    st_set(s, 0, sv);
++                    st_push(s, cv);
+                 }
+                 break;
+             case 2:
+diff --git a/Source/HybridHypervisor/Sources/CEngine/x86_decode.c b/Source/HybridHypervisor/Sources/CEngine/x86_decode.c
+index 6d073edc..c3bfe598 100644
+--- a/Source/HybridHypervisor/Sources/CEngine/x86_decode.c
++++ b/Source/HybridHypervisor/Sources/CEngine/x86_decode.c
+@@ -41,9 +41,10 @@ static const u8 *modrm16(Insn *in, int mod, int rm, const u8 *p) {
+ 
+ // x87 forms that stay on TCG, by name for the tally; NULL for the ones the monitor does. The rest of trigonometry and the
+ // logarithms, which TCG itself only approximates and nothing has shown to be hot, and the 287 leftovers and undocumented
+-// aliases, where only TCG knows what the CPU model does. fsin, fcos and fpatan are the monitor's: Tiger's WindowServer calls fsin
++// aliases, where only TCG knows what the CPU model does. fsin, fcos, fsincos and fpatan are the monitor's: Tiger's WindowServer calls fsin
+ // thousands of times a frame in its Lanczos window scaling (Dock magnification). The monitor still hands their unusual
+-// arguments to TCG. fpatan: 3DMark2001's car physics calls it thousands of times a second.
++// arguments to TCG. fpatan: 3DMark2001's car physics calls it thousands of times a second. fsincos: AquaMark3's
++// sin/cos helper, ~30,000 times a second.
+ static const char *x87_rare(int esc, u8 m) {
+     if (m < 0xC0)
+         return NULL;
+@@ -55,7 +56,6 @@ static const char *x87_rare(int esc, u8 m) {
+                 case 0xF1: return "x87: fyl2x";
+                 case 0xF2: return "x87: fptan";
+                 case 0xF9: return "x87: fyl2xp1";
+-                case 0xFB: return "x87: fsincos";
+                 default: break;
+             }
+             return r == 0xC0 || r == 0xC8 || m == 0xD0 || (m >= 0xE0 && m != 0xE2 && m != 0xE3 && m != 0xE6 && m != 0xE7 && m != 0xEF) ? NULL : "x87: reserved D9 form";
+diff --git a/Source/HybridHypervisor/Tests/x86/t_x87_sincos.c b/Source/HybridHypervisor/Tests/x86/t_x87_sincos.c
+new file mode 100644
+index 00000000..ec376353
+--- /dev/null
++++ b/Source/HybridHypervisor/Tests/x86/t_x87_sincos.c
+@@ -0,0 +1,116 @@
++// fsincos against fsin and fcos of the same argument: the monitor takes fsincos with the core fsin and fcos use
++// (Monitor/x87_trig.h), so on the engine ST1 after fsincos must be fsin's result and ST0 fcos's, bit for bit, with C2
++// clear and the stack one deeper. Arguments: random 64-bit significands at exponents 2^-40 .. 2^34 (inside and outside
++// the core's 2^-32 .. 2^30), both signs, zeros, values next to multiples of pi/2, denormals, infinities, NaNs. One line
++// per case (argument, sin, cos, status) for comparing runs; the last line counts the cases whose fsincos differs from
++// fsin / fcos ("differ 0" is the pass). a0 = cases per class (default 2000). a1 = 1: only the arguments the monitor
++// takes (2^-32 <= |x| < 2^30, zeros, a free ST7), for engine-run, which has no TCG to hand the rest to. The class next
++// to multiples of pi/2 is left out there: the core declines all of it (test-x87-trig.c on these arguments), and
++// engine-run stops at such an fsincos with "unsupported case 20".
++#include "flatlibc.h"
++
++typedef struct {
++    uint64_t m;
++    uint16_t se;
++} __attribute__((packed)) X80;
++
++static uint64_t rnd = 0x2545f4914f6cdd1dULL;
++static uint64_t next(void) { rnd ^= rnd << 13; rnd ^= rnd >> 7; rnd ^= rnd << 17; return rnd; }
++
++static long double make(int neg, int e, uint64_t m) {
++    X80 x = {m, (uint16_t)((neg ? 0x8000 : 0) | (e + 16383))};
++    long double v;
++    memcpy(&v, &x, 10);
++    return v;
++}
++static void bits(long double v, uint64_t *m, uint16_t *se) {
++    X80 x;
++    memcpy(&x, &v, 10);
++    *m = x.m;
++    *se = x.se;
++}
++
++static unsigned long cases, differ;
++
++static void one(long double x) {
++    long double s1, c1, s2, c2;
++    uint16_t sw1, sw2, sw3, top0;
++    __asm__ volatile("fninit\n fnstsw %2\n fldt %4\n fsincos\n fnstsw %3\n fstpt %1\n fstpt %0"
++                     : "=m"(s1), "=m"(c1), "=m"(top0), "=m"(sw1)
++                     : "m"(x)
++                     : "memory");
++    __asm__ volatile("fninit\n fldt %2\n fsin\n fnstsw %1\n fstpt %0" : "=m"(s2), "=m"(sw2) : "m"(x) : "memory");
++    __asm__ volatile("fninit\n fldt %2\n fcos\n fnstsw %1\n fstpt %0" : "=m"(c2), "=m"(sw3) : "m"(x) : "memory");
++    uint64_t xm, sm, cm, sm2, cm2;
++    uint16_t xe, se, ce, se2, ce2;
++    bits(x, &xm, &xe);
++    bits(s1, &sm, &se);
++    bits(c1, &cm, &ce);
++    bits(s2, &sm2, &se2);
++    bits(c2, &cm2, &ce2);
++    int in_range = !(sw1 & 0x400); // C2 set: out of range, ST0 unchanged and nothing pushed
++    int bad;
++    if (in_range)
++        bad = sm != sm2 || se != se2 || cm != cm2 || ce != ce2 || (sw1 & 0x3800) != ((top0 - 0x1000) & 0x3800) ||
++              (sw2 & 0x400) || (sw3 & 0x400);
++    else
++        bad = !(sw2 & 0x400) || !(sw3 & 0x400);
++    cases++;
++    differ += bad;
++    printf("x %04x %016llx sin %04x %016llx cos %04x %016llx sw %04x%s\n", xe, (unsigned long long)xm, se,
++           (unsigned long long)sm, ce, (unsigned long long)cm, sw1, bad ? " DIFFER" : "");
++}
++
++// fsincos with ST7 in use: the push overflows (masked: IE, SF, C1, indefinite).
++static void full(long double x) {
++    long double r[8];
++    uint16_t sw;
++    __asm__ volatile("fninit\n fld1\n fld1\n fld1\n fld1\n fld1\n fld1\n fld1\n fldt %9\n fsincos\n fnstsw %8\n"
++                     " fstpt %0\n fstpt %1\n fstpt %2\n fstpt %3\n fstpt %4\n fstpt %5\n fstpt %6\n fstpt %7\n fninit"
++                     : "=m"(r[0]), "=m"(r[1]), "=m"(r[2]), "=m"(r[3]), "=m"(r[4]), "=m"(r[5]), "=m"(r[6]), "=m"(r[7]),
++                       "=m"(sw)
++                     : "m"(x)
++                     : "memory");
++    uint64_t m0, m1;
++    uint16_t e0, e1;
++    bits(r[0], &m0, &e0);
++    bits(r[1], &m1, &e1);
++    printf("full sw %04x st0 %04x %016llx st1 %04x %016llx\n", sw, e0, (unsigned long long)m0, e1,
++           (unsigned long long)m1);
++}
++
++int flat_main(unsigned long a0, unsigned long a1) {
++    unsigned long n = a0 ? a0 : 2000;
++    int mon = a1 == 1;
++    // pi/2 = c90fdaa22168c234 c4c6... at exponent 0
++    static const uint64_t pio2 = 0xc90fdaa22168c235ULL;
++    for (unsigned long i = 0; i < n; i++) {
++        int e = mon ? (int)(next() % 62) - 32 : (int)(next() % 75) - 40; // 2^-32 .. 2^29 : 2^-40 .. 2^34
++        one(make(next() & 1, e, next() | 1ULL << 63));
++    }
++    for (unsigned long i = 0; i < (mon ? 0 : n); i++) { // near k * pi/2, k = 1..64
++        unsigned k = (unsigned)(next() % 64) + 1;
++        long double v = make(0, 0, pio2) * (long double)k;
++        uint64_t m;
++        uint16_t se;
++        bits(v, &m, &se);
++        m += (int64_t)(next() % 33) - 16;
++        one(make(next() & 1, (int)(se & 0x7fff) - 16383, m | 1ULL << 63));
++    }
++    for (unsigned long i = 0; i < n / 10 + 1; i++) { // ordinary range, typical game angles: |x| < 8
++        int e = (int)(next() % 8) - 5;
++        one(make(next() & 1, e, next() | 1ULL << 63));
++    }
++    one(make(0, -16383, 0)); // +0
++    one(make(1, -16383, 0)); // -0
++    if (!mon) {
++        one(make(0, -16383, 1)); // denormal
++        one(make(0, 16384, 1ULL << 63)); // +inf
++        one(make(0, 16384, 3ULL << 62)); // qNaN
++        one(make(0, 63, 1ULL << 63)); // 2^63: out of range
++        full(make(0, 0, pio2));
++        full(make(0, -16383, 0));
++    }
++    printf("cases %lu differ %lu\n", cases, differ);
++    return 0;
++}
+-- 
+2.54.0
+

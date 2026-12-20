@@ -1,0 +1,44 @@
+From b0f385be1c3cfc3d16ba1a2359bb88129b61b687 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 12:09:45 +0100
+Subject: [PATCH 1/3] ui/cocoa: a new guest mode fits the window's current size
+
+With zoom-to-fit, updateScreenWidth:height: set the content size to the
+guest mode divided by the backing scale factor (1:1 pixels), so a game's
+mode switch opened a small window whatever size the window had: AquaMark
+(2002) at 640x480 on a 2x screen showed 320x240 points.  The new mode is
+now fitted into the current content size (aspect ratio kept) and never
+below 1:1 pixels, so the boot console's small window still grows to the
+desktop's size.  Measured: desktop 1920x1080 960x572 points; the game's
+640x480 mode 720x572; back to the desktop 960x572.
+---
+ ui/cocoa.m | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/ui/cocoa.m b/ui/cocoa.m
+index f21e282fd..2c276ed54 100644
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -841,11 +841,16 @@ - (void) updateScreenWidth:(int)w height:(int)h
+         screen.height = h;
+         NSUInteger style = [[self window] styleMask];
+         if ((style & NSWindowStyleMaskResizable) && !(style & NSWindowStyleMaskFullScreen)) {
+-            /* zoom-to-fit: a new guest resolution opens at its own size (1:1 pixels), as without zoom-to-fit;
+-             * the window then stays as the user sizes it.  Otherwise it kept the size of the boot console. */
++            /* zoom-to-fit: a new guest resolution fits the window's current size (its aspect ratio kept), and
++             * never opens below its own size (1:1 pixels): a game's mode switch (1280x1024 on a 2x screen)
++             * opened at 640x512 points whatever size the window had; the boot console's small window still
++             * grows to the desktop's 1:1 size */
+             CGFloat scale = [[self window] backingScaleFactor];
++            NSSize cur = [[[self window] contentView] frame].size;
++            CGFloat fit = MIN(cur.width / screen.width, cur.height / screen.height);
++            fit = MAX(fit, 1.0 / scale);
+             [[self window] setContentAspectRatio:NSMakeSize(screen.width, screen.height)];
+-            [[self window] setContentSize:NSMakeSize(screen.width / scale, screen.height / scale)];
++            [[self window] setContentSize:NSMakeSize(round(screen.width * fit), round(screen.height * fit))];
+         } else {
+             [self resizeWindow];
+         }
+-- 
+2.54.0
+

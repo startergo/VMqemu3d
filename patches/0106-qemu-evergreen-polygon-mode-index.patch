@@ -1,0 +1,31 @@
+From bde56ff183a9ee85816397af593774b4f7c7c938 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 12:09:45 +0100
+Subject: [PATCH 2/3] ati-evergreen: polygon-mode faces keep the draw's index
+ buffer
+
+A polygon-mode draw split into one Metal draw per face set md.ix to the
+face's synthesized indices, NULL for a face that has none, while ix_len
+kept the draw's own length: setVertexBytes then copied from address 0
+(SIGSEGV in _platform_memmove <- eg_metal_draw, AquaMark3 under wine).
+Such a face now keeps the draw's own index buffer.
+---
+ hw/display/ati-evergreen-stub.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 742d9837f..68e439e07 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -7542,7 +7542,7 @@ have_programs:
+                 memcpy(md.wind, psub[f].wind, sizeof psub[f].wind);
+                 md.lines = psub[f].lines;
+                 md.plines = psub[f].plines;
+-                md.ix = psub[f].sxi;
++                md.ix = psub[f].sxi ? psub[f].sxi : ix0;    /* faces without synthesized indices keep the draw's own */
+                 md.ix_len = psub[f].sxi ? (size_t)psub[f].nverts * 4 : ix0_len;
+             }
+             if (ncr > 1) {      /* one pass per clip rectangle (disjoint, so blending sees each pixel once) */
+-- 
+2.54.0
+

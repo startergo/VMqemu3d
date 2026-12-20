@@ -1,0 +1,57 @@
+From bdc4bbc0b830fc2ab1eac24b4f97707ccc81c379 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 12:09:45 +0100
+Subject: [PATCH 3/3] ati-evergreen: depth clears Metal cannot make are
+ skipped, not fatal
+
+eg_metal_clear_depth made its depth/stencil planes without the size and
+sample-count checks the draw path has; a clear Metal refuses aborted the
+process in MTLTextureDescriptor validation (SIGABRT <- ds_planes <-
+ds_ensure <- eg_metal_clear_depth, AquaMark3 under wine).  It now returns
+-1 for a size outside 1..16384 or a sample count the host does not
+support (8 on Apple GPUs), and the caller logs "depth clear at ... not
+made by the host (size or sample count), skipped".
+---
+ hw/display/ati-evergreen-metal.m | 5 +++++
+ hw/display/ati-evergreen-stub.c  | 9 +++++++--
+ 2 files changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index b0fcd2794..2746f7a99 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -1871,6 +1871,11 @@ int eg_metal_clear_depth(EgMetal *m, uint64_t zkey, uint32_t zw, uint32_t zh, in
+         if (what & 2) {
+             [m->sclear setObject:@(sval & 0xff) forKey:@(zkey)];
+         }
++        /* planes Metal cannot make (it aborts the process in newTextureWithDescriptor): a size outside 1..16384
++         * or a sample count the host lacks (8 on Apple GPUs; the draw path refuses those draws the same way) */
++        if (!zw || !zh || zw > 16384 || zh > 16384 || (samples > 1 && ![m->dev supportsTextureSampleCount:samples])) {
++            return -1;
++        }
+         ds_ensure(m, zkey, zw, zh, samples);
+         depth_fill(m, m->ds_depth, m->ds_stencil, what, value, sval);
+     }
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 68e439e07..b9e414046 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -5080,8 +5080,13 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         }
+         float zc;
+         memcpy(&zc, &zb, 4);
+-        eg_metal_clear_depth(s->mtl, (uint64_t)CTX(0x28050) << 8, zw, zh, CTX(0x28000) & 3, zc, CTX(0x28028),
+-                             1u << (CTX(0x28c04) & 3));
++        if (eg_metal_clear_depth(s->mtl, (uint64_t)CTX(0x28050) << 8, zw, zh, CTX(0x28000) & 3, zc, CTX(0x28028),
++                                 1u << (CTX(0x28c04) & 3)) < 0) {
++            char note[160];
++            snprintf(note, sizeof(note), "depth clear at %010" PRIx64 " %ux%u, %u samples: not made by the host "
++                     "(size or sample count), skipped", (uint64_t)CTX(0x28050) << 8, zw, zh, 1u << (CTX(0x28c04) & 3));
++            eg_note(s, note);
++        }
+         /* the cleared planes are written like a draw's: a D/S readback that follows with no draw in between
+          * (piglit gl-3.2 clear-no-buffers: glClear of a colour-less FBO, then depth / stencil probes) samples
+          * the DB surfaces, so the clear marks them dirty and registers the stencil base the readback extract
+-- 
+2.54.0
+

@@ -189,3 +189,9 @@
 0103-qemu-evergreen-vertex-copy-bound.patch
 # 0104 2026-12-19: QEMU b3f882abf: ati-evergreen-stub vram-mb default 256 -> 1024, the HD 5870's (3DMark06 GT2 slowest tenth 9776 -> 41005 draws/s; SM2.0 3442 -> 3673, HDR 3364 -> 3812) — applies after 0103
 0104-qemu-evergreen-vram-1g.patch
+# 0105 2026-12-20: QEMU b0f385be1: ui/cocoa zoom-to-fit, a new guest mode fits the window's current size, never below 1:1 (AquaMark (2002) 640x480: 320x240 -> 720x572 points) — applies after 0104
+0105-qemu-cocoa-window-fits-guest-mode.patch
+# 0106 2026-12-20: QEMU bde56ff18: polygon-mode faces without synthesized indices keep the draw's index buffer (AquaMark3 SIGSEGV in setVertexBytes) — applies after 0105
+0106-qemu-evergreen-polygon-mode-index.patch
+# 0107 2026-12-20: QEMU bdc4bbc0b: depth clears Metal cannot make (size, sample count) skipped with a note (AquaMark3 SIGABRT in MTLTextureDescriptor validation) — applies after 0106
+0107-qemu-evergreen-depth-clear-guard.patch
