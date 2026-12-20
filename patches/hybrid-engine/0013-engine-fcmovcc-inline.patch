@@ -1,0 +1,192 @@
+From eb24379aff68f1f5158943bd882a017d195bada6 Mon Sep 17 00:00:00 2001
+From: startergo <startergo@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 13:57:24 +0100
+Subject: [PATCH 13/14] engine: fcmovcc inline
+
+fcmovb, fcmove, fcmovbe (DA C0..DF) and fcmovnb, fcmovne, fcmovnbe (DB C0..DF) at EL0: both registers in use or the
+monitor, a b.cond on the guest's EFLAGS in NZCV (x86_to_arm_cc) over the copy of ST(i) to ST0, C1 cleared. fcmovu and
+fcmovnu need the lazy PF and stay with the monitor. AquaMark3 took 5.8 M monitor entries per measurement on fcmovnbe.
+
+Tests/x86/t_x87_fcmov.c: random fxrstor states (every kind of value, random tags and TOP, any RC) x the eight forms x
+ST(0), ST(1), ST(3), ST(7) x every CF/ZF/PF combination: 768,000 lines identical to the engine before this change.
+Rosetta differs only where its fxsave leaves FOP unwritten and where it raises no stack underflow for an empty
+register. a1 = n times an fcmov pair (72 -> 7.8 ns) and a dsound-like mixing loop.
+---
+ .../Sources/CEngine/emit_x87.c                |  24 ++++
+ .../HybridHypervisor/Tests/x86/t_x87_fcmov.c  | 122 ++++++++++++++++++
+ 2 files changed, 146 insertions(+)
+ create mode 100644 Source/HybridHypervisor/Tests/x86/t_x87_fcmov.c
+
+diff --git a/Source/HybridHypervisor/Sources/CEngine/emit_x87.c b/Source/HybridHypervisor/Sources/CEngine/emit_x87.c
+index e3e73a72..2f5c14fd 100644
+--- a/Source/HybridHypervisor/Sources/CEngine/emit_x87.c
++++ b/Source/HybridHypervisor/Sources/CEngine/emit_x87.c
+@@ -642,6 +642,28 @@ static u32 *fxch_inline(const Insn *in) {
+     return finish(in, false, true, slow, n);
+ }
+ 
++// fcmovb, fcmove, fcmovbe (DA) and fcmovnb, fcmovne, fcmovnbe (DB): ST0 = ST(i) when the EFLAGS condition holds, both
++// in use, whatever they hold; C1 clear. The parity forms (fcmovu, fcmovnu) need the lazy PF: the monitor's. NULL: none.
++// NZCV holds the guest's EFLAGS (the decoder marks fcmov as reading them), and nothing before the branch sets it.
++static u32 *fcmov_inline(const Insn *in) {
++    static const int cc_da[4] = {2, 4, 6, 10}, cc_db[4] = {3, 5, 7, 11};
++    int acc = x86_to_arm_cc[(in->sub == 2 ? cc_da : cc_db)[in->opc >> 3 & 3]];
++    if (acc < 0)
++        return NULL;
++    u32 *slow[5]; // modes: 3, the two tags
++    unsigned n = modes(slow, false);
++    st_index(S2, 0);
++    slow[n++]=tag_test(S2, false);
++    st_index(S1, in->opc & 7);
++    slow[n++]=tag_test(S1, false);
++    u32 *skip=tr_cc; b_cond(acc ^ 1, 0);
++    st_reg(1, S0, S4, S1, S5);
++    st_reg(0, S0, S4, S2, S5);
++    x87_land(skip);
++    bfi(0, S3, XZR, 25, 1);
++    return finish(in, false, true, slow, n);
++}
++
+ // fchs and fabs: the sign of a register in use, whatever it holds.
+ static u32 *fchs_inline(const Insn *in) {
+     u32 *slow[4];
+@@ -1534,6 +1556,8 @@ void emit_x87(const Insn *in) {
+             done = fchs_inline(in);
+         else if (in->sub == 5 && m >= 0xD0 && m < 0xE0)
+             done = fst_st_inline(in);
++        else if ((in->sub == 2 || in->sub == 3) && m < 0xE0) // fcmovcc
++            done = fcmov_inline(in);
+         else if ((in->sub == 3 || in->sub == 7) && m >= 0xE8 && m < 0xF8) // fucomi, fcomi, fucomip, fcomip
+             done = compare_inline(in, true, in->sub == 7, false);
+         else if ((in->sub == 0 && m >= 0xD0 && m < 0xE0) || (in->sub == 5 && m >= 0xE0 && m < 0xF0)) // fcom, fcomp, fucom, fucomp
+diff --git a/Source/HybridHypervisor/Tests/x86/t_x87_fcmov.c b/Source/HybridHypervisor/Tests/x86/t_x87_fcmov.c
+new file mode 100644
+index 00000000..e2778499
+--- /dev/null
++++ b/Source/HybridHypervisor/Tests/x86/t_x87_fcmov.c
+@@ -0,0 +1,122 @@
++// fcmovcc: all eight forms against ST(0), ST(1), ST(3) and ST(7), from random states (values of every kind, registers
++// in use or empty, any TOP) loaded with fxrstor, under every combination of CF, ZF and PF set with sahf. The state comes
++// out through fxsave (FSW, tags, registers; FIP / FOP too) with AH from lahf; one line per case is a hash of that, to
++// compare between engine builds and with Rosetta. a0 = random states (default 3000). With a1 = n, time n iterations of
++// an fcmov loop and of Wine dsound's mixing loop (fld m32, fmul st(1), fadd m32, fstp m32) under MXCSR 0x9fc0 (FZ, DAZ)
++// and PC 53, and print "time" lines.
++#include "flatlibc.h"
++
++typedef struct {
++    uint16_t cw, sw;
++    uint8_t tags, reserved;
++    uint16_t op;
++    uint32_t ip;
++    uint16_t cs, r0;
++    uint32_t dp;
++    uint16_t ds, r1;
++    uint32_t mxcsr, mask;
++    uint8_t regs[8][16], rest[352];
++} __attribute__((aligned(16))) Image;
++
++static uint64_t rnd = 0x51afd7ed558ccd6dULL;
++static uint64_t next(void) { rnd ^= rnd << 13; rnd ^= rnd >> 7; rnd ^= rnd << 17; return rnd; }
++
++typedef void (*Fn)(Image *, Image *, uint64_t *);
++#define RUN(name, text)                                                                                                \
++    static void name(Image *before, Image *after, uint64_t *ah) {                                                      \
++        __asm__ volatile("fxrstor (%0)\n movq (%2), %%rax\n sahf\n" text "\n lahf\n movq %%rax, (%2)\n fxsave (%1)\n"   \
++                         " fninit"                                                                                      \
++                         : : "r"(before), "r"(after), "r"(ah) : "memory", "cc", "rax");                                \
++    }
++#define FORMS(i)                                                                                                       \
++    RUN(b##i, "fcmovb %%st(" #i "), %%st") RUN(e##i, "fcmove %%st(" #i "), %%st")                                    \
++    RUN(be##i, "fcmovbe %%st(" #i "), %%st") RUN(u##i, "fcmovu %%st(" #i "), %%st")                                  \
++    RUN(nb##i, "fcmovnb %%st(" #i "), %%st") RUN(ne##i, "fcmovne %%st(" #i "), %%st")                                \
++    RUN(nbe##i, "fcmovnbe %%st(" #i "), %%st") RUN(nu##i, "fcmovnu %%st(" #i "), %%st")
++FORMS(0)
++FORMS(1)
++FORMS(3)
++FORMS(7)
++#define LIST(i) b##i, e##i, be##i, u##i, nb##i, ne##i, nbe##i, nu##i
++static const Fn fns[] = {LIST(0), LIST(1), LIST(3), LIST(7)};
++
++static void value(uint8_t *r) {
++    uint64_t m = next();
++    uint16_t se = (uint16_t)(next() % 0x7fff + 1);
++    switch (next() % 8) {
++        case 0: m = 0; se &= 0x8000; break; // zero
++        case 1: se |= 0x7fff; m |= 1ULL << 63; break; // infinity / NaN
++        case 2: se &= 0x8000; m &= ~(1ULL << 63); break; // denormal
++        case 3: m &= ~(1ULL << 63); break; // unnormal
++        default: m |= 1ULL << 63; break;
++    }
++    memcpy(r, &m, 8);
++    memcpy(r + 8, &se, 2);
++}
++
++static double now(void) {
++    struct timeval t;
++    gettimeofday(&t, 0);
++    return (double)t.tv_sec + (double)t.tv_usec * 1e-6;
++}
++
++static void bench(unsigned long n) {
++    static float src[256], acc[256];
++    static const uint16_t cw = 0x027f;
++    static const uint32_t ftz = 0x9fc0, plain = 0x1f80;
++    double t0 = now();
++    for (unsigned long i = 0; i < n; i++)
++        __asm__ volatile("fld1\n fldz\n cmpl $0, %0\n fcmovne %%st(1), %%st\n fcmovbe %%st(1), %%st\n fstp %%st(0)\n fstp %%st(0)"
++                         : : "r"((unsigned)i) : "cc");
++    double t1 = now();
++    __asm__ volatile("ldmxcsr %0\n fldcw %1" : : "m"(ftz), "m"(cw));
++    for (unsigned long i = 0; i < n / 256; i++)
++        __asm__ volatile("flds %3\n movl $256, %%ecx\n movq %1, %%rdx\n movq %2, %%rax\n"
++                         "1: flds (%%rdx)\n fmul %%st(1), %%st\n fadds (%%rax)\n fstps (%%rax)\n addq $4, %%rdx\n addq $4, %%rax\n"
++                         " decl %%ecx\n jnz 1b\n fstp %%st(0)"
++                         : "=m"(acc) : "r"(src), "r"(acc), "m"(src[1]) : "rcx", "rdx", "rax", "cc", "memory");
++    double t2 = now();
++    __asm__ volatile("ldmxcsr %0\n fninit" : : "m"(plain));
++    printf("time fcmov pair %.1f ns, mixer sample %.1f ns\n", (t1 - t0) * 1e9 / (double)n, (t2 - t1) * 1e9 / (double)(n / 256 * 256));
++}
++
++int flat_main(unsigned long a0, unsigned long a1) {
++    if (a1) {
++        bench(a1);
++        bench(a1);
++        return 0;
++    }
++    unsigned long n = a0 ? a0 : 3000;
++    static Image before, after;
++    uint64_t hash = 0, differ_rosetta_hint = 0;
++    for (unsigned long k = 0; k < n; k++) {
++        memset(&before, 0, sizeof before);
++        before.cw = (uint16_t)(0x037f | (next() & 0x0c00)); // masked, any RC
++        before.mxcsr = 0x1f80;
++        unsigned top = (unsigned)(next() & 7);
++        before.sw = (uint16_t)(top << 11);
++        before.tags = (uint8_t)next();
++        for (int r = 0; r < 8; r++)
++            value(before.regs[r]);
++        for (unsigned f = 0; f < sizeof fns / sizeof fns[0]; f++)
++            for (unsigned fl = 0; fl < 8; fl++) {
++                uint64_t ah = (uint64_t)((fl & 1 ? 0x01 : 0) | (fl & 2 ? 0x40 : 0) | (fl & 4 ? 0x04 : 0) | 0x02) << 8;
++                memset(&after, 0xa5, sizeof after);
++                fns[f](&before, &after, &ah);
++                uint64_t h = 0xcbf29ce484222325ULL;
++                const uint8_t *p = (const uint8_t *)&after;
++                for (int i = 0; i < 160; i++) {
++                    if (i >= 8 && i < 16) // FIP, FCS, FOP-adjacent fields: FIP differs by build address only
++                        continue;
++                    h = (h ^ p[i]) * 0x100000001b3ULL;
++                }
++                h = (h ^ (ah >> 8 & 0xd5)) * 0x100000001b3ULL;
++                printf("s %lu f %u fl %u sw %04x tags %02x op %04x h %016llx\n", k, f, fl, after.sw, after.tags,
++                       after.op, (unsigned long long)h);
++                hash = (hash ^ h) * 0x100000001b3ULL;
++            }
++    }
++    (void)differ_rosetta_hint;
++    printf("hash %016llx\n", (unsigned long long)hash);
++    return 0;
++}
+-- 
+2.54.0
+

@@ -1,0 +1,40 @@
+From 877fe2c0b2ff356a1929f3b3397438a8c5ef06d9 Mon Sep 17 00:00:00 2001
+From: startergo <startergo@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 13:57:24 +0100
+Subject: [PATCH 14/14] engine: x87 arithmetic inline under FPCR.FZ
+
+arith_inline went to the monitor whenever FPCR.FZ was set. MXCSR's FZ and DAZ follow into FPCR, and Wine's dsound
+mixer runs under them: ~17.5 M monitor entries per AquaMark3 measurement (fild m16 / fmul m32 and fld m32 / fmul
+st(1) / fadd m32 on silent samples, PC 53). Only FPCR's RMode is checked now: every operand is zero or normal in
+2^-767 .. 2^767, every kept result at least 2^-914, every error term a multiple of 2^-1019 or coarser, so no
+subnormal reaches the host and FZ changes nothing; a binary32 result FZ would flush is still caught.
+
+t_x87_arith (2,790,000 cases, a third under MXCSR 0x9fc0): identical to the engine before this change. The mixing
+loop under MXCSR 0x9fc0: 135 -> 17 ns a sample.
+---
+ Source/HybridHypervisor/Sources/CEngine/emit_x87.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/Source/HybridHypervisor/Sources/CEngine/emit_x87.c b/Source/HybridHypervisor/Sources/CEngine/emit_x87.c
+index 2f5c14fd..ab0846d9 100644
+--- a/Source/HybridHypervisor/Sources/CEngine/emit_x87.c
++++ b/Source/HybridHypervisor/Sources/CEngine/emit_x87.c
+@@ -965,9 +965,13 @@ static u32 *arith_inline(const Insn *in, int kind, int xi, int yi, int dest, boo
+     ldst(1, 2, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fcw)});
+     ubfx(0, S1, S1, 10, 2);
+     slow[n++] = tr_cc; cbz(1, 0, S1, 0); // RC not nearest
++    // The host's RMode must be nearest. FZ may be set (MXCSR.FZ / DAZ follow into FPCR: Wine's dsound mixer runs
++    // under them): every operand here is zero or normal in 2^-767 .. 2^767 (to_double, mem_double), every result
++    // that is kept at least 2^-914 (field 108 and up), and every error term a multiple of 2^-1019 or coarser, so no
++    // subnormal reaches the host and FZ changes nothing; a binary32 result FZ would flush is caught as before.
+     E(H_MRS_FPCR | S1);
+-    ubfx(0, S1, S1, 22, 3);
+-    slow[n++] = tr_cc; cbz(1, 0, S1, 0); // the host's RMode or FZ
++    ubfx(0, S1, S1, 22, 2);
++    slow[n++] = tr_cc; cbz(1, 0, S1, 0); // the host's RMode
+     if (mem) {
+         mem_double(in, slow, &n);
+         st_double(xi, VX, slow, &n);
+-- 
+2.54.0
+
