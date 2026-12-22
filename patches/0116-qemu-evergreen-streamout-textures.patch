@@ -1,0 +1,588 @@
+From 40475ed7290527a3fdd78c17d5638800d96a648c Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:57:49 +0100
+Subject: [PATCH] ati-evergreen: transform feedback from programs with textures
+
+Streamout was refused when the vertex or the geometry stage sampled a
+texture. Move the vertex-stage texture set-up into a function, and bind
+those textures in the streamout passes too.
+
+30 cases of 1- to 4-component varyings, from a VS and through a GS, with
+textures in either stage: every value exact.
+---
+ hw/display/ati-evergreen-metal.m | 193 +++++++++++++--------
+ hw/display/ati-evergreen-stub.c  | 279 +++++++++++++++++--------------
+ 2 files changed, 271 insertions(+), 201 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 3695f36cb..7c1407759 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -829,6 +829,7 @@ static uint32_t pow2_at_least(uint32_t v, uint32_t lo)
+     return p;
+ }
+ 
++static id<MTLLibrary> compile_lib(EgMetal *m, NSString *src, NSError **err);
+ static id<MTLCommandBuffer> cb_begin(EgMetal *m);
+ static void cb_end(EgMetal *m, id<MTLCommandBuffer> cb);
+ 
+@@ -2129,6 +2130,92 @@ void eg_metal_inject_failure(EgMetal *m)
+     atomic_store(&m->fail_inject, 1);
+ }
+ 
++/* the types of the vertex / GS slots, ahead of the program's text (EG_VTn / EG_VLDn) */
++static void vtex_defs(NSMutableString *src, const EgMetalDraw *d)
++{
++    for (int i = 0; i < d->nvtex; i++) {   /* typed vertex / GS slots read by LD (EgMetalDraw.vkind) */
++        uint8_t k = d->vkind[i];
++        if (!k) {
++            continue;
++        }
++        const char *ty = (k & 16) ? ((k & 1) ? "texture3d<uint>" : "texture3d<float>")
++                       : (k & 6) ? ((k & 1) ? "texture2d_array<uint>" : "texture2d_array<float>")
++                                 : (k & 1) ? "texture2d<uint>" : "texture2d<float>";
++        /* the LD source of a 1D (array) fetch repeats x in y and has the layer in z (captured 2026-12-09,
++         * piglit texelFetch gs sampler1DArray: SRC_SEL x x y w of R1 with the layer in R1.y): y is not read */
++        const char *ld = (k & 16) ? ((k & 1) ? "egv_ld3u(t, x, y, z, l)" : "egv_ld3(t, x, y, z, l)")
++                       : (k & 2) ? ((k & 1) ? "egv_ldau(t, x, 0, z, l)" : "egv_lda(t, x, 0, z, l)")
++                       : (k & 4) ? ((k & 1) ? "egv_ldau(t, x, y, z, l)" : "egv_lda(t, x, y, z, l)")
++                       : (k & 8) ? ((k & 1) ? "egv_ld2u(t, x, 0, l)" : "egv_ld2(t, x, 0, l)")
++                                 : "egv_ld2u(t, x, y, l)";
++        [src appendFormat:@"#define EG_VT%d %s\n#define EG_VLD%d(t, x, y, z, l) %s\n", i, ty, i, ld];
++    }
++}
++
++/* the vertex-stage textures and samplers of a draw, retained; the caller releases every slot, after false too.  Mip
++ * chains are blitted here, so before the pass that binds them begins. */
++static bool vtex_make(EgMetal *m, const EgMetalDraw *d, id<MTLTexture> *vtex, id<MTLSamplerState> *vsmp, char *why,
++                      size_t why_len)
++{
++    for (int i = 0; i < d->nvtex; i++) {
++        int nl = 1;
++        if (d->vkind[i] & 16) {            /* a 3D texture read by LD: a texture3d */
++            vtex[i] = vol_mip_view(m, &d->vtex[i], why, why_len);
++            if (!vtex[i]) {
++                return false;
++            }
++            nl = (int)vtex[i].mipmapLevelCount;
++        } else if (d->vkind[i] & 6) {             /* a 1D / 2D array read by LD: a texture2d_array, levels and all */
++            vtex[i] = slice_mip_view(m, &d->vtex[i], MAX(d->vtex[i].tarr, 1u), why, why_len);
++            if (!vtex[i]) {
++                return false;
++            }
++            nl = (int)vtex[i].mipmapLevelCount;
++        } else if (d->vtex[i].nlev > 1) {          /* the chain: a VS SAMPLE_L reads base + its operand
++                                              * (ati-evergreen-stub.c, the vertex texture mip words) */
++            char mwhy[160];
++            vtex[i] = mip_view(m, &d->vtex[i], mwhy, sizeof(mwhy));
++            nl = vtex[i] ? (int)vtex[i].mipmapLevelCount : 1;
++        }
++        if (!vtex[i]) {
++            vtex[i] = view(m, &d->vtex[i], MTLTextureUsageShaderRead, why, why_len);   /* level 0 only */
++        }
++        if (!vtex[i]) {
++            return false;
++        }
++        vsmp[i] = sampler_of(m, d->vsamp[i], d->vunnorm[i], nl);
++    }
++    return true;
++}
++
++/* the streamout passes' library: the program's text without the pixel slots' defines (they touch the fragment macros
++ * only), with the vertex slots' types; *key names it */
++static id<MTLLibrary> so_lib(EgMetal *m, const EgMetalDraw *d, NSString **key, char *why, size_t why_len)
++{
++    NSMutableString *lk = [NSMutableString stringWithFormat:@"%llx/so", (unsigned long long)d->key];
++    for (int i = 0; i < d->nvtex; i++) {
++        if (d->vkind[i]) {
++            [lk appendFormat:@"/v%d:%x", i, d->vkind[i]];
++        }
++    }
++    *key = lk;
++    id<MTLLibrary> lib = [m->libs objectForKey:lk];
++    if (!lib) {
++        NSError *err = nil;
++        NSMutableString *src = [NSMutableString string];
++        vtex_defs(src, d);
++        [src appendString:@(d->msl)];
++        lib = compile_lib(m, src, &err);
++        if (!lib) {
++            snprintf(why, why_len, "streamout MSL compile: %s", [[err localizedDescription] UTF8String]);
++            return nil;
++        }
++        [m->libs setObject:lib forKey:lk];
++        [lib autorelease];
++    }
++    return lib;
++}
++
+ /* the ES and GS passes of a geometry-shader draw (EgMetalDraw.gs): two vertex-only render passes over the draw's
+  * library (eges, eggs), the way the streamout pass runs its vertex stage (dummy attachment m->sotex: a vertex-only
+  * pass without one does not run on this host).  The rings are private scratch buffers per draw: ESGS gs_count x
+@@ -2659,23 +2746,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         }
+         if (!lib) {
+             NSMutableString *src = [NSMutableString string];
+-            for (int i = 0; i < d->nvtex; i++) {   /* typed vertex / GS slots read by LD (EgMetalDraw.vkind) */
+-                uint8_t k = d->vkind[i];
+-                if (!k) {
+-                    continue;
+-                }
+-                const char *ty = (k & 16) ? ((k & 1) ? "texture3d<uint>" : "texture3d<float>")
+-                               : (k & 6) ? ((k & 1) ? "texture2d_array<uint>" : "texture2d_array<float>")
+-                                         : (k & 1) ? "texture2d<uint>" : "texture2d<float>";
+-                /* the LD source of a 1D (array) fetch repeats x in y and has the layer in z (captured 2026-12-09,
+-                 * piglit texelFetch gs sampler1DArray: SRC_SEL x x y w of R1 with the layer in R1.y): y is not read */
+-                const char *ld = (k & 16) ? ((k & 1) ? "egv_ld3u(t, x, y, z, l)" : "egv_ld3(t, x, y, z, l)")
+-                               : (k & 2) ? ((k & 1) ? "egv_ldau(t, x, 0, z, l)" : "egv_lda(t, x, 0, z, l)")
+-                               : (k & 4) ? ((k & 1) ? "egv_ldau(t, x, y, z, l)" : "egv_lda(t, x, y, z, l)")
+-                               : (k & 8) ? ((k & 1) ? "egv_ld2u(t, x, 0, l)" : "egv_ld2(t, x, 0, l)")
+-                                         : "egv_ld2u(t, x, y, l)";
+-                [src appendFormat:@"#define EG_VT%d %s\n#define EG_VLD%d(t, x, y, z, l) %s\n", i, ty, i, ld];
+-            }
++            vtex_defs(src, d);
+             for (int i = 0; i < d->ntex; i++) {
+                 if ((nobc >> i) & 1) {
+                     [src appendFormat:@"#define EG_BC%d(v, c, cz, d, bc, fl) (v)\n", i];
+@@ -2996,33 +3067,8 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         if (!rt) {
+             goto out;
+         }
+-        for (int i = 0; i < d->nvtex; i++) {
+-            int nl = 1;
+-            if (d->vkind[i] & 16) {            /* a 3D texture read by LD: a texture3d */
+-                vtex[i] = vol_mip_view(m, &d->vtex[i], why, why_len);
+-                if (!vtex[i]) {
+-                    goto out;
+-                }
+-                nl = (int)vtex[i].mipmapLevelCount;
+-            } else if (d->vkind[i] & 6) {             /* a 1D / 2D array read by LD: a texture2d_array, levels and all */
+-                vtex[i] = slice_mip_view(m, &d->vtex[i], MAX(d->vtex[i].tarr, 1u), why, why_len);
+-                if (!vtex[i]) {
+-                    goto out;
+-                }
+-                nl = (int)vtex[i].mipmapLevelCount;
+-            } else if (d->vtex[i].nlev > 1) {          /* the chain: a VS SAMPLE_L reads base + its operand
+-                                                  * (ati-evergreen-stub.c, the vertex texture mip words) */
+-                char mwhy[160];
+-                vtex[i] = mip_view(m, &d->vtex[i], mwhy, sizeof(mwhy));
+-                nl = vtex[i] ? (int)vtex[i].mipmapLevelCount : 1;
+-            }
+-            if (!vtex[i]) {
+-                vtex[i] = view(m, &d->vtex[i], MTLTextureUsageShaderRead, why, why_len);   /* level 0 only */
+-            }
+-            if (!vtex[i]) {
+-                goto out;
+-            }
+-            vsmp[i] = sampler_of(m, d->vsamp[i], d->vunnorm[i], nl);
++        if (!vtex_make(m, d, vtex, vsmp, why, why_len)) {
++            goto out;
+         }
+         for (int i = 0; i < d->ntex; i++) {
+             MTLSamplerDescriptor *sd = [[[MTLSamplerDescriptor alloc] init] autorelease];
+@@ -3440,24 +3486,21 @@ int eg_metal_gs_records(EgMetal *m, const EgMetalDraw *d, uint32_t **list, uint3
+     *list = NULL;
+     *n = 0;
+     @autoreleasepool {
+-        NSError *err = nil;
+-        NSString *lk = [NSString stringWithFormat:@"%llx/so", (unsigned long long)d->key];
+-        id<MTLLibrary> lib = [m->libs objectForKey:lk];
++        NSString *lk = nil;
++        id<MTLLibrary> lib = so_lib(m, d, &lk, why, why_len);
+         if (!lib) {
+-            lib = compile_lib(m, @(d->msl), &err);
+-            if (!lib) {
+-                snprintf(why, why_len, "streamout MSL compile: %s", [[err localizedDescription] UTF8String]);
+-                return -1;
+-            }
+-            [m->libs setObject:lib forKey:lk];
+-            [lib autorelease];
+-        }
+-        if (d->nvtex) {
+-            snprintf(why, why_len, "geometry streamout with %d GS textures", d->nvtex);
+             return -1;
+         }
++        id<MTLTexture> vtex[EGX_MAX_TEX] = { nil };
++        id<MTLSamplerState> vsmp[EGX_MAX_TEX] = { nil };
+         id<MTLBuffer> gsvs = nil, gsx = nil;
+-        if (gs_pre(m, d, lib, lk, &gsvs, &gsx, NULL, NULL, why, why_len) < 0) {
++        bool ok_ = vtex_make(m, d, vtex, vsmp, why, why_len) &&
++                   gs_pre(m, d, lib, lk, &gsvs, &gsx, vtex, vsmp, why, why_len) >= 0;
++        for (int i = 0; i < EGX_MAX_TEX; i++) {
++            [vtex[i] release];
++            [vsmp[i] release];
++        }
++        if (!ok_) {
+             return -1;
+         }
+         /* the raster list back on the CPU: per input primitive p, ns slots of buffer 11 (egx_emit) */
+@@ -3501,18 +3544,10 @@ int eg_metal_so(EgMetal *m, const EgMetalDraw *d, uint32_t count, void *so, size
+     int ret = -1;
+     @autoreleasepool {
+         NSError *err = nil;
+-        /* the library of this program without specialisation defines (they touch the fragment macros only; the
+-         * vertex stage's text is the one egso shares) */
+-        NSString *lk = [NSString stringWithFormat:@"%llx/so", (unsigned long long)d->key];
+-        id<MTLLibrary> lib = [m->libs objectForKey:lk];
++        NSString *lk = nil;
++        id<MTLLibrary> lib = so_lib(m, d, &lk, why, why_len);
+         if (!lib) {
+-            lib = compile_lib(m, @(d->msl), &err);
+-            if (!lib) {
+-                snprintf(why, why_len, "streamout MSL compile: %s", [[err localizedDescription] UTF8String]);
+-                return -1;
+-            }
+-            [m->libs setObject:lib forKey:lk];
+-            [lib autorelease];
++            return -1;
+         }
+         id<MTLRenderPipelineState> pipe = [m->pipes objectForKey:lk];
+         if (!pipe) {
+@@ -3552,6 +3587,18 @@ int eg_metal_so(EgMetal *m, const EgMetalDraw *d, uint32_t count, void *so, size
+             snprintf(why, why_len, "streamout staging buffer of %zu bytes", len);
+             return -1;
+         }
++        /* the vertex shader's textures; a geometry draw's copy shader declares the slots and samples nothing */
++        id<MTLTexture> vtex[EGX_MAX_TEX] = { nil };
++        id<MTLSamplerState> vsmp[EGX_MAX_TEX] = { nil };
++        bool vok = vtex_make(m, d, vtex, vsmp, why, why_len);
++        for (int i = 0; i < EGX_MAX_TEX; i++) {
++            [vtex[i] autorelease];
++            [vsmp[i] autorelease];
++        }
++        if (!vok) {
++            [sob release];
++            return -1;
++        }
+         id<MTLCommandBuffer> cb = cb_begin(m);      /* (ends any open pass) */
+         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+         rp.colorAttachments[0].texture = m->sotex; /* the attachment that makes the vertex stage run (above) */
+@@ -3592,8 +3639,12 @@ int eg_metal_so(EgMetal *m, const EgMetalDraw *d, uint32_t count, void *so, size
+         } else {
+             [enc setVertexBytes:d->ix_len ? d->ix : zero length:d->ix_len ? d->ix_len : 16 atIndex:4];
+         }
+-        [enc setVertexBytes:zero length:16 atIndex:5];
+-        [enc setVertexBytes:zero length:16 atIndex:6];
++        [enc setVertexBytes:d->vtsw length:sizeof(d->vtsw) atIndex:5];
++        [enc setVertexBytes:d->vtdim length:sizeof(d->vtdim) atIndex:6];
++        for (int i = 0; i < d->nvtex; i++) {
++            [enc setVertexTexture:vtex[i] atIndex:i];
++            [enc setVertexSamplerState:vsmp[i] atIndex:i];
++        }
+         [enc setVertexBuffer:sob offset:0 atIndex:7];
+         if (d->gs) {        /* the copy shader's records: the GSVS ring and the GL-order list (egso's R0.x) */
+             if (!m->so_gsvs || !d->gsl || !d->gsl_n) {
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 6001d4b04..1300a3cf6 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -4597,6 +4597,149 @@ static uint32_t eg_flat_mask(AtiEgStub *s)
+     return mask;
+ }
+ 
++static void eg_vtexbuf_free(uint8_t *(*b)[EGX_MAX_TEX])
++{
++    for (int i = 0; i < EGX_MAX_TEX; i++) {
++        g_free((*b)[i]);
++    }
++}
++
++/* the vertex-stage textures of a draw into md (vtex, vsamp, vtsw, vtdim, vkind): the raster pass and the streamout
++ * passes bind them.  Bytes read from system memory go to vtexbuf[i], the caller's to free once the pass is encoded.
++ * false: refused (named). */
++static bool eg_vtex_setup(AtiEgStub *s, EgProg *pg, EgMetalDraw *md, uint8_t **vtexbuf)
++{
++    char why[256];
++
++    /* vertex-shader textures: VS resource n is resource 176 + n, VS sampler n is sampler 18 + n (Mesa
++     * EG_FETCH_CONSTANTS_OFFSET_VS, evergreen_emit_vs_sampler_states; glmark terrain samples VS res 5 and 3) */
++    md->nvtex = pg->vsb.ntex;
++    /* (a geometry-shader draw: these slots carry the ES's textures, the VS's resources and samplers, then the GS's —
++     * resource 336 + n, sampler 36 + n, Mesa's per-stage offsets; the copy shader in the VS slot samples nothing;
++     * EgxBind.tex_es, tex_fetch) */
++    for (int i = 0; i < pg->vsb.ntex; i++) {
++        const bool gst = md->gs && !((pg->vsb.tex_es >> i) & 1);
++        const int vres_base = gst ? 336 : 176, vsamp_base = gst ? 36 : 18;
++        int res = vres_base + pg->vsb.tex_res[i];
++        const uint32_t *w = &s->st[4][res * 8];
++        uint32_t tb;
++        int tf = eg_tex_fmt(w[7] & 0x3f, w[4], &tb);
++        if (!((pg->vsb.tex_rd >> i) & 1)) {
++            /* a slot only GET_TEXTURE_RESINFO reads (textureSize; EgxBind.tex_rd): no texel is fetched, so any
++             * dimension / format binds — the slot holds a 1x1 RGBA8 view of VRAM 0 and vtdim carries the
++             * resource's own size (WORD0 TEX_WIDTH [31:18], WORD1 TEX_HEIGHT [13:0], TEX_DEPTH [26:14] — the layer
++             * count of an array) with 0x80000000 | DIM, which the translated RESINFO answers from */
++            memset(&md->vtex[i], 0, sizeof(md->vtex[i]));
++            md->vtex[i].fmt = EGM_RGBA8;
++            md->vtex[i].pitch = 256;
++            md->vtex[i].w = md->vtex[i].h = 1;
++            md->vtex[i].off = 0;
++            md->vsamp[i] = s->st[5][(vsamp_base + pg->vsb.tex_samp[i]) * 3];
++            md->vunnorm[i] = pg->vsb.tex_unnorm[i];
++            for (int k = 0; k < 4; k++) {
++                md->vtsw[i][k] = k;
++            }
++            md->vtdim[i][0] = ((w[0] >> 18) & 0x3fff) + 1;
++            md->vtdim[i][1] = (w[1] & 0x3fff) + 1;
++            md->vtdim[i][2] = ((w[1] >> 14) & 0x1fff) + 1;
++            md->vtdim[i][3] = 0x80000000u | (w[0] & 7);
++            if ((w[7] >> 30) == 3) {
++                /* a buffer resource (SQ_VTX_CONSTANT: WORD1 SIZE = bytes - 1, WORD2 [18:8] STRIDE): GET_BUFFER_RESINFO
++                 * answers the element count, vtdim.x: (SIZE + 1) / STRIDE */
++                uint32_t stride = (w[2] >> 8) & 0x7ff;
++                md->vtdim[i][0] = stride ? (w[1] + 1) / stride : 0;
++                md->vtdim[i][1] = md->vtdim[i][2] = 0;
++                md->vtdim[i][3] = 0;
++            }
++            continue;
++        }
++        /* a slot only LD reads (texelFetch; EgxBind.tex_sm clear) binds 1D / 2D / 1D_ARRAY / 2D_ARRAY resources of
++         * any number format as a typed Metal texture (md->vkind — MGL's way: every stage's textures are typed
++         * Metal textures); a sampled slot stays 2D / 1D float (the texture2d<float> of the vertex sampling code) */
++        bool ldonly = ((pg->vsb.tex_rd & ~pg->vsb.tex_sm) >> i) & 1;
++        uint32_t vdim = w[0] & 7;
++        if ((w[7] >> 30) != 2 || tf < 0 ||
++            (ldonly ? (vdim > 2 && vdim != 4 && vdim != 5) : (vdim > 1 || egm_is_int(tf)))) {
++            /* DIM 0 1D, 1 2D, 4 1D_ARRAY, 5 2D_ARRAY */
++            snprintf(why, sizeof(why), "vertex texture res %d: words %08x %08x %08x %08x %08x %08x %08x %08x", res,
++                     w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
++            eg_refuse(s, why);
++            return false;
++        }
++        int64_t to = eg_vram_off(s, (uint64_t)w[2] << 8);
++        md->vtex[i].fmt = tf;
++        md->vtex[i].pitch = (((w[0] >> 6) & 0xfff) + 1) * 8 * tb;
++        md->vtex[i].w = ((w[0] >> 18) & 0x3fff) + 1;
++        md->vtex[i].h = (w[1] & 0x3fff) + 1;
++        /* the vertex texture's mip chain, the same resource words the PS texture path binds (WORD3
++         * MIP_ADDRESS, WORD5 [3:0] LAST_LEVEL, WORD4 [31:28] BASE_LEVEL): a VS SAMPLE_L reads base + its
++         * operand even when the sampler's MIP_FILTER is 0 (no sampler gate here — glean glsl1 "2D Texture
++         * lookup with explicit lod (Vertex shader)" level 2 expected, level 0 observed while bound
++         * single-level), so the levels must exist.  A VS sample without an explicit level stays level 0
++         * (the chain's level 0 is the resource's level 0, which the old single-level bind already gave). */
++        if (qatomic_read(&s->mips) && (w[4] >> 28) <= (w[5] & 0xf) && (w[5] & 0xf) && (w[5] & 0xf) <= 14) {
++            int64_t mo = eg_vram_off(s, (uint64_t)w[3] << 8);
++            if (mo >= 0 && mo != to) {
++                md->vtex[i].nlev = (w[5] & 0xf) + 1;
++                md->vtex[i].mip_off = mo;
++                md->vtex[i].lw = md->vtex[i].w;
++                md->vtex[i].lh = md->vtex[i].h;
++                md->vtex[i].mip_fresh = eg_mip_fresh(s, &md->vtex[i], tb);
++                eg_cap_mem(s, "TEXR", (uint64_t)w[3] << 8,
++                           egm_mip_bytes(md->vtex[i].lw, md->vtex[i].lh, md->vtex[i].nlev, tb), false);
++                eg_grade_in(s, 'm', (uint64_t)w[3] << 8,
++                            egm_mip_bytes(md->vtex[i].lw, md->vtex[i].lh, md->vtex[i].nlev, tb));
++            }
++        }
++        md->vkind[i] = 0;
++        md->vtex[i].lin = ldonly && (w[1] >> 28) == 1;
++        if (ldonly) {
++            md->vkind[i] = (egm_is_int(tf) ? 1 : 0) | (vdim == 4 ? 2 : vdim == 5 ? 4 : vdim == 0 ? 8 : vdim == 2 ? 16 : 0);
++            if (vdim >= 4 || vdim == 2) {
++                /* the layers one under the other, pad8(height) rows apart (the PS array path's measured layout);
++                 * TEX_DEPTH + 1 layers; the levels in the array chain (egm_arr_mip_bytes, slice_mip_view) */
++                uint32_t layers = ((w[1] >> 14) & 0x1fff) + 1;     /* (a 3D texture's depth: its slices) */
++                md->vtex[i].tarr = layers;
++                md->vtex[i].lw = md->vtex[i].w;
++                md->vtex[i].lh = md->vtex[i].h;
++                md->vtex[i].h = layers * eg_cube_rows(s, w, md->vtex[i].h);
++                md->vtex[i].mip_fresh = 0;
++                if (!md->vtex[i].nlev) {
++                    md->vtex[i].nlev = 1;
++                }
++            }
++        }
++        size_t len = (size_t)md->vtex[i].pitch * md->vtex[i].h;
++        if (to >= 0 && (uint64_t)to + len <= (uint64_t)s->vram_mb * MiB) {
++            md->vtex[i].off = to;
++        } else if (to < 0 && len <= 64 * MiB &&
++                   eg_mem_rw(s, (uint64_t)w[2] << 8, (vtexbuf[i] = g_malloc(len)), len, false)) {
++            md->vtex[i].host = vtexbuf[i];
++        } else {
++            snprintf(why, sizeof(why), "vertex texture res %d at %010" PRIx64 " not readable (%zu bytes)", res,
++                     (uint64_t)w[2] << 8, len);
++            eg_refuse(s, why);
++            return false;
++        }
++        md->vsamp[i] = s->st[5][(vsamp_base + pg->vsb.tex_samp[i]) * 3];
++        md->vunnorm[i] = pg->vsb.tex_unnorm[i];
++        /* WORD4 FORCE_DEGAMMA on a vertex texture (the sampler decodes in both stages; eg_tex_extras) */
++        if (((w[4] >> 11) & 1) && tf == EGM_RGBA8) {
++            md->vtex[i].srgb = 1;
++        }
++        for (int k = 0; k < 4; k++) {
++            md->vtsw[i][k] = (w[4] >> (16 + 3 * k)) & 7;
++        }
++        md->vtdim[i][0] = md->vtdim[i][2] = md->vtex[i].w;
++        md->vtdim[i][1] = md->vtdim[i][3] = md->vtex[i].h;
++        char note[200];
++        snprintf(note, sizeof(note), "vertex texture res %d: words %08x %08x %08x %08x %08x %08x %08x %08x sampler %08x",
++                 res, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], md->vsamp[i]);
++        eg_note(s, note);
++    }
++    return true;
++}
++
+ /* transform feedback (the VS's CF MEM_STREAM writes): one record per guest vertex of the draw, appended at
+  * each streamout buffer's write offset.  VGT_STRMOUT_BUFFER_n {SIZE, VTX_STRIDE, BASE, OFFSET} at 0x28ad0 +
+  * 16n / 0x28ad4 + 16n / 0x28ad8 + 16n (256-byte units) / 0x28adc + 16n (dwords; SIZE and VTX_STRIDE in
+@@ -4632,11 +4775,6 @@ static void eg_so_exec(AtiEgStub *s, EgProg *pg, uint32_t count, uint64_t ixa, u
+     if ((CTX(0x28a40) & 3) == 3) {
+         return;     /* a geometry-shader draw: its records come from the GS's output, eg_so_exec_gs */
+     }
+-    if (pg->vsb.ntex) {
+-        snprintf(why, sizeof(why), "streamout from a vertex shader with %d textures", pg->vsb.ntex);
+-        eg_refuse(s, why);
+-        return;
+-    }
+     for (int i = 0; i < pg->vsb.nso; i++) {
+         wmask |= 1u << pg->vsb.so[i].buf;
+     }
+@@ -4683,6 +4821,10 @@ static void eg_so_exec(AtiEgStub *s, EgProg *pg, uint32_t count, uint64_t ixa, u
+         vb = eg_gather_bufs(s, 992, &pg->vsb, &md.va, &md.vb_len, &md.vb_vram, &md.vb_buf, NULL);
+         md.vb = vb;
+     }
++    __attribute__((cleanup(eg_vtexbuf_free))) uint8_t *vtexbuf[EGX_MAX_TEX] = { NULL };
++    if (!eg_vtex_setup(s, pg, &md, vtexbuf)) {
++        return;
++    }
+ 
+     if (!prim[1]) {
+         md.va.prim[0] = prim[0];
+@@ -7307,131 +7449,8 @@ have_programs:
+         eg_border_invert(md.tx[2 * i], md.tsw[i]);
+     }
+ 
+-    /* vertex-shader textures: VS resource n is resource 176 + n, VS sampler n is sampler 18 + n (Mesa
+-     * EG_FETCH_CONSTANTS_OFFSET_VS, evergreen_emit_vs_sampler_states; glmark terrain samples VS res 5 and 3) */
+-    md.nvtex = pg->vsb.ntex;
+-    /* (a geometry-shader draw: these slots carry the ES's textures, the VS's resources and samplers, then the GS's —
+-     * resource 336 + n, sampler 36 + n, Mesa's per-stage offsets; the copy shader in the VS slot samples nothing;
+-     * EgxBind.tex_es, tex_fetch) */
+-    for (int i = 0; i < pg->vsb.ntex; i++) {
+-        const bool gst = md.gs && !((pg->vsb.tex_es >> i) & 1);
+-        const int vres_base = gst ? 336 : 176, vsamp_base = gst ? 36 : 18;
+-        int res = vres_base + pg->vsb.tex_res[i];
+-        const uint32_t *w = &s->st[4][res * 8];
+-        uint32_t tb;
+-        int tf = eg_tex_fmt(w[7] & 0x3f, w[4], &tb);
+-        if (!((pg->vsb.tex_rd >> i) & 1)) {
+-            /* a slot only GET_TEXTURE_RESINFO reads (textureSize; EgxBind.tex_rd): no texel is fetched, so any
+-             * dimension / format binds — the slot holds a 1x1 RGBA8 view of VRAM 0 and vtdim carries the
+-             * resource's own size (WORD0 TEX_WIDTH [31:18], WORD1 TEX_HEIGHT [13:0], TEX_DEPTH [26:14] — the layer
+-             * count of an array) with 0x80000000 | DIM, which the translated RESINFO answers from */
+-            memset(&md.vtex[i], 0, sizeof(md.vtex[i]));
+-            md.vtex[i].fmt = EGM_RGBA8;
+-            md.vtex[i].pitch = 256;
+-            md.vtex[i].w = md.vtex[i].h = 1;
+-            md.vtex[i].off = 0;
+-            md.vsamp[i] = s->st[5][(vsamp_base + pg->vsb.tex_samp[i]) * 3];
+-            md.vunnorm[i] = pg->vsb.tex_unnorm[i];
+-            for (int k = 0; k < 4; k++) {
+-                md.vtsw[i][k] = k;
+-            }
+-            md.vtdim[i][0] = ((w[0] >> 18) & 0x3fff) + 1;
+-            md.vtdim[i][1] = (w[1] & 0x3fff) + 1;
+-            md.vtdim[i][2] = ((w[1] >> 14) & 0x1fff) + 1;
+-            md.vtdim[i][3] = 0x80000000u | (w[0] & 7);
+-            if ((w[7] >> 30) == 3) {
+-                /* a buffer resource (SQ_VTX_CONSTANT: WORD1 SIZE = bytes - 1, WORD2 [18:8] STRIDE): GET_BUFFER_RESINFO
+-                 * answers the element count, vtdim.x: (SIZE + 1) / STRIDE */
+-                uint32_t stride = (w[2] >> 8) & 0x7ff;
+-                md.vtdim[i][0] = stride ? (w[1] + 1) / stride : 0;
+-                md.vtdim[i][1] = md.vtdim[i][2] = 0;
+-                md.vtdim[i][3] = 0;
+-            }
+-            continue;
+-        }
+-        /* a slot only LD reads (texelFetch; EgxBind.tex_sm clear) binds 1D / 2D / 1D_ARRAY / 2D_ARRAY resources of
+-         * any number format as a typed Metal texture (md.vkind — MGL's way: every stage's textures are typed
+-         * Metal textures); a sampled slot stays 2D / 1D float (the texture2d<float> of the vertex sampling code) */
+-        bool ldonly = ((pg->vsb.tex_rd & ~pg->vsb.tex_sm) >> i) & 1;
+-        uint32_t vdim = w[0] & 7;
+-        if ((w[7] >> 30) != 2 || tf < 0 ||
+-            (ldonly ? (vdim > 2 && vdim != 4 && vdim != 5) : (vdim > 1 || egm_is_int(tf)))) {
+-            /* DIM 0 1D, 1 2D, 4 1D_ARRAY, 5 2D_ARRAY */
+-            snprintf(why, sizeof(why), "vertex texture res %d: words %08x %08x %08x %08x %08x %08x %08x %08x", res,
+-                     w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+-            eg_refuse(s, why);
+-            goto out;
+-        }
+-        int64_t to = eg_vram_off(s, (uint64_t)w[2] << 8);
+-        md.vtex[i].fmt = tf;
+-        md.vtex[i].pitch = (((w[0] >> 6) & 0xfff) + 1) * 8 * tb;
+-        md.vtex[i].w = ((w[0] >> 18) & 0x3fff) + 1;
+-        md.vtex[i].h = (w[1] & 0x3fff) + 1;
+-        /* the vertex texture's mip chain, the same resource words the PS texture path binds (WORD3
+-         * MIP_ADDRESS, WORD5 [3:0] LAST_LEVEL, WORD4 [31:28] BASE_LEVEL): a VS SAMPLE_L reads base + its
+-         * operand even when the sampler's MIP_FILTER is 0 (no sampler gate here — glean glsl1 "2D Texture
+-         * lookup with explicit lod (Vertex shader)" level 2 expected, level 0 observed while bound
+-         * single-level), so the levels must exist.  A VS sample without an explicit level stays level 0
+-         * (the chain's level 0 is the resource's level 0, which the old single-level bind already gave). */
+-        if (qatomic_read(&s->mips) && (w[4] >> 28) <= (w[5] & 0xf) && (w[5] & 0xf) && (w[5] & 0xf) <= 14) {
+-            int64_t mo = eg_vram_off(s, (uint64_t)w[3] << 8);
+-            if (mo >= 0 && mo != to) {
+-                md.vtex[i].nlev = (w[5] & 0xf) + 1;
+-                md.vtex[i].mip_off = mo;
+-                md.vtex[i].lw = md.vtex[i].w;
+-                md.vtex[i].lh = md.vtex[i].h;
+-                md.vtex[i].mip_fresh = eg_mip_fresh(s, &md.vtex[i], tb);
+-                eg_cap_mem(s, "TEXR", (uint64_t)w[3] << 8,
+-                           egm_mip_bytes(md.vtex[i].lw, md.vtex[i].lh, md.vtex[i].nlev, tb), false);
+-                eg_grade_in(s, 'm', (uint64_t)w[3] << 8,
+-                            egm_mip_bytes(md.vtex[i].lw, md.vtex[i].lh, md.vtex[i].nlev, tb));
+-            }
+-        }
+-        md.vkind[i] = 0;
+-        md.vtex[i].lin = ldonly && (w[1] >> 28) == 1;
+-        if (ldonly) {
+-            md.vkind[i] = (egm_is_int(tf) ? 1 : 0) | (vdim == 4 ? 2 : vdim == 5 ? 4 : vdim == 0 ? 8 : vdim == 2 ? 16 : 0);
+-            if (vdim >= 4 || vdim == 2) {
+-                /* the layers one under the other, pad8(height) rows apart (the PS array path's measured layout);
+-                 * TEX_DEPTH + 1 layers; the levels in the array chain (egm_arr_mip_bytes, slice_mip_view) */
+-                uint32_t layers = ((w[1] >> 14) & 0x1fff) + 1;     /* (a 3D texture's depth: its slices) */
+-                md.vtex[i].tarr = layers;
+-                md.vtex[i].lw = md.vtex[i].w;
+-                md.vtex[i].lh = md.vtex[i].h;
+-                md.vtex[i].h = layers * eg_cube_rows(s, w, md.vtex[i].h);
+-                md.vtex[i].mip_fresh = 0;
+-                if (!md.vtex[i].nlev) {
+-                    md.vtex[i].nlev = 1;
+-                }
+-            }
+-        }
+-        size_t len = (size_t)md.vtex[i].pitch * md.vtex[i].h;
+-        if (to >= 0 && (uint64_t)to + len <= (uint64_t)s->vram_mb * MiB) {
+-            md.vtex[i].off = to;
+-        } else if (to < 0 && len <= 64 * MiB &&
+-                   eg_mem_rw(s, (uint64_t)w[2] << 8, (vtexbuf[i] = g_malloc(len)), len, false)) {
+-            md.vtex[i].host = vtexbuf[i];
+-        } else {
+-            snprintf(why, sizeof(why), "vertex texture res %d at %010" PRIx64 " not readable (%zu bytes)", res,
+-                     (uint64_t)w[2] << 8, len);
+-            eg_refuse(s, why);
+-            goto out;
+-        }
+-        md.vsamp[i] = s->st[5][(vsamp_base + pg->vsb.tex_samp[i]) * 3];
+-        md.vunnorm[i] = pg->vsb.tex_unnorm[i];
+-        /* WORD4 FORCE_DEGAMMA on a vertex texture (the sampler decodes in both stages; eg_tex_extras) */
+-        if (((w[4] >> 11) & 1) && tf == EGM_RGBA8) {
+-            md.vtex[i].srgb = 1;
+-        }
+-        for (int k = 0; k < 4; k++) {
+-            md.vtsw[i][k] = (w[4] >> (16 + 3 * k)) & 7;
+-        }
+-        md.vtdim[i][0] = md.vtdim[i][2] = md.vtex[i].w;
+-        md.vtdim[i][1] = md.vtdim[i][3] = md.vtex[i].h;
+-        char note[200];
+-        snprintf(note, sizeof(note), "vertex texture res %d: words %08x %08x %08x %08x %08x %08x %08x %08x sampler %08x",
+-                 res, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], md.vsamp[i]);
+-        eg_note(s, note);
++    if (!eg_vtex_setup(s, pg, &md, vtexbuf)) {
++        goto out;
+     }
+ 
+     uint64_t us = 0;
+-- 
+2.54.0
+

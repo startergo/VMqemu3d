@@ -211,3 +211,5 @@
 0114-qemu-evergreen-texel-offsets-es-textures.patch
 # 0115 2026-12-22: QEMU d75600c97: signed-normalised textures and colour targets (sampled as unsigned / refused), 3D textures in every pixel slot — applies after 0114
 0115-qemu-evergreen-snorm-3d-slots.patch
+# 0116 2026-12-22: QEMU 40475ed72: transform feedback from programs whose vertex or geometry stage samples textures (refused before) — applies after 0115
+0116-qemu-evergreen-streamout-textures.patch
