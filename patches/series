@@ -205,3 +205,5 @@
 0111-qemu-evergreen-refused-dumps-gated.patch
 # 0112 2026-12-22: QEMU f3dbf9049: ALU_EXTENDED, kcache sets 2 and 3 (shaders reading 3 or more constant buffers in a clause were refused) — applies after 0111
 0112-qemu-evergreen-alu-extended.patch
+# 0113 2026-12-22: QEMU 8a9c87c88: geometry draws use the program cache (they hashed 1.25 MiB of program memory a draw, and were translated again whenever unrelated memory changed) — applies after 0112
+0113-qemu-evergreen-gs-program-cache.patch

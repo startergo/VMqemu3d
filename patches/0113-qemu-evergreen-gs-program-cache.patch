@@ -1,0 +1,159 @@
+From 8a9c87c882f9c56a8ed1d2594562c3ec58eadad6 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:05:10 +0100
+Subject: [PATCH] ati-evergreen: geometry draws use the program cache
+
+A geometry-shader draw read and hashed the five 256 KiB program windows
+every time: 1.4 ms a draw, 88 % of the CP thread in 3DMark Vantage. The key
+also took in whatever follows the programs in memory, so the same programs
+were translated again and again (4318 keys from 367 VS / PS pairs).
+
+Keep an entry for these draws too, matched by the ES / GS addresses, the
+GS's loop constants and the bytes the translation read. Report those byte
+counts for a refused program as well, so that a refusal is cached.
+
+48 geometry programs made and deleted in turn: every pixel exact; 0.05 ms a
+draw.
+---
+ hw/display/ati-evergreen-shader.c |  8 ++++--
+ hw/display/ati-evergreen-stub.c   | 46 +++++++++++++++++++++----------
+ 2 files changed, 36 insertions(+), 18 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index b07c7f5df..895d5591f 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -2458,15 +2458,17 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+                 scr_wrap(&gbody, c.scr);    /* the HS declares its scratch array ahead of the segments (eghs) */
+             }
+         }
++        /* the bytes read, for a refused draw too: the host's program cache compares them */
++        vsb->es_used = esb.used;
++        vsb->gs_used = gsb.used;
++        vsb->fs_used = fsb.used;
+         if (c.err) {
+             free(ebody.s);
+             free(gbody.s);
+             return NULL;
+         }
+-        vsb->es_used = esb.used;
+         e_nkc = esb.nkc;
+         memcpy(e_kc_bank, esb.kc_bank, sizeof(e_kc_bank));
+-        vsb->gs_used = gsb.used;
+         vsb->gs_nkc = gsb.nkc;
+         memcpy(vsb->gs_kc_bank, gsb.kc_bank, sizeof(gsb.kc_bank));
+         g_ntex = gsb.ntex;
+@@ -2521,12 +2523,12 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     if (!c.err && c.npos != 1) {
+         fail(&c, "vertex shader exports %d positions", c.npos);
+     }
++    vsb->fs_used = fsb.used;
+     if (c.err) {
+         free(vbody.s);
+         return NULL;
+     }
+     vsb->nvb = fsb.nvb;
+-    vsb->fs_used = fsb.used;
+     memcpy(vsb->vb_id, fsb.vb_id, sizeof(fsb.vb_id));
+     memcpy(vsb->vb_ix, fsb.vb_ix, sizeof(fsb.vb_ix));
+     memcpy(vsb->vb_end, fsb.vb_end, sizeof(fsb.vb_end));
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 4a6b4c725..8620f7f33 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -1751,9 +1751,10 @@ typedef struct EgProgAt {
+     uint32_t flat_in;               /* and per PS input (EgxBind.flat_in) */
+     uint32_t wind;                  /* and its polygon-mode winding-gate variant (EgxBIND.wind) */
+     uint32_t dual;                  /* and its dual-source variant (EgxBind.dual) */
+-    uint32_t n[5];                  /* bytes the translation read: VS, FS, PS, and for a tessellation draw LS, HS */
++    uint32_t n[5];                  /* bytes the translation read: VS, FS, PS, and LS, HS (tessellation) or ES, GS */
+     uint8_t *b[5];
+-    uint64_t esa, gsa;              /* a tessellation draw's LS / HS programs (0: not a tessellation entry) */
++    uint64_t esa, gsa;              /* a tessellation draw's LS / HS or a geometry draw's ES / GS programs, else 0 */
++    uint32_t glh;                   /* a geometry draw: hash of the GS's loop constants, bit 0 set; else 0 */
+     uint32_t tfp;                   /* and its VGT_TF_PARAM */
+     EgProg *pg;
+     uint64_t used;                  /* last hit or fill (eg_pat_tick): the way a miss replaces is the oldest */
+@@ -5192,28 +5193,42 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+      * hashes 64 KB at each program address, which takes in whatever follows the programs (GpuTest TessMark:
+      * a new key, a new translation, on every draw) */
+     uint64_t tesa = tsd ? (uint64_t)CTX(0x288d0) << 8 : 0, tgsa = tsd ? (uint64_t)CTX(0x288b8) << 8 : 0;
++    /* and a geometry draw's entry the ES / GS bytes and the GS's loop constants (SQ_LOOP_CONST dwords 64..95):
++     * without an entry every such draw read and hashed the five windows (3DMark Vantage: 88 % of the CP thread) */
++    uint32_t glh = 0;
++    if (gsd) {
++        uint32_t lc[32];
++        tesa = (uint64_t)CTX(0x2888c) << 8;
++        tgsa = (uint64_t)CTX(0x28874) << 8;
++        for (int i = 0; i < 32; i++) {
++            lc[i] = s->st[3][64 + i];
++        }
++        glh = (uint32_t)eg_fnv((const uint8_t *)lc, sizeof(lc), 0x9e3779b9u) | 1;
++    }
++    bool pat_way;
+     {   /* the way that matches every variant field, else an empty way, else the least recently used */
+         EgProgAt *set = pa, *hit = NULL, *vic = NULL;
+         for (int k = 0; k < EG_PAT_WAYS && !hit; k++) {
+             EgProgAt *e = &set[k];
+             if (e->pg && e->rop == (uint32_t)md.rop && e->lch == lch && e->flat == flat && e->flat_in == flat_in &&
+                 e->wind == pwind && e->dual == pdual && e->vsa == vsa && e->psa == psa && e->fsa == fsa &&
+-                e->esa == tesa && e->gsa == tgsa && (!tsd || e->tfp == md.tfp)) {
++                e->esa == tesa && e->gsa == tgsa && e->glh == glh && (!tsd || e->tfp == md.tfp)) {
+                 hit = e;
+             } else if (!vic || (vic->pg && (!e->pg || e->used < vic->used))) {
+                 vic = e;
+             }
+         }
+         pa = hit ? hit : vic;
+-        if (gsd) {
+-            eg_pat_miss_gsd++;
+-        } else if (!hit) {
+-            eg_pat_miss_new++;
++        pat_way = hit != NULL;
++        if (!hit) {
++            if (gsd) {
++                eg_pat_miss_gsd++;
++            } else {
++                eg_pat_miss_new++;
++            }
+         }
+     }
+-    if (!gsd && pa->pg && pa->rop == (uint32_t)md.rop && pa->lch == lch && pa->flat == flat && pa->flat_in == flat_in && pa->wind == pwind && pa->dual == pdual &&
+-        pa->vsa == vsa && pa->psa == psa && pa->fsa == fsa && pa->esa == tesa && pa->gsa == tgsa &&
+-        (!tsd || pa->tfp == md.tfp)) {
++    if (pat_way) {
+         const uint64_t at[5] = { vsa, fsa, psa, tesa, tgsa };
+         uint8_t *cur[5] = { vs, fs, ps, es, gs };
+         bool same = true;
+@@ -5331,15 +5346,15 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+             }
+         }
+     }
+-    if (!gsd && (!tsd || (pg->vsb.es_used && pg->vsb.gs_used))) {
++    if (!(gsd || tsd) || pg->vsb.es_used) {
+         /* remember what the translation read at these addresses (a refused one too: same bytes, same refusal);
+-         * a geometry-shader draw is not remembered: the entry has no ES / GS bytes to compare; a tessellation
+-         * draw is, with its LS / HS bytes (when the translation got far enough to count them) */
++         * a tessellation or geometry draw with its LS / HS or ES / GS bytes; a stage the translation never got to
++         * has a count of 0: the refusal came from the bytes of the stages before it */
+         const uint32_t n[5] = { MIN(pg->vsb.used, (uint32_t)sizeof(vs)),
+                                 fsa ? MIN(pg->vsb.fs_used, (uint32_t)sizeof(fs)) : 0,
+                                 MIN(pg->psb.used, (uint32_t)sizeof(ps)),
+-                                tsd ? MIN(pg->vsb.es_used, (uint32_t)sizeof(es)) : 0,
+-                                tsd ? MIN(pg->vsb.gs_used, (uint32_t)sizeof(gs)) : 0 };
++                                gsd || tsd ? MIN(pg->vsb.es_used, (uint32_t)sizeof(es)) : 0,
++                                gsd || tsd ? MIN(pg->vsb.gs_used, (uint32_t)sizeof(gs)) : 0 };
+         const uint8_t *src[5] = { vs, fs, ps, es, gs };
+         for (int k = 0; k < 5; k++) {
+             g_free(pa->b[k]);
+@@ -5351,6 +5366,7 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         pa->fsa = fsa;
+         pa->esa = tesa;
+         pa->gsa = tgsa;
++        pa->glh = glh;
+         pa->tfp = tsd ? md.tfp : 0;
+         pa->rop = md.rop;
+         pa->lch = lch;
+-- 
+2.54.0
+
