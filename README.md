@@ -111,7 +111,10 @@ patchers and OpenCore Legacy Patcher do on real Mac Pros. That is not done yet.
    Login is on, so the `ssh` command VMqemu3d shows (a port on 127.0.0.1 forwarded to the machine) works. On OS X
    10.9 and later it also installs *Wine Mavericks* in Applications
    ([Wine 11.23 built for 10.9](https://github.com/startergo/wine-mavericks), with a double-click front end for Windows
-   programs and bottles), and lets the video decode framework consider the HD 5870 (AppleGVA `allowSingleGPU`).
+   programs and bottles), and lets the video decode framework consider the HD 5870 (AppleGVA `allowSingleGPU`). On
+   10.9 it also decodes H.264 on the Mac: VMqemu3d's decoder plugin takes the place of Apple's AMD one (kept beside
+   it) and hands each frame to the Mac's VideoToolbox, so QuickTime Player and other VideoDecodeAcceleration /
+   VideoToolbox users get hardware-speed decoding.
 4. **Shut down** with the window's close button or *Shut Down…*: Mac OS X shows its shut-down dialog, as Apple menu >
    Shut Down does. Before anyone has logged in, Mac OS X sleeps instead and VMqemu3d ends the machine then. *Force
    Stop* is there when Mac OS X does not answer.

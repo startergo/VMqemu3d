@@ -20,11 +20,16 @@ WINE_COMMIT=1313a965b85a4c3d6d8dfad4c53072c027227d22   # the commit r14 was buil
 WINE_TARBALL=${WINE_TARBALL:-build/cache/$WINE_TAG/$WINE_ASSET}
 NO_WINE=${NO_WINE:-0}
 PT_AGENT=${PT_AGENT:-product/tools/pt-agent}
+# VMQ3D_AVD: guest/vda/vmq3d-avd.c built for 10.9 x86_64; product/tools/vmq3d-avd is that build, committed like the
+# agent (in a 10.9 guest: clang -bundle -arch x86_64 -O2 -o vmq3d-avd guest/vda/vmq3d-avd.c -framework IOSurface
+# -framework CoreFoundation, with guest/agent/pt-agent-abi.h beside it as ../agent/)
+VMQ3D_AVD=${VMQ3D_AVD:-product/tools/vmq3d-avd}
 [ -x "$PT_AGENT" ] || { echo "build-tools: no guest agent at $PT_AGENT"; exit 1; }
 file "$PT_AGENT" | grep -q "x86_64" || { echo "build-tools: $PT_AGENT is not an x86_64 Mach-O"; exit 1; }
 T=$(mktemp -d)
 mkdir -p "$T/VMqemu3d Tools"
 cp "$PT_AGENT" "$T/VMqemu3d Tools/pt-agent"
+[ -f "$VMQ3D_AVD" ] && file "$VMQ3D_AVD" | grep -q "bundle x86_64" && cp "$VMQ3D_AVD" "$T/VMqemu3d Tools/vmq3d-avd"
 cp "product/tools/Install VMqemu3d Tools.command" "product/tools/Uninstall VMqemu3d Tools.command" "$T/VMqemu3d Tools/"
 chmod 755 "$T/VMqemu3d Tools/"*.command "$T/VMqemu3d Tools/pt-agent"
 
@@ -74,6 +79,8 @@ After that:
 - On the Mac, Machine > Get File from Guest copies a file from here.
 - SSH from the Mac works: VMqemu3d shows the command for this machine.
 - The video decode framework is allowed to use the HD 5870 (AppleGVA allowSingleGPU).
+- On OS X 10.9: H.264 is decoded on the Mac (QuickTime Player and other video players); the uninstaller puts
+  Apple's decoder plugin back.
 - On OS X 10.9 and later: "Wine Mavericks" in Applications runs Windows programs (see the Wine Mavericks folder).
 
 To remove them, double-click "Uninstall VMqemu3d Tools.command".

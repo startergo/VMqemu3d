@@ -31,13 +31,17 @@
 !/scripts/bundle-engine.py
 !/scripts/build-tools.sh
 
-# guest: the source of the Tools agent (product/tools/pt-agent is its 10.6 build)
+# guest: the source of the Tools agent (product/tools/pt-agent is its 10.6 build) and of the decoder plugin
 /guest/*
 !/guest/agent/
 /guest/agent/*
 !/guest/agent/pt-agent.m
 !/guest/agent/pt-agent-abi.h
 !/guest/agent/ptlog.h
+# guest/vda: the source of the H.264 decoder plugin (product/tools/vmq3d-avd is its 10.9 build)
+!/guest/vda/
+/guest/vda/*
+!/guest/vda/vmq3d-avd.c
 
 # product: the app, the Tools disk's files, the icon and the README's screenshots
 /product/assets/make-icon.swift
