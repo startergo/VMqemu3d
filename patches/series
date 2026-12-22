@@ -195,3 +195,5 @@
 0106-qemu-evergreen-polygon-mode-index.patch
 # 0107 2026-12-20: QEMU bdc4bbc0b: depth clears Metal cannot make (size, sample count) skipped with a note (AquaMark3 SIGABRT in MTLTextureDescriptor validation) — applies after 0106
 0107-qemu-evergreen-depth-clear-guard.patch
+# 0108 2026-12-22: QEMU dfd77750b: 16 texture slots in the vertex / GS / HS stages (EGX_MAX_VTEX 8 -> 16, vertex slot kinds 12-15 in the library key) — applies after 0107
+0108-qemu-evergreen-16-vertex-textures.patch

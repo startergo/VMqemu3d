@@ -1,0 +1,83 @@
+From dfd77750bb419bc94a8de070ee2865db9206ff06 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 06:51:55 +0100
+Subject: [PATCH] ati-evergreen: 16 texture slots in the vertex, GS and HS
+ stages
+
+Apple's HD 5870 GL driver (ATI-1.24.39) advertises 16 texture image
+units in every stage, but the translator refused a vertex, geometry or
+tessellation program past 8 ("more than 8 texture/sampler pairs"), so
+such draws produced nothing.  EGX_MAX_VTEX is now 16, within Metal's
+16 samplers a stage.
+
+The library key carried the vertex slots' kinds in 5 bits a slot for
+12 slots (vkk).  Slots 12-15 now go in vkk2, held in lkb[0] bits 32-51
+and appended to the key string as "/v<hex>" only when non-zero, so the
+keys (and disk-cache names) of programs with up to 12 vertex slots are
+unchanged.
+
+A GLSL 1.20 vertex shader reading 16 1x1 textures of distinct colours
+drew 0 of 16 cells before (program refused) and 16 of 16 after; with 8
+textures 8 of 8 on both.  The translator's shader corpus is unchanged.
+---
+ hw/display/ati-evergreen-metal.m  | 20 ++++++++++++++------
+ hw/display/ati-evergreen-shader.h |  3 ++-
+ 2 files changed, 16 insertions(+), 7 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 2746f7a99..c34880cf5 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -2603,9 +2603,14 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                 return -1;
+             }
+         }
+-        uint64_t vkk = 0;      /* the vertex / GS slots' kinds (EG_VTn), 5 bits a slot */
+-        for (int i = 0; i < d->nvtex && i < 12; i++) {
+-            vkk |= (uint64_t)(d->vkind[i] & 31) << (5 * i);
++        uint64_t vkk = 0, vkk2 = 0;   /* the vertex / GS slots' kinds (EG_VTn), 5 bits a slot: 0-11 in vkk, 12-15
++                                       * in vkk2 (lkb[0] bits 32-51) */
++        for (int i = 0; i < d->nvtex; i++) {
++            if (i < 12) {
++                vkk |= (uint64_t)(d->vkind[i] & 31) << (5 * i);
++            } else {
++                vkk2 |= (uint64_t)(d->vkind[i] & 31) << (5 * (i - 12));
++            }
+         }
+         /* pixel texture slots whose flags (tx[2i+1].y: [11] sRGB decode, [2:0] / [5:3] / [8:6] wrap modes, 4+ the
+          * border-colour clamps) need neither step of egt_bc: compiled to the bare sample (EG_BCn) */
+@@ -2617,11 +2622,14 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                 nobc |= 1u << i;
+             }
+         }
+-        const uint64_t lkb[6] = { 2 | (uint64_t)rt_int << 4 | (uint64_t)nobc << 8, d->key, imask, volk, d->npmask, vkk };
+-        NSString *lk = kstr(lkb, ^{ return [NSString stringWithFormat:@"%llx/%llx/%llx/%x/%llx/bc%x/i%d", (unsigned long long)d->key,
++        const uint64_t lkb[6] = { 2 | (uint64_t)rt_int << 4 | (uint64_t)nobc << 8 | vkk2 << 32, d->key, imask, volk,
++                                  d->npmask, vkk };
++        NSString *lk = kstr(lkb, ^{ return [NSString stringWithFormat:@"%llx/%llx/%llx/%x/%llx/bc%x/i%d%@", (unsigned long long)d->key,
+                                                                     (unsigned long long)imask,
+                                                                        (unsigned long long)volk, d->npmask,
+-                                                                       (unsigned long long)vkk, nobc, rt_int]; });
++                                                                       (unsigned long long)vkk, nobc, rt_int,
++                                                                       vkk2 ? [NSString stringWithFormat:@"/v%llx",
++                                                                               (unsigned long long)vkk2] : @""]; });
+         id<MTLLibrary> lib = d->key ? [m->libs objectForKey:lk] : nil;
+         /* the function constants (eg_posaddr, eg_ffinfo in the translation), here for the disk key too */
+         uint32_t posaddr = d->pva.pos[0] ? (d->pva.pos[1] & 127u) : 128u;
+diff --git a/hw/display/ati-evergreen-shader.h b/hw/display/ati-evergreen-shader.h
+index 34d6f47d3..976644dfd 100644
+--- a/hw/display/ati-evergreen-shader.h
++++ b/hw/display/ati-evergreen-shader.h
+@@ -15,7 +15,8 @@
+ 
+ #define EGX_MAX_TEX     16    /* pixel-shader texture/sampler slots (Metal: 16 samplers a stage); Wine's D3D9
+                                 * terrain shaders in 3DMark06 sample 9 and 10 */
+-#define EGX_MAX_VTEX    8     /* vertex / GS / HS slots: the host keys their kinds in 5 bits x 12 (vkk) */
++#define EGX_MAX_VTEX    16    /* vertex / GS / HS slots, the 16 a stage the GL driver advertises (Metal: 16 samplers
++                               * a stage); the host keys their kinds in 5 bits a slot (vkk, lkb[0] bits 32+) */
+ #define EGX_MAX_KC      8
+ #define EGX_KC_SPAN_MAX 4352  /* constants per bank a VS / PS can reach: kcache ADDR [7:0] x 16 + mode 2's 32 = 4112,
+                                 * rounded up to the 256-constant step the host gathers in */
+-- 
+2.54.0
+
