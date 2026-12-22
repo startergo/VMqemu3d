@@ -49,10 +49,14 @@ echo "Turning on Remote Login (SSH)."
 sudo systemsetup -setremotelogin on >/dev/null 2>&1 || sudo launchctl load -w /System/Library/LaunchDaemons/ssh.plist 2>/dev/null || true
 
 # AppleGVA (VideoDecodeAcceleration) skips the GPU decoder when the Mac has a single AMD GPU, as this machine does,
-# unless allowSingleGPU is set. Machine-wide (any-user domain), so every account gets it.
+# unless allowSingleGPU is set. Machine-wide (any-user domain), so every account gets it. Sandboxed apps
+# (QuickTime Player) cannot read com.apple.AppleGVA's file in /Library/Preferences, but they do read the any-user
+# global domain, where AppleGVA's lookup falls back to, so the key goes there as well.
 echo "Letting the video decode framework use the HD 5870 (AppleGVA allowSingleGPU)."
 sudo defaults write /Library/Preferences/com.apple.AppleGVA allowSingleGPU -bool YES
 sudo chmod 644 /Library/Preferences/com.apple.AppleGVA.plist
+sudo defaults write /Library/Preferences/.GlobalPreferences allowSingleGPU -bool YES
+sudo chmod 644 /Library/Preferences/.GlobalPreferences.plist
 
 # Wine Mavericks.app (OS X 10.9 and later): built here, because osacompile has to run on the system that runs the
 # app, with the Wine release from this disk bundled inside it. It replaces only a copy these Tools installed (marker

@@ -7,6 +7,7 @@ launchctl unload "$PLIST" 2>/dev/null || true
 sudo rm -f "$PLIST"
 sudo rm -rf "/Library/Application Support/VMqemu3d Tools"
 sudo defaults delete /Library/Preferences/com.apple.AppleGVA allowSingleGPU 2>/dev/null || true
+sudo defaults delete /Library/Preferences/.GlobalPreferences allowSingleGPU 2>/dev/null || true
 # Wine Mavericks.app only if these Tools installed it; bottles and program apps in the home folder stay.
 APPW="/Applications/Wine Mavericks.app"
 if [ -f "$APPW/Contents/Resources/installed-by-vmqemu3d-tools" ]; then
