@@ -201,3 +201,5 @@
 0109-qemu-evergreen-kstr-caller-reference.patch
 # 0110 2026-12-22: QEMU 9fce8635e: pt-agent PTA_VDOPEN / PTA_VDFRAME / PTA_VDCLOSE, H.264 decoded on the host by VideoToolbox for the guest decoder plugin — applies after 0109
 0110-qemu-pt-agent-h264-decode.patch
+# 0111 2026-12-22: QEMU 172adea10: refused programs dumped only with a diag category on, 200 at most (every boot wrote them without a limit) — applies after 0110
+0111-qemu-evergreen-refused-dumps-gated.patch

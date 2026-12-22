@@ -1,0 +1,57 @@
+From 172adea103247c755b4284d9780e5cf63ba5d3ad Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:03:35 +0100
+Subject: [PATCH] ati-evergreen: dump refused programs only with diagnostics
+ on, 200 at most
+
+Every program the translator refused was written to
+<log>.refused-<key>-{vs,fs,ps,es,gs}.bin whenever log_path was set, and
+log_path defaults to ati-evergreen-stub.log, so every boot wrote them, into
+QEMU's working directory and without a limit.  A few refused shaders under
+many draw states make many programs: 3DMark Vantage runs left 184506 files,
+48 GB.
+
+They are now written only when a diag category is on, for the first 200
+refused programs of a boot.  prog-dump is unchanged.
+---
+ hw/display/ati-evergreen-stub.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index b9e414046..4a6b4c725 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -280,6 +280,7 @@ struct AtiEgStub {
+      * the scanout draw reads is written to <log>.scene<n>-<vs>-<ps>.raw (up to N) */
+     uint32_t scene_max, scenes, scene_wait;
+     uint64_t scene_vs, scene_ps;
++    uint32_t refused_dumps;     /* refused programs written to <log>.refused-<key>-* (EG_REFUSED_DUMPS at most) */
+     bool prog_dump;             /* prog-dump: every translated program combination to <log>.prog-<key>-* */
+     GHashTable *zbases;         /* DB_Z_READ/WRITE_BASE byte addresses seen (to spot depth read as a texture) */
+     GHashTable *zdirty;         /* DB_Z_WRITE_BASE -> DB_Z_INFO << 32 | DB_DEPTH_SIZE: depth written by a draw and
+@@ -468,6 +469,9 @@ static const char *const eg_diag_names[] = { "regs", "perf", "pm4", "exec", "tra
+ /* log= without diag=: what a log= boot wrote before the categories (2026-11-13) */
+ #define EGD_LOG_DEFAULT (EGD_REGS | EGD_PERF | EGD_PM4 | EGD_EXEC | EGD_TRACE | EGD_CAPTURE)
+ 
++/* refused programs dumped per boot: a guest can have tens of thousands (3DMark Vantage: 33913 programs, 48 GB) */
++#define EG_REFUSED_DUMPS 200
++
+ static inline bool eg_on(AtiEgStub *s, uint32_t cat)
+ {
+     return qatomic_load_acquire(&s->diag) & cat;
+@@ -5300,8 +5304,10 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+                     " SPI_PS_IN_CONTROL_0 %08x _1 %08x flat %04x -> %s%s\n", vsa, psa, fsa, key, CTX(0x286cc),
+                     CTX(0x286d0), flat, pg->msl ? "translated" : "refused: ", pg->msl ? "" : pg->why);
+         }
+-        if ((!pg->msl || s->prog_dump) && s->log_path) {
+-            /* the refused programs, for the translator test harness (tools/eg-shader/test/egxgen) */
++        /* the refused programs, for the translator test harness (tools/eg-shader/test/egxgen): only with a
++         * diagnostic category on (log_path has a default, so it says nothing), and EG_REFUSED_DUMPS at most */
++        if (s->log_path && (s->prog_dump ||
++                            (!pg->msl && eg_on(s, ~0u) && s->refused_dumps++ < EG_REFUSED_DUMPS))) {
+             static const char *nm[5] = { "vs", "fs", "ps", "es", "gs" };
+             const uint8_t *pp[5] = { vs, fsa ? fs : NULL, ps, gsd || tsd ? es : NULL, gsd || tsd ? gs : NULL };
+             for (int k = 0; k < 5; k++) {
+-- 
+2.54.0
+
