@@ -1,0 +1,145 @@
+From f3dbf90495c764b3a08de41b161dbfdc0b575412 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:21:14 +0100
+Subject: [PATCH] ati-evergreen: ALU_EXTENDED (kcache sets 2 and 3)
+
+A CF_ALU word locks two constant-cache windows; a clause that needs more is
+preceded by ALU_EXTENDED, which carries sets 2 and 3 in the bit positions
+the ALU word has for sets 0 and 1 (Mesa eg_sq.h, eg_asm.c), read through
+operand selects 256-287 and 288-319.  The translator refused it ("CF ALU
+instruction 12"), so every draw whose shader read three or more constant
+buffers in one clause produced nothing.
+
+The prefix is now kept for the clause that follows it.  Still refused: a
+bank index mode, a constant of a set the prefix did not lock, and a prefix
+not followed by an ALU clause.
+
+A GLSL 1.50 fragment shader reading 3 to 6 uniform buffers drew 0 of 256
+pixels before and 256 of 256 exact after.  In 3DMark Vantage it was 236 of
+238 refused programs; texel offsets remain.  The shader corpus is unchanged.
+---
+ hw/display/ati-evergreen-shader.c | 48 ++++++++++++++++++++++++++-----
+ 1 file changed, 41 insertions(+), 7 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 42586ec3c..b07c7f5df 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -87,6 +87,7 @@ typedef struct Ctx {
+                                      * GPR + 1 of SET_GRADIENTS_H / _V (r600d.h:3741-3742), 0 when not set */
+     int gsel[2][4];                 /* its four source selects */
+     int kc_span;                    /* constants per kc[] bank slot: 256, or the VS / PS prescan's (kc_span_of) */
++    int kx;                         /* the ALU clause has an ALU_EXTENDED prefix: 1, | 2 << k: kcache set 2 + k locked */
+ } Ctx;
+ 
+ static void fail(Ctx *c, const char *fmt, ...)
+@@ -206,7 +207,7 @@ static int kc_slot(Ctx *c, int bank)
+ 
+ /* float-valued source expression into out */
+ static void src_expr(Ctx *c, char *out, size_t n, int sel, int chan, int neg, int ab, int rel, const uint32_t *lit,
+-                     const int kb[2], const int ka[2])
++                     const int kb[4], const int ka[4])
+ {
+     char e[96];
+     if (rel && (sel >= 128 || c->idx != 0)) {
+@@ -222,6 +223,16 @@ static void src_expr(Ctx *c, char *out, size_t n, int sel, int chan, int neg, in
+     } else if (sel < 192) {
+         int bank = (sel - 128) / 32, k = kc_slot(c, kb[bank]);
+         snprintf(e, sizeof(e), "kc[%d].%c", k * c->kc_span + ka[bank] + (sel - 128) % 32, CH[chan]);
++    } else if (c->kx && sel >= 256 && sel < 320) {
++        /* kcache sets 2 / 3 of an ALU_EXTENDED clause (Mesa r600_asm.c:1090: selects 128, 160, 256, 288) */
++        int x = (sel - 256) / 32;
++        if (c->kx & (2 << x)) {
++            int k = kc_slot(c, kb[2 + x]);
++            snprintf(e, sizeof(e), "kc[%d].%c", k * c->kc_span + ka[2 + x] + (sel - 256) % 32, CH[chan]);
++        } else {
++            fail(c, "constant %d of the unlocked kcache set %d", sel, 2 + x);
++            snprintf(e, sizeof(e), "0.0f");
++        }
+     } else if (sel == 248) {
+         snprintf(e, sizeof(e), "0.0f");
+     } else if (sel == 249) {
+@@ -430,7 +441,7 @@ static void op_expr(Ctx *c, char *out, size_t n, const Op *op, const char *a, co
+ #undef E
+ }
+ 
+-static void alu_clause(Ctx *c, uint32_t addr, uint32_t count, const int kb[2], const int ka[2])
++static void alu_clause(Ctx *c, uint32_t addr, uint32_t count, const int kb[4], const int ka[4])
+ {
+     size_t p = (size_t)addr * 8, end = (size_t)(addr + count) * 8;
+     uint32_t g0[5], g1[5];
+@@ -1537,9 +1548,11 @@ static int kc_span_of(const uint8_t *p, size_t len)
+ 
+ static void program(Ctx *c, const uint8_t *fs, size_t fs_len, EgxBind *fsb)
+ {
++    int xb[2] = { 0 }, xa[2] = { 0 };   /* kcache sets 2 / 3 from the ALU_EXTENDED before a clause (c->kx) */
+     if (!c->kc_span) {
+         c->kc_span = 256;
+     }
++    c->kx = 0;
+     /* the walk bound follows the buffer the caller passed (the device's 64 KiB gather = 8192 CF slots; the
+      * unroll-explosion CF stream alone is ~2896 CFs).  A CF read past the end fails inside w32. */
+     for (uint32_t pc = 0; pc * 8 + 8 <= c->len && !c->err; pc++) {
+@@ -1547,12 +1560,12 @@ static void program(Ctx *c, const uint8_t *fs, size_t fs_len, EgxBind *fsb)
+         int eop = (w1 >> 21) & 1;
+         if ((w1 >> 29) & 1) {                                       /* CF_ALU */
+             int inst = (w1 >> 26) & 0xf;
+-            int kb[2] = { (w0 >> 22) & 0xf, (w0 >> 26) & 0xf }, km[2] = { (w0 >> 30) & 3, w1 & 3 };
+-            int ka[2] = { ((w1 >> 2) & 0xff) * 16, ((w1 >> 10) & 0xff) * 16 };
++            int kb[4] = { (w0 >> 22) & 0xf, (w0 >> 26) & 0xf, xb[0], xb[1] }, km[2] = { (w0 >> 30) & 3, w1 & 3 };
++            int ka[4] = { ((w1 >> 2) & 0xff) * 16, ((w1 >> 10) & 0xff) * 16, xa[0], xa[1] };
+             /* 8 ALU, 9 ALU_PUSH_BEFORE, 10 ALU_POP_AFTER, 11 ALU_POP2_AFTER, 13 ALU_CONTINUE, 14 ALU_BREAK,
+-             * 15 ALU_ELSE_AFTER (12 ALU_EXTENDED is not handled) */
+-            if (inst == 12) {
+-                fail(c, "CF ALU instruction %d", inst);
++             * 15 ALU_ELSE_AFTER; 12 ALU_EXTENDED: below */
++            if (inst == 12 && c->kx) {
++                fail(c, "two ALU_EXTENDED in a row");
+                 return;
+             }
+             if (km[0] > 2 || km[1] > 2) {
+@@ -1575,6 +1588,22 @@ static void program(Ctx *c, const uint8_t *fs, size_t fs_len, EgxBind *fsb)
+                     fail(c, "kcache window %d + %d constants past the bank gather", ka[k], km[k] * 16);
+                 }
+             }
++            if (inst == 12) {
++                /* ALU_EXTENDED: kcache sets 2 and 3 of the ALU clause that follows (eg_sq.h SQ_CF_ALU_WORD0/1_EXT:
++                 * BANK2 / BANK3 / MODE2 / MODE3 / ADDR2 / ADDR3 sit where an ALU word has sets 0 and 1, so the mode
++                 * and window checks above were theirs and kc_span_of covers them).  BANK_INDEX_MODE0..3 (word 0
++                 * [11:4]) add a CF index register to the bank: refused */
++                if ((w0 >> 4) & 0xff) {
++                    fail(c, "ALU_EXTENDED with kcache bank index modes %#x", (w0 >> 4) & 0xff);
++                    return;
++                }
++                for (int k = 0; k < 2; k++) {
++                    xb[k] = kb[k];
++                    xa[k] = ka[k];
++                }
++                c->kx = 1 | (km[0] ? 2 : 0) | (km[1] ? 4 : 0);
++                continue;
++            }
+             if (inst == 9) {
+                 cf_push(c);
+             }
+@@ -1586,6 +1615,7 @@ static void program(Ctx *c, const uint8_t *fs, size_t fs_len, EgxBind *fsb)
+                 bp(c->o, "    { uint st_b = st;\n");
+             }
+             alu_clause(c, w0 & 0x3fffff, ((w1 >> 18) & 0x7f) + 1, kb, ka);
++            c->kx = 0;
+             if (inst == 10 || inst == 11) {
+                 cf_pop(c, inst - 9);
+             } else if (inst == 13 || inst == 14) {
+@@ -1599,6 +1629,10 @@ static void program(Ctx *c, const uint8_t *fs, size_t fs_len, EgxBind *fsb)
+             continue;       /* (CF_ALU_WORD1 has no END_OF_PROGRAM bit: [21] is part of COUNT) */
+         }
+         int inst = (w1 >> 22) & 0xff;
++        if (c->kx) {
++            fail(c, "ALU_EXTENDED before CF instruction %#x", inst);
++            return;
++        }
+         switch (inst) {
+         case 0x00:                                                  /* NOP */
+             break;
+-- 
+2.54.0
+

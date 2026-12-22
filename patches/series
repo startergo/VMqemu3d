@@ -203,3 +203,5 @@
 0110-qemu-pt-agent-h264-decode.patch
 # 0111 2026-12-22: QEMU 172adea10: refused programs dumped only with a diag category on, 200 at most (every boot wrote them without a limit) — applies after 0110
 0111-qemu-evergreen-refused-dumps-gated.patch
+# 0112 2026-12-22: QEMU f3dbf9049: ALU_EXTENDED, kcache sets 2 and 3 (shaders reading 3 or more constant buffers in a clause were refused) — applies after 0111
+0112-qemu-evergreen-alu-extended.patch
