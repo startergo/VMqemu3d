@@ -108,7 +108,10 @@ patchers and OpenCore Legacy Patcher do on real Mac Pros. That is not done yet.
 3. **Install VMqemu3d Tools.** The VMqemu3d Tools disk is on Mac OS X's desktop: double-click
    *Install VMqemu3d Tools* and enter your password once. Then text you copy on one side pastes on the other, files
    dropped onto the window arrive on Mac OS X's Desktop, *Machine > Get File from Guest* copies a file back, and Remote
-   Login is on, so the `ssh` command VMqemu3d shows (a port on 127.0.0.1 forwarded to the machine) works.
+   Login is on, so the `ssh` command VMqemu3d shows (a port on 127.0.0.1 forwarded to the machine) works. On OS X
+   10.9 and later it also installs *Wine Mavericks* in Applications
+   ([Wine 11.23 built for 10.9](https://github.com/startergo/wine-mavericks), with a double-click front end for Windows
+   programs and bottles), and lets the video decode framework consider the HD 5870 (AppleGVA `allowSingleGPU`).
 4. **Shut down** with the window's close button or *Shut Down…*: Mac OS X shows its shut-down dialog, as Apple menu >
    Shut Down does. Before anyone has logged in, Mac OS X sleeps instead and VMqemu3d ends the machine then. *Force
    Stop* is there when Mac OS X does not answer.
