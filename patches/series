@@ -209,3 +209,5 @@
 0113-qemu-evergreen-gs-program-cache.patch
 # 0114 2026-12-22: QEMU eb916aeaf: texel offsets (SAMPLE refused them, LD ignored them) and textures in the ES of a geometry draw — applies after 0113
 0114-qemu-evergreen-texel-offsets-es-textures.patch
+# 0115 2026-12-22: QEMU d75600c97: signed-normalised textures and colour targets (sampled as unsigned / refused), 3D textures in every pixel slot — applies after 0114
+0115-qemu-evergreen-snorm-3d-slots.patch

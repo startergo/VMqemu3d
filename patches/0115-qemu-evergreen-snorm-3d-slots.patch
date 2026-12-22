@@ -1,0 +1,236 @@
+From d75600c9752db8443d896392449bbdbef1e95e7b Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:58:00 +0100
+Subject: [PATCH] ati-evergreen: signed-normalised formats, 3D textures in
+ every slot
+
+A signed 8- or 16-bit texture (FORMAT_COMP 1) was sampled as unsigned, and
+a draw into a NUMBER_SNORM colour target was refused, the driver's texture
+uploads included. On targets 1..7 it was drawn as unsigned, so negative
+values became 0. Use the Snorm pixel formats on both sides.
+
+A 3D texture was refused past pixel slot 2, because the library key packed
+20 bits a slot into one word. The key is now a hash over every slot.
+---
+ hw/display/ati-evergreen-metal.h | 11 +++++++-
+ hw/display/ati-evergreen-metal.m | 27 ++++++++++++++-----
+ hw/display/ati-evergreen-stub.c  | 46 +++++++++++++++++++++++++-------
+ 3 files changed, 67 insertions(+), 17 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index 525b177bf..1c2a75130 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -24,13 +24,22 @@ enum { EGM_BGRA8, EGM_RGBA8, EGM_R16, EGM_R8, EGM_RG8, EGM_B5G6R5, EGM_R32F, EGM
+        EGM_NONE /* no colour output (depth-only draw): a private dummy target, nothing written */,
+        /* the compressed formats' own blocks (FORMAT 0x31-0x35), uploaded as they are when the device samples BC
+         * (eg_metal_bc_native): host bytes are block rows, pitch = blocks per row x block bytes */
+-       EGM_BC1, EGM_BC2, EGM_BC3, EGM_BC4, EGM_BC4S, EGM_BC5, EGM_BC5S };
++       EGM_BC1, EGM_BC2, EGM_BC3, EGM_BC4, EGM_BC4S, EGM_BC5, EGM_BC5S,
++       /* signed normalised (CB_COLORn_INFO NUMBER_TYPE 1, SQ_TEX_RESOURCE WORD4 FORMAT_COMP_* 1) */
++       EGM_RGBA8S, EGM_RG8S, EGM_R8S, EGM_RGBA16S, EGM_RG16S, EGM_R16S };
+ 
+ /* EGM_RGB10A2_UNP: the CPU-unpacked view of a FMT_10_10_10_2 (GL_RGB10 / GL_RGB10_A2) word image: an RGBA16
+  * unorm buffer whose Metal r, g, b, a hold the hardware components W, Z, Y, X (r = bits [31:22], g = [21:12],
+  * b = [11:2], a = the 2-bit field [1:0] of the guest word — the GL UNSIGNED_INT_10_10_10_2 layout, the hardware's
+  * low-to-high component numbering).  Metal itself has no 10_10_10_2 with the 2-bit channel at the low bits. */
+ 
++/* the signed form of an unorm format, -1 when it has none */
++static inline int egm_snorm(int f)
++{
++    return f == EGM_RGBA8 ? EGM_RGBA8S : f == EGM_RG8 ? EGM_RG8S : f == EGM_R8 ? EGM_R8S :
++           f == EGM_RGBA16 ? EGM_RGBA16S : f == EGM_RG16 ? EGM_RG16S : f == EGM_R16 ? EGM_R16S : -1;
++}
++
+ /* integer formats: read and written as raw bits (no conversion, no blending) */
+ static inline int egm_is_int(int f) { return f == EGM_R32UI || f == EGM_RGBA32UI || f == EGM_R8UI || f == EGM_R16UI; }
+ 
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index de68086d2..3695f36cb 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -198,6 +198,12 @@ static MTLPixelFormat fmt_of(int f)
+     case EGM_BC4S: return MTLPixelFormatBC4_RSnorm;
+     case EGM_BC5: return MTLPixelFormatBC5_RGUnorm;
+     case EGM_BC5S: return MTLPixelFormatBC5_RGSnorm;
++    case EGM_RGBA8S: return MTLPixelFormatRGBA8Snorm;
++    case EGM_RG8S: return MTLPixelFormatRG8Snorm;
++    case EGM_R8S: return MTLPixelFormatR8Snorm;
++    case EGM_RGBA16S: return MTLPixelFormatRGBA16Snorm;
++    case EGM_RG16S: return MTLPixelFormatRG16Snorm;
++    case EGM_R16S: return MTLPixelFormatR16Snorm;
+     }
+     return MTLPixelFormatInvalid;
+ }
+@@ -632,6 +638,10 @@ static NSUInteger bpp_of_pf(MTLPixelFormat pf)
+     case MTLPixelFormatRG16Float: return 4;
+     case MTLPixelFormatRG32Float: return 8;
+     case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatRG11B10Float: case MTLPixelFormatRGB9E5Float: return 4;
++    case MTLPixelFormatRGBA16Snorm: return 8;
++    case MTLPixelFormatRGBA8Snorm: case MTLPixelFormatRG16Snorm: return 4;
++    case MTLPixelFormatRG8Snorm: case MTLPixelFormatR16Snorm: return 2;
++    case MTLPixelFormatR8Snorm: return 1;
+     case MTLPixelFormatR8Unorm: case MTLPixelFormatR8Uint: return 1;
+     default: return 0;      /* unknown: keep the replaceRegion path */
+     }
+@@ -2566,7 +2576,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+          * Each pixel slot's form, one of nine and a nibble each in the library and pipeline keys (16 slots x 4 bits:
+          * imask; it was a bit per flag, in groups that overlapped one another), decided in the order the EG_TEXn /
+          * EG_SMPn defines below take them — a library must not be shared between forms:
+-         * 0 plain with mips, 1 integer, 2 cube with mips (or seamless), 3 cube, 4 3D (slots 0-2), 5 array with mips,
++         * 0 plain with mips, 1 integer, 2 cube with mips (or seamless), 3 cube, 4 3D, 5 array with mips,
+          * 6 level-0 array, 7 compare (tcmp), 8 plain without mips */
+         enum { SF_PLAIN, SF_INT, SF_CUBEMIP, SF_CUBE, SF_VOL, SF_ARRMIP, SF_ARR, SF_CMP, SF_NOMIP };
+         const bool rt_int = egm_is_int(d->rt.fmt);
+@@ -2576,18 +2586,21 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             sform[i] = egm_is_int(d->tex[i].fmt) ? SF_INT
+                      : d->cube[i] && (d->tex[i].nlev > 1 || ((d->cseam >> i) & 1)) ? SF_CUBEMIP
+                      : d->cube[i] ? SF_CUBE
+-                     : i < 3 && d->vol[i] ? SF_VOL
++                     : d->vol[i] ? SF_VOL
+                      : d->tarr[i] && d->tex[i].nlev > 1 ? SF_ARRMIP
+                      : d->tarr[i] ? SF_ARR
+                      : d->tcmp[i] ? SF_CMP
+                      : d->tex[i].nlev < 2 ? SF_NOMIP : SF_PLAIN;
+             imask |= (uint64_t)sform[i] << (4 * i);
+         }
+-        uint64_t volk = 0;      /* 3D textures (slots 0-2): depth and Z / Y modes are compiled into EG_SMPn; 60 bits,
+-                                 * 20 per slot ([16] y mirror once, [17] z mirror once, [18] y MIRRORED_REPEAT,
+-                                 * [19] z MIRRORED_REPEAT), so the pipeline key carries it beside its tag (pkb[0]) */
+-        for (int i = 0; i < d->ntex && i < 3; i++) {
+-            volk |= (uint64_t)(d->vol[i] & 0xfffff) << (20 * i);
++        uint64_t volk = 0;      /* 3D textures: depth and Z / Y modes (EgMetalDraw.vol) are compiled into EG_SMPn: 56
++                                 * bits of a hash over every slot's, so the pipeline key carries it beside its tag
++                                 * (pkb[0]); 0 without one */
++        for (int i = 0; i < d->ntex; i++) {
++            if (d->vol[i]) {
++                volk = ((volk ^ (uint64_t)(i + 1) << 32 ^ d->vol[i]) * 0x9e3779b97f4a7c15ull);
++                volk = (volk ^ volk >> 29) >> 8 | 1;
++            }
+         }
+         /* PA_SC_AA_CONFIG of this draw (EgMetalSurface.samples): a multisampled pass differs from a
+          * single-sample one in its rasterSampleCount and its target texture, so the key carries it too */
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 57d5a6ae5..6001d4b04 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -1831,7 +1831,8 @@ static uint32_t eg_grade_bpp(int f)
+                                  [EGM_B5G6R5] = 2, [EGM_R32F] = 4, [EGM_RGBA32F] = 16, [EGM_R32UI] = 4,
+                                  [EGM_RGBA32UI] = 16, [EGM_R8UI] = 1, [EGM_RGBA16F] = 8, [EGM_BGR5A1] = 2,
+                                  [EGM_ABGR4] = 2, [EGM_A1BGR5] = 2,
+-                                 [EGM_RGBA16] = 8 };
++                                 [EGM_RGBA16] = 8, [EGM_RGBA8S] = 4, [EGM_RG8S] = 2, [EGM_R8S] = 1,
++                                 [EGM_RGBA16S] = 8, [EGM_RG16S] = 4, [EGM_R16S] = 2 };
+     return f >= 0 && f < (int)ARRAY_SIZE(b) ? b[f] : 0;
+ }
+ 
+@@ -2423,7 +2424,7 @@ static void eg_tex_extras(AtiEgStub *s, EgMetalDraw *md, int i, int samp, uint32
+     memcpy(&md->tx[2 * i + 1][2], &dcf, 4);
+ }
+ 
+-static int eg_tex_fmt(uint32_t f, uint32_t num, uint32_t *bpp)
++static int eg_tex_fmt_u(uint32_t f, uint32_t num, uint32_t *bpp)
+ {
+     /* NUM_FORMAT_ALL (word 4 [9:8]): 0 norm, 1 int, 2 scaled.  The 32-bit integer formats are read as raw bits
+      * (Apple's driver copies vertex data into VRAM with FMT_32_32_32_32 / NUM_FORMAT_INT blits) */
+@@ -2483,6 +2484,20 @@ static int eg_tex_fmt(uint32_t f, uint32_t num, uint32_t *bpp)
+     return -1;
+ }
+ 
++/* a resource's format: FORMAT (word 7) and word 4.  FORMAT_COMP_X..W [7:0], two bits a component (evergreend.h
++ * S_030010_FORMAT_COMP_X): 1 signed — a GL *_SNORM texture reads c / 127 (c / 32767) in [-1, 1].  Only the components
++ * the format has count.  (BC4 / BC5: the compressed branch.) */
++static int eg_tex_fmt(uint32_t f, uint32_t w4, uint32_t *bpp)
++{
++    int tf = eg_tex_fmt_u(f, (w4 >> 8) & 3, bpp);
++    uint32_t have = f == 0x1a || f == 0x1f ? 0xff : f == 0x07 || f == 0x0f ? 0xf : f == 0x01 || f == 0x05 ? 3 : 0;
++
++    if (tf < 0 || egm_snorm(tf) < 0 || !(w4 & have & 0x55)) {
++        return tf;
++    }
++    return (w4 & have) == (have & 0x55) ? egm_snorm(tf) : -1;      /* signed and unsigned components: refused */
++}
++
+ static void eg_scissor_and(uint32_t tl, uint32_t br, int32_t r[4])
+ {
+     int32_t x0 = tl & 0x7fff, y0 = (tl >> 16) & 0x7fff, x1 = br & 0x7fff, y1 = (br >> 16) & 0x7fff;
+@@ -3645,6 +3660,17 @@ static uint8_t *eg_gather_bufs(AtiEgStub *s, int res_base, const EgxBind *b, Egx
+ static int eg_cb_format(uint32_t info, uint32_t osw[4], uint32_t *bpp, char *why, size_t why_len)
+ {
+     uint32_t fmt = (info >> 2) & 0x3f, swap = (info >> 15) & 3, num = (info >> 12) & 7;
++    static const uint32_t bgra[4] = { 2, 1, 0, 3 };
++    bool sn = num == 1 && (fmt == 0x1a || fmt == 0x07 || fmt == 0x01 || fmt == 0x05 || fmt == 0x0f || fmt == 0x1f);
++
++    if (sn) {   /* NUMBER_SNORM: the unorm format's signed form; Metal has no BGRA8Snorm, so ALT goes to osw */
++        int u = eg_cb_format(info & ~(7u << 12), osw, bpp, why, why_len);
++        if (u == EGM_BGRA8) {
++            u = EGM_RGBA8;
++            memcpy(osw, bgra, sizeof(bgra));
++        }
++        return u < 0 ? u : egm_snorm(u);
++    }
+     int f = -1;
+ 
+     osw[0] = 0; osw[1] = 1; osw[2] = 2; osw[3] = 3;
+@@ -3866,9 +3892,10 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw);
+ static uint32_t eg_rtd_bpp(int fmt)
+ {
+     switch (fmt) {
+-    case EGM_R8: case EGM_R8UI: return 1;
++    case EGM_R8: case EGM_R8UI: case EGM_R8S: return 1;
++    case EGM_R16S: case EGM_RG8S:
+     case EGM_R16: case EGM_RG8: case EGM_B5G6R5: case EGM_BGR5A1: case EGM_ABGR4: case EGM_A1BGR5: return 2;
+-    case EGM_RGBA16F: case EGM_RGBA16: return 8;
++    case EGM_RGBA16F: case EGM_RGBA16: case EGM_RGBA16S: return 8;
+     case EGM_RGBA32F: case EGM_RGBA32UI: return 16;
+     default: return 4;
+     }
+@@ -5559,7 +5586,8 @@ have_programs:
+          !((fmt == 0x20 || fmt == 0x23 || fmt == 0x0e) && num == 7) &&
+          !((fmt == 0x06 || fmt == 0x10 || fmt == 0x1e || fmt == 0x16) && num == 7) &&
+          !(fmt == 0x1c && num == 7) &&
+-         !((fmt == 0x01 || fmt == 0x05) && (num == 4 || num == 5))))) {
++         !((fmt == 0x01 || fmt == 0x05) && (num == 4 || num == 5)) &&
++         !((fmt == 0x1a || fmt == 0x07 || fmt == 0x01 || fmt == 0x05 || fmt == 0x0f || fmt == 0x1f) && num == 1)))) {
+         const char *clause = ((ctl >> 4) & 7) != 1 ? "mode" :
+                              (md.rop == 0 && ((ctl >> 16) & 0xff) != 0xcc) ? "rop3-pattern" : "number-type";
+         snprintf(why, sizeof(why), "CB_COLOR_CONTROL %08x / CB_COLOR0_INFO %08x: %s", ctl, info, clause);
+@@ -6406,7 +6434,7 @@ have_programs:
+     for (int i = 0; i < pg->psb.ntex; i++) {
+         const uint32_t *w = &s->st[4][pg->psb.tex_res[i] * 8];
+         uint32_t tb;
+-        int tf = eg_tex_fmt(w[7] & 0x3f, (w[4] >> 8) & 3, &tb);
++        int tf = eg_tex_fmt(w[7] & 0x3f, w[4], &tb);
+         zdp = NULL;
+         zdgate = false;
+         /* FMT_24_8 (0x11) is only read where this device keeps a depth image: a DB surface the driver samples
+@@ -6507,7 +6535,7 @@ have_programs:
+             }
+         }
+         if ((w[7] >> 30) != 2 || ((w[0] & 7) > 3 && !arr) || tf < 0 || ((cube || vol) && egm_is_int(tf)) ||
+-            (vol && (i >= 3 || (bcf0 >= 0x31 && bcf0 <= 0x35)))) {   /* (3D: slots 0-2, not compressed) */
++            (vol && bcf0 >= 0x31 && bcf0 <= 0x35)) {   /* (3D: not compressed) */
+             snprintf(why, sizeof(why), "texture res %d: type %u dim %u format %#x num %u", pg->psb.tex_res[i],
+                      w[7] >> 30, w[0] & 7, w[7] & 0x3f, (w[4] >> 8) & 3);
+             eg_refuse(s, why);
+@@ -7039,7 +7067,7 @@ have_programs:
+              * word 0: CLAMP_Y [5:3], CLAMP_Z [8:6] (0 SQ_TEX_WRAP), Z_FILTER [14:13] (2 linear); a MIRROR_ONCE
+              * code (3 MIRROR_ONCE_LAST_TEXEL, 5, 7) on Y / Z fabs's the coordinate (bit 16 / 17) before the
+              * wrap-or-clamp of egt_vuv; the MIRROR code 1 (GL_MIRRORED_REPEAT) mirrors periodically (bit 18 /
+-             * 19 — the vol field grows to 20 bits per slot, 3 slots = 60 bits of volk) */
++             * 19 — 20 bits a slot, volk's hash) */
+             uint32_t depth = ((w[1] >> 14) & 0x1fff) + 1, sw0 = s->st[5][pg->psb.tex_samp[i] * 3];
+             uint32_t cy = (sw0 >> 3) & 7, cz = (sw0 >> 6) & 7;
+             rows = depth * eg_cube_rows(s, w, md.tex[i].h);
+@@ -7291,7 +7319,7 @@ have_programs:
+         int res = vres_base + pg->vsb.tex_res[i];
+         const uint32_t *w = &s->st[4][res * 8];
+         uint32_t tb;
+-        int tf = eg_tex_fmt(w[7] & 0x3f, (w[4] >> 8) & 3, &tb);
++        int tf = eg_tex_fmt(w[7] & 0x3f, w[4], &tb);
+         if (!((pg->vsb.tex_rd >> i) & 1)) {
+             /* a slot only GET_TEXTURE_RESINFO reads (textureSize; EgxBind.tex_rd): no texel is fetched, so any
+              * dimension / format binds — the slot holds a 1x1 RGBA8 view of VRAM 0 and vtdim carries the
+-- 
+2.54.0
+
