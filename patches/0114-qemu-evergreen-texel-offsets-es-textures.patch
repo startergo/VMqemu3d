@@ -1,0 +1,367 @@
+From eb916aeaf062de9b307335e3063358cac3757e06 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:29:11 +0100
+Subject: [PATCH] ati-evergreen: texel offsets, and textures in the ES
+
+A SAMPLE with texel offsets was refused; an LD with them read the texel
+without the offset. Give Metal the offset as a constant, so that it counts
+texels of the level sampled, and add it to an LD's coordinate.
+
+The ES of a geometry draw can sample: its textures take the first
+vertex-texture slots (VS resources and samplers), the GS's the next ones.
+
+The MSL of every program without offsets stays the same.
+---
+ hw/display/ati-evergreen-metal.m  |  12 +--
+ hw/display/ati-evergreen-shader.c | 132 ++++++++++++++++++++++++------
+ hw/display/ati-evergreen-shader.h |   3 +
+ hw/display/ati-evergreen-stub.c   |   8 +-
+ 4 files changed, 122 insertions(+), 33 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index b2788e51d..de68086d2 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -2196,6 +2196,12 @@ static int gs_pre(EgMetal *m, const EgMetalDraw *d, id<MTLLibrary> lib, NSString
+         [enc setVertexBytes:&d->va length:sizeof(d->va) atIndex:3];
+         [enc setVertexBytes:d->gsa length:sizeof(d->gsa) atIndex:8];
+         [enc setVertexBuffer:esgs offset:0 atIndex:7];
++        [enc setVertexBytes:d->vtsw length:sizeof(d->vtsw) atIndex:5];      /* the ES's and the GS's textures */
++        [enc setVertexBytes:d->vtdim length:sizeof(d->vtdim) atIndex:6];
++        for (int t = 0; t < d->nvtex; t++) {
++            [enc setVertexTexture:vtex[t] atIndex:t];
++            [enc setVertexSamplerState:vsmp[t] atIndex:t];
++        }
+         if (i == 0) {
+             if (d->vb_buf) {
+                 [enc setVertexBuffer:(id<MTLBuffer>)d->vb_buf offset:0 atIndex:2];
+@@ -2223,12 +2229,6 @@ static int gs_pre(EgMetal *m, const EgMetalDraw *d, id<MTLLibrary> lib, NSString
+         } else {
+             [enc setVertexBuffer:gsvs offset:0 atIndex:10];
+             [enc setVertexBuffer:gsx offset:0 atIndex:11];
+-            [enc setVertexBytes:d->vtsw length:sizeof(d->vtsw) atIndex:5];      /* the GS's textures */
+-            [enc setVertexBytes:d->vtdim length:sizeof(d->vtdim) atIndex:6];
+-            for (int t = 0; t < d->nvtex; t++) {
+-                [enc setVertexTexture:vtex[t] atIndex:t];
+-                [enc setVertexSamplerState:vsmp[t] atIndex:t];
+-            }
+             [enc drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:nprim];
+         }
+         [enc endEncoding];
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 895d5591f..072d35807 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -87,6 +87,7 @@ typedef struct Ctx {
+                                      * GPR + 1 of SET_GRADIENTS_H / _V (r600d.h:3741-3742), 0 when not set */
+     int gsel[2][4];                 /* its four source selects */
+     int kc_span;                    /* constants per kc[] bank slot: 256, or the VS / PS prescan's (kc_span_of) */
++    int tex0;                       /* the GS: its texture slots start here (the ES's come before) */
+     int kx;                         /* the ALU clause has an ALU_EXTENDED prefix: 1, | 2 << k: kcache set 2 + k locked */
+ } Ctx;
+ 
+@@ -809,7 +810,7 @@ static void dst_swizzle(Ctx *c, int gpr, const int sel[4], const char *v)
+ 
+ static int tex_slot(Ctx *c, int res, int samp, int unnorm, int cmp)
+ {
+-    for (int i = 0; i < c->bind->ntex; i++) {
++    for (int i = c->tex0; i < c->bind->ntex; i++) {
+         if (c->bind->tex_res[i] == res && c->bind->tex_samp[i] == samp && c->bind->tex_unnorm[i] == unnorm) {
+             if (cmp != c->bind->tex_cmp[i]) {
+                 /* a comparison sampler cannot serve a plain sample and vice versa (one Metal slot = one
+@@ -973,12 +974,25 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         scratch_read(c, w0, w1, w2);
+         return;
+     }
+-    if (c->ring == 1) {
+-        fail(c, "texture fetch in the ES");     /* its resources are not gathered */
+-        return;
++    /* (the ES and the GS sample through the vertex-texture slots, the ES's first: the copy shader in the VS slot
++     * samples nothing, so the host binds the ES's resources 176 + n / samplers 18 + n and the GS's 336 + n /
++     * 36 + n there — EgxBind tex_* and tex_es of the VS) */
++    /* OFFSET_X / _Y / _Z [4:0] [9:5] [14:10]: signed, in half texels (Mesa r600_shader.c: the GL offset << 1) */
++    int ofs[3];
++    for (k = 0; k < 3; k++) {
++        ofs[k] = (int)((w2 >> (5 * k)) & 31);
++        ofs[k] -= ofs[k] & 16 ? 32 : 0;
++    }
++    if ((op == 0x03 || op >= 0x10) && (w2 & 0x7fff)) {
++        if (((ofs[0] | ofs[1]) & 1) || ofs[2]) {
++            fail(c, "texel offsets %d %d %d / 2", ofs[0], ofs[1], ofs[2]);
++            return;
++        }
++        ofs[0] /= 2;
++        ofs[1] /= 2;
++    } else {
++        ofs[0] = ofs[1] = 0;
+     }
+-    /* (the GS samples through the vertex-texture slots: the copy shader in the VS slot samples nothing, so the
+-     * host binds the GS stage's resources 336 + n / samplers 36 + n there — EgxBind tex_* of the VS) */
+     if (c->stage == 1) {
+         fail(c, "texture fetch in a fetch shader");
+         return;
+@@ -995,6 +1009,10 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         for (int q = 0; q < 4; q++) {
+             snprintf(cs[q], sizeof(cs[q]), ssel[q] < 4 ? "as_type<int>(R[%d].%c)" : ssel[q] == 5 ? "1" : "0",
+                      src, CH[ssel[q] & 3]);
++            if (q < 2 && ofs[q]) {
++                size_t l = strlen(cs[q]);
++                snprintf(cs[q] + l, sizeof(cs[q]) - l, " + (%d)", ofs[q]);
++            }
+         }
+         k = tex_slot(c, res, samp, unnorm, 0);
+         c->bind->tex_rd |= 1u << k;
+@@ -1011,6 +1029,10 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         for (int q = 0; q < 4; q++) {
+             snprintf(cs[q], sizeof(cs[q]), ssel[q] < 4 ? "as_type<int>(R[%d].%c)" : ssel[q] == 5 ? "1" : "0",
+                      src, CH[ssel[q] & 3]);
++            if (q < 2 && ofs[q]) {
++                size_t l = strlen(cs[q]);
++                snprintf(cs[q] + l, sizeof(cs[q]) - l, " + (%d)", ofs[q]);
++            }
+         }
+         k = tex_slot(c, res, samp, unnorm, 0);
+         c->bind->tex_rd |= 1u << k;
+@@ -1081,9 +1103,6 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+     if (((w1 >> 28) & 1) != ((w1 >> 29) & 1)) {
+         fail(c, "mixed coordinate types");
+     }
+-    if (w2 & 0x7fff) {
+-        fail(c, "texel offsets");
+-    }
+     if (ssel[0] > 3 || ssel[1] > 3) {
+         fail(c, "texture coordinate selector");
+         return;
+@@ -1157,6 +1176,13 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+     } else if (op == 0x12) {
+         snprintf(lv, sizeof(lv), "0.0f");
+     }
++    int of = ofs[0] || ofs[1];
++    char ct[32] = "float2", bt[64] = "tc";     /* the coordinate's type; what egt_bc's border test reads */
++    if (of) {
++        c->bind->tofs = 1;
++        snprintf(ct, sizeof(ct), "egt_co<%d, %d>", ofs[0], ofs[1]);
++        snprintf(bt, sizeof(bt), "egt_sh(tc, tdim[%d], (as_type<uint>(tx[%d].y) & 0x200u) != 0u)", k, 2 * k + 1);
++    }
+     char fz[32];    /* the third coordinate: a cube map's face (the host's EG_SMPn uses it for a cube texture) */
+     if (ssel[2] < 4) {
+         snprintf(fz, sizeof(fz), "R[%d].%c", src, CH[ssel[2]]);
+@@ -1165,8 +1191,8 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+     }
+     if (c->stage == 0) {
+         /* the vertex stage has no tx flags (its samples are level-explicit, m 0 — fl unused) */
+-        bp(c->o, "    { float4 t = tsw4(egt_f0(%s%d, %s%d, float2(R[%d].%c, R[%d].%c), %s[%d], %s, float4(0.0f)), %s[%d]);\n", tp, k,
+-           sp_, k, src, CH[ssel[0]], src, CH[ssel[1]], dp, k, lv, wp, k);
++        bp(c->o, "    { float4 t = tsw4(egt_f0(%s%d, %s%d, %s%sfloat2(R[%d].%c, R[%d].%c)%s, %s[%d], %s, float4(0.0f)), %s[%d]);\n", tp, k,
++           sp_, k, of ? ct : "", of ? "{ " : "", src, CH[ssel[0]], src, CH[ssel[1]], of ? " }" : "", dp, k, lv, wp, k);
+     } else {
+         /* the sampler's LOD bias (tx[2k + 1].x) joins an implicit level of detail (m 1); border colour: egt_bc */
+         char lvb[64];
+@@ -1177,7 +1203,11 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         /* m 0: the explicit lambda is base-relative — egt_lv adds the mip path's base level from the tx
+          * flags' bits [15:12] (0 without a mip path), the sampler's LOD bias and the MIN/MAX_LOD window */
+     }
+-        bp(c->o, "    { float2 tc = float2(R[%d].%c, R[%d].%c);\n", src, CH[ssel[0]], src, CH[ssel[1]]);
++        if (of) {
++            bp(c->o, "    { %s tc = { float2(R[%d].%c, R[%d].%c) };\n", ct, src, CH[ssel[0]], src, CH[ssel[1]]);
++        } else {
++            bp(c->o, "    { float2 tc = float2(R[%d].%c, R[%d].%c);\n", src, CH[ssel[0]], src, CH[ssel[1]]);
++        }
+         if (op == 0x14 || op == 0x1c) {
+             /* SAMPLE_G (0x14) / SAMPLE_C_G (0x1c) with the gradients this clause's SET_GRADIENTS_H / _V pair
+              * loaded (Apple's texture2DGradARB / shadow2DGradARB, the 2026-11-27 and this worktree's 2026-11-30
+@@ -1202,12 +1232,12 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+                 } else {
+                     snprintf(rf, sizeof(rf), "%s", ssel[3] == 5 ? "1.0f" : "0.0f");
+                 }
+-                bp(c->o, "      float4 t = tsw4(%s(float4(EG_SMGC%d(t%d, s%d, tc, tdim[%d], %s, %s, %s, %s)), tc, %s,"
+-                   " tdim[%d], tx[%d], tx[%d]), tsw[%d]);\n", bcf, k, k, k, k, fz, rf, gh, gv, fz, k, 2 * k, 2 * k + 1,
++                bp(c->o, "      float4 t = tsw4(%s(float4(EG_SMGC%d(t%d, s%d, tc, tdim[%d], %s, %s, %s, %s)), %s, %s,"
++                   " tdim[%d], tx[%d], tx[%d]), tsw[%d]);\n", bcf, k, k, k, k, fz, rf, gh, gv, bt, fz, k, 2 * k, 2 * k + 1,
+                    k);
+             } else {
+-                bp(c->o, "      float4 t = tsw4(%s(EG_SMG%d(t%d, s%d, tc, tdim[%d], %s, %s, %s), tc, %s, tdim[%d],"
+-                   " tx[%d], tx[%d]), tsw[%d]);\n", bcf, k, k, k, k, fz, gh, gv, fz, k, 2 * k, 2 * k + 1, k);
++                bp(c->o, "      float4 t = tsw4(%s(EG_SMG%d(t%d, s%d, tc, tdim[%d], %s, %s, %s), %s, %s, tdim[%d],"
++                   " tx[%d], tx[%d]), tsw[%d]);\n", bcf, k, k, k, k, fz, gh, gv, bt, fz, k, 2 * k, 2 * k + 1, k);
+             }
+         } else if (op >= 0x18 && op <= 0x1b) {
+             /* SAMPLE_C (glfeat shadow_compare: "SAMPLE_C R0.x___, R0.xy0z"): the reference is the coordinate's W
+@@ -1231,11 +1261,11 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+                 snprintf(rf, sizeof(rf), "%s", rs == 5 ? "1.0f" : "0.0f");
+             }
+             const char *zf = op == 0x1a || op == 0x19 ? "0.0f" : fz;
+-            bp(c->o, "      float4 t = tsw4(%s(float4(EG_SMC%d(t%d, s%d, tc, tdim[%d], %d, %s, %s, %s)), tc, %s,"
+-               " tdim[%d], tx[%d], tx[%d]), tsw[%d]);\n", bcf, k, k, k, k, m, lvb, zf, rf, zf, k, 2 * k, 2 * k + 1, k);
++            bp(c->o, "      float4 t = tsw4(%s(float4(EG_SMC%d(t%d, s%d, tc, tdim[%d], %d, %s, %s, %s)), %s, %s,"
++               " tdim[%d], tx[%d], tx[%d]), tsw[%d]);\n", bcf, k, k, k, k, m, lvb, zf, rf, bt, zf, k, 2 * k, 2 * k + 1, k);
+         } else {
+-            bp(c->o, "      float4 t = tsw4(%s(EG_SMP%d(t%d, s%d, tc, tdim[%d], %d, %s, %s), tc, %s, tdim[%d], tx[%d], tx[%d]),"
+-               " tsw[%d]);\n", bcf, k, k, k, k, m, lvb, fz, fz, k, 2 * k, 2 * k + 1, k);
++            bp(c->o, "      float4 t = tsw4(%s(EG_SMP%d(t%d, s%d, tc, tdim[%d], %d, %s, %s), %s, %s, tdim[%d], tx[%d], tx[%d]),"
++               " tsw[%d]);\n", bcf, k, k, k, k, m, lvb, fz, bt, fz, k, 2 * k, 2 * k + 1, k);
+         }
+     }
+     dst_swizzle(c, dst, sel, "t");
+@@ -2407,6 +2437,45 @@ char *egx_translate_lc(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     return egx_translate_gs(vs, vs_len, fs, fs_len, ps, ps_len, vsb, psb, rop, vs_lc, ps_lc, NULL, why, why_len);
+ }
+ 
++/* a SAMPLE with texel offsets: the coordinate carries them as constants, and these overloads of the reads above give
++ * them to Metal, which adds them in texels of the level it samples, before the address mode (the hardware's rule).
++ * The stacked forms (arrays, volumes) and the integer read add them in level-0 texels.  No cube form: GL has none.
++ * Emitted only for a program that uses it, so every other program's MSL stays the same. */
++static const char OFS_PRELUDE[] =
++    "template<int X, int Y> struct egt_co { float2 c; };\n"
++    "#define EGO template<int X, int Y> static\n"
++    "EGO float2 egt_sh(egt_co<X, Y> c, uint4 d, bool un) { return c.c + (un ? float2(X, Y) : float2(X, Y) / float2(d.xy)); }\n"
++    "EGO float4 egt_f0(texture2d<float> t, sampler s, egt_co<X, Y> c, uint4 d, float v, float4 fl) { (void)fl;\n"
++    "  return t.sample(s, c.c * float2(d.xy) / float2(d.zw), level(v), int2(X, Y)); }\n"
++    "EGO float4 egt_nm(texture2d<float> t, sampler s, egt_co<X, Y> c, uint4 d) {\n"
++    "  return t.sample(s, c.c * float2(d.xy) / float2(d.zw), level(0.0f), int2(X, Y)); }\n"
++    "EGO float4 egt_g0(texture2d<float> t, sampler s, egt_co<X, Y> c, uint4 d, float2 h, float2 v, float4 fl) {\n"
++    "  float2 gx = h * float2(d.xy), gy = v * float2(d.xy);\n"
++    "  return t.sample(s, c.c * float2(d.xy) / float2(d.zw), level(egt_wc(log2(egt_rho(gx, gy)), fl)), int2(X, Y)); }\n"
++    "EGO float egt_d0(depth2d<float> t, sampler s, egt_co<X, Y> c, float v, float r) {\n"
++    "  return t.sample_compare(s, c.c, r, level(v), int2(X, Y)); }\n"
++    "EGO float egt_gd0(depth2d<float> t, sampler s, egt_co<X, Y> c, float r, float2 h, float2 v) {\n"
++    "  return t.sample_compare(s, c.c, r, gradient2d(h, v), int2(X, Y)); }\n"
++    "EGO float4 egt_u(texture2d<uint> t, egt_co<X, Y> c, uint4 d, bool un) { return egt_u(t, egt_sh(c, d, un), d, un); }\n"
++    "EGO float4 egt_arr0(texture2d<float> t, sampler s, egt_co<X, Y> c, uint4 d, float v, float f) {\n"
++    "  return egt_arr0(t, s, egt_sh(c, d, false), d, v, f); }\n"
++    "EGO float4 egt_amarr0(texture2d_array<float> t, sampler s, egt_co<X, Y> c, uint4 d, float v, float f) {\n"
++    "  return egt_amarr0(t, s, egt_sh(c, d, false), d, v, f); }\n"
++    "EGO float4 egt_gamarr0(texture2d_array<float> t, sampler s, egt_co<X, Y> c, uint4 d, float f, float2 h, float2 v) {\n"
++    "  return egt_gamarr0(t, s, egt_sh(c, d, false), d, f, h, v); }\n"
++    "EGO float4 egt_vol0(texture2d<float> t, sampler s, egt_co<X, Y> c, uint4 d, float v, float f, uint q) {\n"
++    "  return egt_vol0(t, s, egt_sh(c, d, false), d, v, f, q); }\n"
++    "EGO float4 egt_f1(texture2d<float> t, sampler s, egt_co<X, Y> c, uint4 d, float v, float4 fl) { (void)fl;\n"
++    "  return t.sample(s, c.c * float2(d.xy) / float2(d.zw), bias(v), int2(X, Y)); }\n"
++    "EGO float egt_d1(depth2d<float> t, sampler s, egt_co<X, Y> c, float v, float r) {\n"
++    "  return t.sample_compare(s, c.c, r, bias(v), int2(X, Y)); }\n"
++    "EGO float4 egt_arr1(texture2d<float> t, sampler s, egt_co<X, Y> c, uint4 d, float v, float f) {\n"
++    "  return egt_arr1(t, s, egt_sh(c, d, false), d, v, f); }\n"
++    "EGO float4 egt_amarr1(texture2d_array<float> t, sampler s, egt_co<X, Y> c, uint4 d, float v, float f) {\n"
++    "  return egt_amarr1(t, s, egt_sh(c, d, false), d, v, f); }\n"
++    "EGO float4 egt_vol1(texture2d<float> t, sampler s, egt_co<X, Y> c, uint4 d, float v, float f, uint q) {\n"
++    "  return egt_vol1(t, s, egt_sh(c, d, false), d, v, f, q); }\n";
++
+ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size_t fs_len,
+                        const uint8_t *ps, size_t ps_len, EgxBind *vsb, EgxBind *psb, uint32_t rop,
+                        const uint32_t vs_lc[32], const uint32_t ps_lc[32], const EgxGsIn *g,
+@@ -2416,6 +2485,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     int e_ar = 0, g_ar = 0;
+     int e_nkc = 0, e_kc_bank[EGX_MAX_KC];
+     uint32_t g_tex_rd = 0, g_tex_sm = 0;
++    int e_ntex = 0, g_ofs = 0;
+     int g_ntex = 0, g_tex_res[EGX_MAX_TEX], g_tex_samp[EGX_MAX_TEX], g_tex_unnorm[EGX_MAX_TEX], g_tex_cmp[EGX_MAX_TEX];
+     EgxBind fsb;
+     Ctx c;
+@@ -2450,6 +2520,15 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+             memset(&c, 0, sizeof(c));
+             c.o = &gbody; c.p = g->gs; c.len = g->gs_len; c.stage = 0; c.ring = g->tess ? 5 : 2; c.bind = &gsb; c.vbind = g->tess ? &fsb : NULL;
+             c.loopc = g->gs_lc;
++            if (!g->tess) {     /* the GS's texture slots follow the ES's */
++                c.tex0 = e_ntex = gsb.ntex = esb.ntex;
++                gsb.tex_rd = esb.tex_rd;
++                gsb.tex_sm = esb.tex_sm;
++                memcpy(gsb.tex_res, esb.tex_res, sizeof(gsb.tex_res));
++                memcpy(gsb.tex_samp, esb.tex_samp, sizeof(gsb.tex_samp));
++                memcpy(gsb.tex_unnorm, esb.tex_unnorm, sizeof(gsb.tex_unnorm));
++                memcpy(gsb.tex_cmp, esb.tex_cmp, sizeof(gsb.tex_cmp));
++            }
+             c.why = why; c.why_len = why_len; c.ar_used = &g_ar;
+             program(&c, NULL, 0, NULL);
+             vsb->hs_nseg = c.nseg;
+@@ -2471,6 +2550,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         memcpy(e_kc_bank, esb.kc_bank, sizeof(e_kc_bank));
+         vsb->gs_nkc = gsb.nkc;
+         memcpy(vsb->gs_kc_bank, gsb.kc_bank, sizeof(gsb.kc_bank));
++        g_ofs = esb.tofs || gsb.tofs;
+         g_ntex = gsb.ntex;
+         g_tex_rd = gsb.tex_rd;
+         g_tex_sm = gsb.tex_sm;
+@@ -2510,7 +2590,8 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         }
+         if (vsb->ntex) {
+             fail(&c, "a copy shader that samples");
+-        } else {           /* the GS's textures take the vertex-texture slots (above) */
++        } else {           /* the ES's and the GS's textures take the vertex-texture slots (above) */
++            vsb->tex_es = (1u << e_ntex) - 1;
+             vsb->ntex = g_ntex;
+             vsb->tex_rd = g_tex_rd;
+             vsb->tex_sm = g_tex_sm;
+@@ -2718,6 +2799,9 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+                i, i, i);
+         }
+     }
++    if (vsb->tofs || psb->tofs || g_ofs) {
++        bp(&o, "%s", OFS_PRELUDE);
++    }
+     Buf vp = { 0 }, va_ = { 0 }, ve = { 0 };
+     /* iid_: the instance (NUM_INSTANCES).  The vertex shader starts with R0 = (vertex, instance / STEP_RATE_0,
+      * instance / STEP_RATE_1, instance): the fetch shader's INSTANCE_DATA fetches index with R0.w for divisor 1
+@@ -2867,7 +2951,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         free(ebody.s);
+         free(gbody.s);
+     } else if (g) {
+-        Buf gve = { 0 };    /* the GS's textures: the vertex-texture slots (see tex_fetch) */
++        Buf gve = { 0 };    /* the ES's and GS's textures: the vertex-texture slots (see tex_fetch) */
+         bp(&gve, ", constant uint4 *vtsw [[buffer(5)]], constant uint4 *vtdim [[buffer(6)]]");
+         for (int i = 0; i < vsb->ntex; i++) {
+             bp(&gve, ", EG_VT%d vt%d [[texture(%d)]], sampler vsm%d [[sampler(%d)]]", i, i, i, i, i);
+@@ -2877,7 +2961,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         bp(&o, "vertex void eges(uint n [[vertex_id]], constant float4 *cf [[buffer(0)]],"
+                " constant float4 *kc [[buffer(1)]], constant uchar *vb [[buffer(2)]],"
+                " constant EgxVArgs &va [[buffer(3)]], constant uchar *ix [[buffer(4)]],"
+-               " device uint *esgs [[buffer(7)]], constant uint4 *gsa [[buffer(8)]]) {\n"
++               " device uint *esgs [[buffer(7)]], constant uint4 *gsa [[buffer(8)]]%s) {\n"
+                "  float4 R[128]; float4 pv = 0.0f; float ps = 0.0f;\n"
+                "  uint st = 0u; bool pred = false; uint stk[32]; int sp = 0;%s\n"
+                "  for (int i = 0; i < 128; i++) R[i] = 0.0f;\n"
+@@ -2888,7 +2972,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+                "  R[0] = as_type<float4>(uint4(eg_ix(ev_, ix, va), ei_ / max(va.istep[0], 1u), ei_ / max(va.istep[1], 1u), ei_));\n"
+                "  {\n%s  }\n"
+                "  (void)o; (void)pv; (void)ps; (void)vb; (void)kc; (void)cf; (void)va; (void)pred; (void)stk; (void)sp;%s\n}\n",
+-           e_ar ? " int ar = 0;" : "", ebody.s ? ebody.s : "", e_ar ? " (void)ar;" : "");
++           e_ntex ? gve.s : "", e_ar ? " int ar = 0;" : "", ebody.s ? ebody.s : "", e_ar ? " (void)ar;" : "");
+         /* the GS pass: one invocation per input primitive p.  Entry registers (Mesa r600_shader.c:58-66): R0.x,
+          * R0.y, R0.w = the ESGS offsets of the primitive's vertices (GL order: a strip's odd triangle swaps its
+          * first two), R0.z = the primitive id.  Emitted vertex k of p lives at p x GSVS item + k x vertex item;
+diff --git a/hw/display/ati-evergreen-shader.h b/hw/display/ati-evergreen-shader.h
+index 976644dfd..438522b26 100644
+--- a/hw/display/ati-evergreen-shader.h
++++ b/hw/display/ati-evergreen-shader.h
+@@ -46,6 +46,9 @@ typedef struct EgxBind {
+     uint32_t tex_rd;                /* slots a SAMPLE / LD reads; the rest only answer GET_TEXTURE_RESINFO */
+     uint32_t tex_sm;                /* slots a SAMPLE reads (the rest of tex_rd only LD: a vertex / GS slot of any
+                                      * dimension and number format binds there, EG_VTn / EG_VLDn) */
++    uint32_t tex_es;                /* VS only, geometry-shader draws: the slots the ES samples (VS resources 176 + n,
++                                     * samplers 18 + n); the others are the GS's (336 + n, 36 + n) */
++    int tofs;                       /* a SAMPLE with texel offsets (egt_co, OFS_PRELUDE) */
+     int tex_cmp[EGX_MAX_TEX];       /* the slot is sampled by SAMPLE_C (a depth compare; PS only: one Metal
+                                      * slot is one texture + one sampler, so a slot cannot mix the two) */
+     int nkc;
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 8620f7f33..57d5a6ae5 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -7282,10 +7282,12 @@ have_programs:
+     /* vertex-shader textures: VS resource n is resource 176 + n, VS sampler n is sampler 18 + n (Mesa
+      * EG_FETCH_CONSTANTS_OFFSET_VS, evergreen_emit_vs_sampler_states; glmark terrain samples VS res 5 and 3) */
+     md.nvtex = pg->vsb.ntex;
+-    /* (a geometry-shader draw: these slots carry the GS stage's textures — resource 336 + n, sampler 36 + n,
+-     * Mesa's per-stage offsets — the copy shader in the VS slot samples nothing; EgxBind, tex_fetch) */
+-    const int vres_base = md.gs ? 336 : 176, vsamp_base = md.gs ? 36 : 18;
++    /* (a geometry-shader draw: these slots carry the ES's textures, the VS's resources and samplers, then the GS's —
++     * resource 336 + n, sampler 36 + n, Mesa's per-stage offsets; the copy shader in the VS slot samples nothing;
++     * EgxBind.tex_es, tex_fetch) */
+     for (int i = 0; i < pg->vsb.ntex; i++) {
++        const bool gst = md.gs && !((pg->vsb.tex_es >> i) & 1);
++        const int vres_base = gst ? 336 : 176, vsamp_base = gst ? 36 : 18;
+         int res = vres_base + pg->vsb.tex_res[i];
+         const uint32_t *w = &s->st[4][res * 8];
+         uint32_t tb;
+-- 
+2.54.0
+
