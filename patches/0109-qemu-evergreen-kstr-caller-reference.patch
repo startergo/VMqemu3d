@@ -1,0 +1,37 @@
+From 90e63ed128b4cfa0bff6d0c1a9f4dac82c5a2d8f Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:37:01 +0100
+Subject: [PATCH] ati-evergreen: interned cache keys hold a reference for the
+ caller
+
+kstr returned a cache hit without a reference of the caller's.  The table
+is direct-mapped (1024 slots), so a later kstr call in the same draw (the
+pipeline key, the depth-state key) landing on the library key's slot
+released the only reference, and the library key was freed before
+gs_pre used it: SIGSEGV in objc_msgSend at gs_pre (staging197, a
+geometry-shader draw under 3DMark Vantage).  A hit now returns the string
+retained and autoreleased; every kstr caller runs inside an autorelease
+pool.  A miss was already safe (the formatter autoreleases).
+---
+ hw/display/ati-evergreen-metal.m | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index c34880cf5..b2788e51d 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -904,7 +904,10 @@ static uint32_t mip_levels(EgMetal *m, const EgMetalSurface *s, uint64_t *lo, ui
+     h ^= h >> 29;
+     unsigned j = (unsigned)(h % KSTR_N);
+     if (kstr_tab[j].s && !memcmp(kstr_tab[j].k, k, sizeof(kstr_tab[j].k))) {
+-        return kstr_tab[j].s;
++        /* the caller's reference: a later kstr call in the same draw (pk, zk, mip_key) that lands on slot j
++         * releases the table's, and a string held only by the table was then freed under the caller (SIGSEGV in
++         * objc_msgSend on lk in gs_pre).  A miss's string is autoreleased by make() already. */
++        return [[kstr_tab[j].s retain] autorelease];
+     }
+     NSString *v = make();
+     [kstr_tab[j].s release];
+-- 
+2.54.0
+

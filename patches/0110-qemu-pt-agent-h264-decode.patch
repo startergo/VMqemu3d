@@ -1,0 +1,543 @@
+From 9fce8635ef79673adfb4aee36b140b2841c0f90d Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:37:01 +0100
+Subject: [PATCH] pt-agent: H.264 decoding on the host for the guest's video
+ decoder plugin
+
+Three token-free pt-agent calls let a guest user program decode H.264
+through the host's VideoToolbox:
+
+  PTA_VDOPEN   struct pta_vdopen (size, SPS, PPS) -> session id
+  PTA_VDFRAME  struct pta_vdframe: one access unit (4-byte lengths, or
+               Annex-B start codes, converted) -> NV12 rows written into
+               the guest's luma / chroma planes
+  PTA_VDCLOSE  session id
+
+Every input page and every output row is probed before anything moves,
+so a guest page fault re-runs the call with no partial effect.  One
+VTDecompressionSession per guest session (16), decoding synchronously on
+the vCPU thread into 420YpCbCr8BiPlanarVideoRange buffers.  Sessions are
+closed by the guest, reclaimed after 600 s idle, or evicted least
+recently used when all 16 are in use; every close is logged.
+
+The guest side is a replacement for Apple's AMD decoder plugin
+(AMDRadeonVADriver), which refuses the HD 5870 and whose UVD path hangs
+the emulated GPU.  Through a proxy of that plugin, VideoDecodeAcceleration
+decodes test streams (720p main, 720p high with B-frames, 1080p high with
+4 slices) bit-exact against ffmpeg, and QuickTime Player X plays 1080p
+H.264 decoded on the host.  pt-agent-vdec.c is built on macOS hosts only.
+---
+ hw/i386/meson.build             |   5 +
+ hw/i386/pt-agent-vdec.c         | 235 ++++++++++++++++++++++++++++++++
+ hw/i386/pt-agent.c              | 142 +++++++++++++++++++
+ include/hw/i386/pt-agent-abi.h  |  28 +++-
+ include/hw/i386/pt-agent-vdec.h |  23 ++++
+ 5 files changed, 432 insertions(+), 1 deletion(-)
+ create mode 100644 hw/i386/pt-agent-vdec.c
+ create mode 100644 include/hw/i386/pt-agent-vdec.h
+
+diff --git a/hw/i386/meson.build b/hw/i386/meson.build
+index 752329fb0..6a1decd63 100644
+--- a/hw/i386/meson.build
++++ b/hw/i386/meson.build
+@@ -20,6 +20,11 @@ i386_ss.add(when: 'CONFIG_Q35', if_true: files('pc_q35.c'))
+ i386_ss.add(when: 'CONFIG_VMMOUSE', if_true: files('vmmouse.c'))
+ i386_ss.add(when: 'CONFIG_VMPORT', if_true: files('vmport.c'))
+ i386_ss.add(when: 'CONFIG_TCG', if_true: files('pt-agent.c'))
++if host_os == 'darwin'
++  # pt-agent's H.264 decoding for the guest's video decoder plugin (PTA_VDOPEN / PTA_VDFRAME)
++  pta_vtb = dependency('appleframeworks', modules: ['VideoToolbox', 'CoreMedia', 'CoreVideo', 'CoreFoundation'])
++  i386_ss.add(when: 'CONFIG_TCG', if_true: [files('pt-agent-vdec.c'), pta_vtb])
++endif
+ i386_ss.add(when: 'CONFIG_VTD', if_true: files('intel_iommu.c'))
+ i386_ss.add(when: 'CONFIG_SGX', if_true: files('sgx-epc.c','sgx.c'),
+                                 if_false: files('sgx-stub.c'))
+diff --git a/hw/i386/pt-agent-vdec.c b/hw/i386/pt-agent-vdec.c
+new file mode 100644
+index 000000000..637359207
+--- /dev/null
++++ b/hw/i386/pt-agent-vdec.c
+@@ -0,0 +1,235 @@
++/*
++ * pt-agent H.264 decoding on the host: one VTDecompressionSession per guest decoder session, decoding
++ * synchronously (DecodeFrame then WaitForAsynchronousFrames) into NV12 video-range pixel buffers.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <VideoToolbox/VideoToolbox.h>
++#include "hw/i386/pt-agent-vdec.h"
++
++#define NSESS 16
++#define IDLE_NS (600ull * 1000000000ull)    /* a session unused this long is reclaimed by the next open */
++
++typedef struct {
++    VTDecompressionSessionRef vt;
++    CMVideoFormatDescriptionRef fd;
++    CVPixelBufferRef out;               /* the frame's picture, from the output callback */
++    OSStatus st;
++    uint64_t used;                      /* CLOCK_MONOTONIC ns of the last open / frame */
++} Sess;
++
++static Sess sess[NSESS];
++static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
++
++static uint64_t now_ns(void)
++{
++    return clock_gettime_nsec_np(CLOCK_MONOTONIC);
++}
++
++/* under mu: session i's resources go (an application that exits without closing leaves its session open; the
++ * guest plugin closes at exit, these catch the rest) */
++static void drop(int i, const char *why)
++{
++    Sess *s = &sess[i];
++    VTDecompressionSessionInvalidate(s->vt);
++    CFRelease(s->vt);
++    CFRelease(s->fd);
++    if (s->out) {
++        CVPixelBufferRelease(s->out);
++    }
++    *s = (Sess){ 0 };
++    fprintf(stderr, "pt-agent: video decoder session %d closed (%s)\n", i + 1, why);
++}
++
++
++static void out_cb(void *ref, void *frame_ref, OSStatus st, VTDecodeInfoFlags flags, CVImageBufferRef img,
++                   CMTime pts, CMTime dur)
++{
++    Sess *s = frame_ref;
++    (void)ref; (void)flags; (void)pts; (void)dur;
++    s->st = st;
++    if (img && !st) {
++        if (s->out) {
++            CVPixelBufferRelease(s->out);
++        }
++        s->out = CVPixelBufferRetain(img);
++    }
++}
++
++static CFNumberRef num(int32_t v)
++{
++    return CFNumberCreate(NULL, kCFNumberSInt32Type, &v);
++}
++
++int pta_vdec_open(const uint8_t *sps, size_t sps_len, const uint8_t *pps, size_t pps_len, int32_t *status)
++{
++    const uint8_t *ps[2] = { sps, pps };
++    size_t pl[2] = { sps_len, pps_len };
++    CMVideoFormatDescriptionRef fd = NULL;
++    VTDecompressionSessionRef vt = NULL;
++    OSStatus st;
++    int id = 0;
++
++    st = CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, 2, ps, pl, 4, &fd);
++    if (!st) {
++        CFNumberRef f = num(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
++        const void *k[1] = { kCVPixelBufferPixelFormatTypeKey }, *v[1] = { f };
++        CFDictionaryRef attrs = CFDictionaryCreate(NULL, k, v, 1, &kCFTypeDictionaryKeyCallBacks,
++                                                   &kCFTypeDictionaryValueCallBacks);
++        VTDecompressionOutputCallbackRecord cb = { out_cb, NULL };
++        st = VTDecompressionSessionCreate(NULL, fd, NULL, attrs, &cb, &vt);
++        CFRelease(attrs);
++        CFRelease(f);
++    }
++    if (!st) {
++        uint64_t t = now_ns();
++        int lru = -1;
++        pthread_mutex_lock(&mu);
++        for (int i = 0; i < NSESS; i++) {
++            if (sess[i].vt && t - sess[i].used > IDLE_NS) {
++                drop(i, "idle");
++            }
++        }
++        for (int i = 0; i < NSESS && !id; i++) {
++            if (!sess[i].vt) {
++                id = i + 1;
++            } else if (lru < 0 || sess[i].used < sess[lru].used) {
++                lru = i;
++            }
++        }
++        if (!id && lru >= 0) {
++            drop(lru, "all sessions in use: least recently used");
++            id = lru + 1;
++        }
++        if (id) {
++            sess[id - 1] = (Sess){ .vt = vt, .fd = fd, .used = t };
++        }
++        pthread_mutex_unlock(&mu);
++    }
++    if (!id) {
++        if (vt) {
++            VTDecompressionSessionInvalidate(vt);
++            CFRelease(vt);
++        }
++        if (fd) {
++            CFRelease(fd);
++        }
++    }
++    *status = st;
++    return id;
++}
++
++static Sess *get(int sid)
++{
++    return sid >= 1 && sid <= NSESS && sess[sid - 1].vt ? &sess[sid - 1] : NULL;
++}
++
++/* an Annex-B access unit (00 00 01 / 00 00 00 01 start codes; the guest plugin's bitstream buffer holds these)
++ * -> the same NAL units with 4-byte big-endian lengths, in a new buffer (*out, freed by the caller) */
++static size_t annexb_to_avcc(const uint8_t *d, size_t n, uint8_t **out)
++{
++    uint8_t *o = malloc(n + 4 * (n / 3 + 1));
++    size_t on = 0, i = 0;
++
++    while (i + 3 <= n) {
++        if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1) {
++            size_t st = i + 3, e = st;
++            while (e + 3 <= n && !(d[e] == 0 && d[e + 1] == 0 && (d[e + 2] == 1 || (d[e + 2] == 0 && e + 3 < n &&
++                                                                                     d[e + 3] == 1)))) {
++                e++;
++            }
++            if (e + 3 > n) {
++                e = n;
++            }
++            size_t ne = e;
++            while (ne > st && !d[ne - 1]) {
++                ne--;
++            }
++            size_t l = ne - st;
++            if (l) {
++                o[on] = l >> 24; o[on + 1] = l >> 16; o[on + 2] = l >> 8; o[on + 3] = l;
++                memcpy(o + on + 4, d + st, l);
++                on += 4 + l;
++            }
++            i = e;
++        } else {
++            i++;
++        }
++    }
++    *out = o;
++    return on;
++}
++
++int pta_vdec_frame(int sid, const uint8_t *data, size_t len, int32_t *status, PtaVdecEmit emit, void *opaque)
++{
++    uint8_t *conv = NULL;
++    if (len >= 4 && !data[0] && !data[1] && (data[2] == 1 || (!data[2] && data[3] == 1))) {
++        len = annexb_to_avcc(data, len, &conv);
++        data = conv;
++    }
++    Sess *s;
++    CMBlockBufferRef bb = NULL;
++    CMSampleBufferRef sb = NULL;
++    OSStatus st;
++    int n = 0;
++
++    pthread_mutex_lock(&mu);
++    s = get(sid);
++    if (!s) {
++        pthread_mutex_unlock(&mu);
++        free(conv);
++        return -1;
++    }
++    st = CMBlockBufferCreateWithMemoryBlock(NULL, (void *)data, len, kCFAllocatorNull, NULL, 0, len, 0, &bb);
++    if (!st) {
++        st = CMSampleBufferCreateReady(NULL, bb, s->fd, 1, 0, NULL, 1, &len, &sb);
++    }
++    s->used = now_ns();
++    if (!st) {
++        VTDecodeInfoFlags info = 0;
++        s->st = 0;
++        st = VTDecompressionSessionDecodeFrame(s->vt, sb, 0, s, &info);
++        if (!st) {
++            st = VTDecompressionSessionWaitForAsynchronousFrames(s->vt);
++        }
++        if (!st) {
++            st = s->st;
++        }
++    }
++    if (!st && s->out) {
++        CVPixelBufferRef pb = s->out;
++        s->out = NULL;
++        if (CVPixelBufferGetPlaneCount(pb) == 2 && !CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly)) {
++            emit(opaque, CVPixelBufferGetBaseAddressOfPlane(pb, 0), CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
++                 CVPixelBufferGetBaseAddressOfPlane(pb, 1), CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
++                 (uint32_t)CVPixelBufferGetWidth(pb), (uint32_t)CVPixelBufferGetHeight(pb));
++            CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
++            n = 1;
++        }
++        CVPixelBufferRelease(pb);
++    }
++    if (sb) {
++        CFRelease(sb);
++    }
++    if (bb) {
++        CFRelease(bb);
++    }
++    pthread_mutex_unlock(&mu);
++    free(conv);
++    *status = st;
++    return n;
++}
++
++void pta_vdec_close(int sid)
++{
++    pthread_mutex_lock(&mu);
++    if (get(sid)) {
++        drop(sid - 1, "closed by the guest");
++    }
++    pthread_mutex_unlock(&mu);
++}
+diff --git a/hw/i386/pt-agent.c b/hw/i386/pt-agent.c
+index a69cadd46..976821bb1 100644
+--- a/hw/i386/pt-agent.c
++++ b/hw/i386/pt-agent.c
+@@ -32,6 +32,9 @@
+ #include "ui/console.h"
+ #include "hw/i386/pt-agent.h"
+ #include "hw/i386/pt-agent-abi.h"
++#ifdef __APPLE__
++#include "hw/i386/pt-agent-vdec.h"
++#endif
+ 
+ #define TYPE_PT_AGENT "pt-agent"
+ OBJECT_DECLARE_SIMPLE_TYPE(PtAgent, PT_AGENT)
+@@ -619,6 +622,140 @@ static int log_call(PtAgent *a, CPUX86State *env, uint64_t ptr, uint64_t n, uint
+     return PTA_OK;
+ }
+ 
++#ifdef __APPLE__
++/* ---- PTA_VDOPEN / PTA_VDFRAME / PTA_VDCLOSE: H.264 decoding on the host for the guest's decoder plugin ---- */
++
++typedef struct {                        /* a probed piece of guest memory: host address, bytes */
++    void *h;
++    uint32_t n;
++} VdSeg;
++
++/* probe [va, va + n) page by page into segs (from *k); an unmapped page raises the guest's page fault and the
++ * CPUID runs again (nothing has moved: every probe of a call precedes the decode) */
++static int vd_probe(CPUX86State *env, uint64_t va, uint32_t n, MMUAccessType access, uintptr_t ra, VdSeg *segs,
++                    size_t *k, size_t max)
++{
++    int idx = cpu_mmu_index(env_cpu(env), false);
++
++    if (va + n < va) {
++        return PTA_INVALID;
++    }
++    while (n) {
++        uint32_t c = MIN(n, TARGET_PAGE_SIZE - (va & ~TARGET_PAGE_MASK));
++        void *h;
++        if (*k >= max) {
++            return PTA_INVALID;
++        }
++        h = probe_access(env, va, c, access, idx, ra);
++        if (!h) {
++            return PTA_FAULT;
++        }
++        segs[(*k)++] = (VdSeg){ h, c };
++        va += c;
++        n -= c;
++    }
++    return PTA_OK;
++}
++
++typedef struct {
++    VdSeg *rows;                        /* the luma rows' segments, then the chroma rows' */
++    size_t *row_first;                  /* per row (luma height, then chroma height / 2): its first segment */
++    uint32_t width, height;
++} VdOut;
++
++static void vd_emit(void *opaque, const uint8_t *luma, size_t lp, const uint8_t *chroma, size_t cp, uint32_t w,
++                    uint32_t h)
++{
++    VdOut *o = opaque;
++    uint32_t rows = o->height + o->height / 2;
++
++    for (uint32_t r = 0; r < rows; r++) {
++        bool c = r >= o->height;
++        uint32_t y = c ? r - o->height : r;
++        const uint8_t *src = c ? chroma + (size_t)y * cp : luma + (size_t)y * lp;
++        uint32_t need = MIN(o->width, w);
++        if (y >= (c ? h / 2 : h)) {
++            continue;
++        }
++        for (size_t s = o->row_first[r]; s < o->row_first[r + 1] && need; s++) {
++            uint32_t k = MIN(need, o->rows[s].n);
++            memcpy(o->rows[s].h, src, k);
++            src += k;
++            need -= k;
++        }
++    }
++}
++
++static int vd_call(CPUX86State *env, uint32_t op, uint32_t id, uint64_t ptr, uint32_t r[3], uintptr_t ra,
++                   void **host)
++{
++    int rc;
++
++    if (op == PTA_VDCLOSE) {
++        pta_vdec_close(id);
++        return PTA_OK;
++    }
++    if (op == PTA_VDOPEN) {
++        struct pta_vdopen o;
++        int32_t st = 0;
++        rc = pages(env, ptr, sizeof o, MMU_DATA_LOAD, ra, host);
++        if (rc) {
++            return rc;
++        }
++        copy_pages(ptr, &o, sizeof o, false, host);
++        if (!o.sps_len || o.sps_len > PTA_VD_PS_MAX || !o.pps_len || o.pps_len > PTA_VD_PS_MAX) {
++            return PTA_INVALID;
++        }
++        r[0] = pta_vdec_open(o.sps, o.sps_len, o.pps, o.pps_len, &st);
++        r[1] = (uint32_t)st;
++        info_report("pt-agent: video decoder session %u for %ux%u (sps %u, pps %u bytes): status %d", r[0], o.width,
++                    o.height, o.sps_len, o.pps_len, (int)st);
++        return r[0] ? PTA_OK : PTA_HOSTIO;
++    }
++    /* PTA_VDFRAME */
++    struct pta_vdframe f;
++    rc = pages(env, ptr, sizeof f, MMU_DATA_LOAD, ra, host);
++    if (rc) {
++        return rc;
++    }
++    copy_pages(ptr, &f, sizeof f, false, host);
++    if (!f.data_len || f.data_len > PTA_VD_DATA_MAX || !f.width || !f.height || f.width > PTA_VD_DIM_MAX ||
++        f.height > PTA_VD_DIM_MAX || (f.height & 1) || f.luma_pitch < f.width || f.chroma_pitch < f.width) {
++        return PTA_INVALID;
++    }
++    uint32_t rows = f.height + f.height / 2;
++    size_t in_max = f.data_len / TARGET_PAGE_SIZE + 2, out_max = (size_t)rows * (f.width / TARGET_PAGE_SIZE + 2);
++    g_autofree VdSeg *in = g_new(VdSeg, in_max);
++    g_autofree VdSeg *out = g_new(VdSeg, out_max);
++    g_autofree size_t *first = g_new(size_t, rows + 1);
++    g_autofree uint8_t *data = g_malloc(f.data_len);
++    size_t nin = 0, nout = 0;
++    rc = vd_probe(env, f.data, f.data_len, MMU_DATA_LOAD, ra, in, &nin, in_max);
++    for (uint32_t i = 0; !rc && i < rows; i++) {
++        uint64_t va = i < f.height ? f.luma + (uint64_t)i * f.luma_pitch
++                                   : f.chroma + (uint64_t)(i - f.height) * f.chroma_pitch;
++        first[i] = nout;
++        rc = vd_probe(env, va, f.width, MMU_DATA_STORE, ra, out, &nout, out_max);
++    }
++    if (rc) {
++        return rc;
++    }
++    first[rows] = nout;
++    for (size_t i = 0, o = 0; i < nin; o += in[i].n, i++) {
++        memcpy(data + o, in[i].h, in[i].n);
++    }
++    VdOut vo = { out, first, f.width, f.height };
++    int32_t st = 0;
++    int n = pta_vdec_frame(id, data, f.data_len, &st, vd_emit, &vo);
++    if (n < 0) {
++        return PTA_INVALID;
++    }
++    r[0] = (uint32_t)st;
++    r[1] = (uint32_t)n;
++    return st ? PTA_HOSTIO : PTA_OK;
++}
++#endif
++
+ static int call(PtAgent *a, CPUX86State *env, uint32_t op, uint32_t token, uint32_t id, uint64_t ptr, uint64_t a1,
+                 uint64_t a2, uint32_t r[3], uintptr_t ra)
+ {
+@@ -642,6 +779,11 @@ static int call(PtAgent *a, CPUX86State *env, uint32_t op, uint32_t token, uint3
+     if (op == PTA_LOG) {
+         return log_call(a, env, ptr, a1, a2, r, ra, host);
+     }
++#ifdef __APPLE__
++    if (op == PTA_VDOPEN || op == PTA_VDFRAME || op == PTA_VDCLOSE) {
++        return vd_call(env, op, id, ptr, r, ra, host);
++    }
++#endif
+     if (!a->token || token != a->token) {
+         return PTA_DENIED;
+     }
+diff --git a/include/hw/i386/pt-agent-abi.h b/include/hw/i386/pt-agent-abi.h
+index 6d576e15a..bdbe8c6a6 100644
+--- a/include/hw/i386/pt-agent-abi.h
++++ b/include/hw/i386/pt-agent-abi.h
+@@ -17,6 +17,8 @@
+ #ifndef PT_AGENT_ABI_H
+ #define PT_AGENT_ABI_H
+ 
++#include <stdint.h>
++
+ #define PTA_MAGIC 0x50544147u           /* 'PTAG' */
+ #define PTA_VERSION 2u                  /* 2: PTA_XEXPORT (guest file -> host); a version-1 agent only receives */
+ #define PTA_CHUNK 65536u                /* XCHUNK: the guest's buffer is this large */
+@@ -63,10 +65,34 @@ enum {                                  /* op in ECX */
+     PTA_EXCHUNK,    /* RSI id, R8 offset, R9 length (1..PTA_CHUNK), RDX data: in order from 0, no gaps or re-sends */
+     PTA_EXCOMMIT,   /* RSI id, RDX sha256[32] of what the guest read: the host checks size and hash, then publishes
+                      * into the chosen folder without replacing a file ("name 2.ext") */
+-    PTA_LOG         /* RDX buffer, R8 its length (1..PTA_LOG_MAX), R9 how many of its first bytes are the tag
++    PTA_LOG,        /* RDX buffer, R8 its length (1..PTA_LOG_MAX), R9 how many of its first bytes are the tag
+                      * (0..PTA_TAG_MAX; 0 = "log"); the rest is text, one or more lines, for the host's log as
+                      * "guest[tag]: line".  No token: guest test programs call it (guest/agent/ptlog.h).
+                      * -> PTA_OK with EBX PTA_MAGIC (without a host the CPUID leaf answers something else) */
++    PTA_VDOPEN,     /* RDX struct pta_vdopen: an H.264 decoder session on the host (VideoToolbox) for these parameter
++                     * sets -> EBX session id (1..PTA_VD_SESSIONS), ECX the host's OSStatus.  No token: any guest
++                     * user program (the guest's video decoder plugin runs in the decoding application) */
++    PTA_VDFRAME,    /* RSI session, RDX struct pta_vdframe: decode one access unit (NAL units with 4-byte big-endian
++                     * lengths) and write the picture as NV12 into the guest's luma / chroma rows -> EBX the host's
++                     * OSStatus, ECX 1 when a picture was written.  PTA_HOSTIO when the host decoder failed */
++    PTA_VDCLOSE     /* RSI session */
++};
++
++#define PTA_VD_PS_MAX 256u              /* SPS / PPS bytes each (NAL header included, no start code) */
++#define PTA_VD_DATA_MAX (4u << 20)      /* access unit bytes */
++#define PTA_VD_SESSIONS 16u
++#define PTA_VD_DIM_MAX 4096u
++
++struct pta_vdopen {                     /* 528 bytes */
++    uint32_t width, height, sps_len, pps_len;
++    uint8_t sps[PTA_VD_PS_MAX], pps[PTA_VD_PS_MAX];
++};
++
++struct pta_vdframe {                    /* 48 bytes; addresses are guest user virtual addresses */
++    uint64_t data;                      /* the access unit */
++    uint32_t data_len, flags;           /* flags: 0 */
++    uint64_t luma, chroma;              /* NV12 planes: width bytes x height rows, width x height / 2 rows */
++    uint32_t luma_pitch, chroma_pitch, width, height;
+ };
+ 
+ /* XDONE guest status (Ptolemy's receive() codes, plus export): 2 bad header, 3 cancelled, 4 chunk, 5 no space,
+diff --git a/include/hw/i386/pt-agent-vdec.h b/include/hw/i386/pt-agent-vdec.h
+new file mode 100644
+index 000000000..0e9854b76
+--- /dev/null
++++ b/include/hw/i386/pt-agent-vdec.h
+@@ -0,0 +1,23 @@
++/*
++ * pt-agent H.264 decoding on the host (VideoToolbox) for the guest's video decoder plugin (PTA_VDOPEN /
++ * PTA_VDFRAME / PTA_VDCLOSE).  Sessions are numbered 1..PTA_VD_SESSIONS; calls come from vCPU threads.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef PT_AGENT_VDEC_H
++#define PT_AGENT_VDEC_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++/* the decoded picture, NV12: called once per output frame while its planes are locked */
++typedef void (*PtaVdecEmit)(void *opaque, const uint8_t *luma, size_t luma_pitch, const uint8_t *chroma,
++                            size_t chroma_pitch, uint32_t width, uint32_t height);
++
++/* -> session id, 0 on failure; *status the host's OSStatus */
++int pta_vdec_open(const uint8_t *sps, size_t sps_len, const uint8_t *pps, size_t pps_len, int32_t *status);
++/* decode one access unit synchronously -> pictures emitted (0 or 1); *status the host's OSStatus; -1: no session */
++int pta_vdec_frame(int sid, const uint8_t *data, size_t len, int32_t *status, PtaVdecEmit emit, void *opaque);
++void pta_vdec_close(int sid);
++
++#endif
+-- 
+2.54.0
+

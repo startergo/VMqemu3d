@@ -17,6 +17,8 @@
 #ifndef PT_AGENT_ABI_H
 #define PT_AGENT_ABI_H
 
+#include <stdint.h>
+
 #define PTA_MAGIC 0x50544147u           /* 'PTAG' */
 #define PTA_VERSION 2u                  /* 2: PTA_XEXPORT (guest file -> host); a version-1 agent only receives */
 #define PTA_CHUNK 65536u                /* XCHUNK: the guest's buffer is this large */
@@ -63,10 +65,34 @@ enum {                                  /* op in ECX */
     PTA_EXCHUNK,    /* RSI id, R8 offset, R9 length (1..PTA_CHUNK), RDX data: in order from 0, no gaps or re-sends */
     PTA_EXCOMMIT,   /* RSI id, RDX sha256[32] of what the guest read: the host checks size and hash, then publishes
                      * into the chosen folder without replacing a file ("name 2.ext") */
-    PTA_LOG         /* RDX buffer, R8 its length (1..PTA_LOG_MAX), R9 how many of its first bytes are the tag
+    PTA_LOG,        /* RDX buffer, R8 its length (1..PTA_LOG_MAX), R9 how many of its first bytes are the tag
                      * (0..PTA_TAG_MAX; 0 = "log"); the rest is text, one or more lines, for the host's log as
                      * "guest[tag]: line".  No token: guest test programs call it (guest/agent/ptlog.h).
                      * -> PTA_OK with EBX PTA_MAGIC (without a host the CPUID leaf answers something else) */
+    PTA_VDOPEN,     /* RDX struct pta_vdopen: an H.264 decoder session on the host (VideoToolbox) for these parameter
+                     * sets -> EBX session id (1..PTA_VD_SESSIONS), ECX the host's OSStatus.  No token: any guest
+                     * user program (the guest's video decoder plugin runs in the decoding application) */
+    PTA_VDFRAME,    /* RSI session, RDX struct pta_vdframe: decode one access unit (NAL units with 4-byte big-endian
+                     * lengths) and write the picture as NV12 into the guest's luma / chroma rows -> EBX the host's
+                     * OSStatus, ECX 1 when a picture was written.  PTA_HOSTIO when the host decoder failed */
+    PTA_VDCLOSE     /* RSI session */
+};
+
+#define PTA_VD_PS_MAX 256u              /* SPS / PPS bytes each (NAL header included, no start code) */
+#define PTA_VD_DATA_MAX (4u << 20)      /* access unit bytes */
+#define PTA_VD_SESSIONS 16u
+#define PTA_VD_DIM_MAX 4096u
+
+struct pta_vdopen {                     /* 528 bytes */
+    uint32_t width, height, sps_len, pps_len;
+    uint8_t sps[PTA_VD_PS_MAX], pps[PTA_VD_PS_MAX];
+};
+
+struct pta_vdframe {                    /* 48 bytes; addresses are guest user virtual addresses */
+    uint64_t data;                      /* the access unit */
+    uint32_t data_len, flags;           /* flags: 0 */
+    uint64_t luma, chroma;              /* NV12 planes: width bytes x height rows, width x height / 2 rows */
+    uint32_t luma_pitch, chroma_pitch, width, height;
 };
 
 /* XDONE guest status (Ptolemy's receive() codes, plus export): 2 bad header, 3 cancelled, 4 chunk, 5 no space,
