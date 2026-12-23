@@ -225,3 +225,5 @@
 0121-qemu-evergreen-buffer-uploads-cpu.patch
 # 0122 2026-12-23: QEMU ab210a73b: geometry rings kept from draw to draw, ES / GS run once per draw, larger pending-write list — applies after 0121
 0122-qemu-evergreen-geometry-rings.patch
+# 0123 2026-12-23: QEMU 42c10f6bc: COLOR / FMT_2_10_10_10 (R10G10B10A2) as target and texture — applies after 0122
+0123-qemu-evergreen-rgb10a2.patch

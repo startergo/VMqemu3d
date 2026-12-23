@@ -1,0 +1,53 @@
+From 42c10f6bc9b900e3696e359dcf09b9a44f350aa3 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:18:11 -0500
+Subject: [PATCH 4/4] ati-evergreen: the 2_10_10_10 format
+
+Draws to COLOR_2_10_10_10 (R10G10B10A2 and B10G10R10A2) were refused, and
+so were textures of the format. Its bits are those of Metal's RGB10A2.
+
+A test of clears, draws, blending and uploads: 34614 wrong values before,
+none now.
+---
+ hw/display/ati-evergreen-stub.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 7ed4c11c0..f1c3ab64a 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -2493,6 +2493,7 @@ static int eg_tex_fmt_u(uint32_t f, uint32_t num, uint32_t *bpp)
+     }
+     switch (f) {        /* SQ_TEX_RESOURCE_WORD7 DATA_FORMAT (r600 FMT_*) */
+     case 0x1a: *bpp = 4; return EGM_RGBA8;      /* byte order x, y, z, w: DST_SEL picks the channels */
++    case 0x19: *bpp = 4; return EGM_RGB10A2;    /* FMT_2_10_10_10: X the low 10 bits (R10G10B10A2; BGR by DST_SEL) */
+     case 0x1b: *bpp = 4; return EGM_RGB10A2;    /* FMT_10_10_10_2: X 10 bits low = Metal r (RGB10, RGB10_A2) */
+     case 0x34: case 0x35: *bpp = 4; return EGM_RGBA8;   /* BC4 / BC5 (RGTC, ATI's 3Dc / LATC): decoded on
+                                                           * the CPU like BC1-3 (eg_bc_decode); the SIGNED
+@@ -3795,6 +3796,14 @@ static int eg_cb_format(uint32_t info, uint32_t osw[4], uint32_t *bpp, char *why
+          * Swap 0 is the table's STD. */
+         f = EGM_RGB10A2;
+         *bpp = 4;
++    } else if (fmt == 0x19 && num == 0 && swap < 2) {
++        /* COLOR_2_10_10_10: R10G10B10A2 (Mesa r600_translate_colorformat), X in the low 10 bits = Metal's RGB10A2 as it
++         * is, no staging; COMP_SWAP ALT: B10G10R10A2 */
++        f = EGM_RGB10A2;
++        if (swap == 1) {
++            memcpy(osw, bgra, sizeof(bgra));
++        }
++        *bpp = 4;
+     } else if (fmt == 0x16 && num == 7 && swap == 0) {
+         /* COLOR_10_11_11_FLOAT: the R11F_G11F_B10F upload (CB_COLOR0_INFO 01407258).  X, Y, Z in the
+          * r, g, b of Metal's RG11B10Float (Mesa: swap STD) */
+@@ -5959,7 +5968,7 @@ have_programs:
+      * fragment-side encode would store clamp(2*encode(0.3)) = 1.0 — measured 2026-11-29). */
+     md.degamma = !!(CTX(0x28808) & 8);
+     md.rt.srgb = md.degamma;
+-    if (md.rt.fmt == EGM_RGB10A2) {
++    if (md.rt.fmt == EGM_RGB10A2 && fmt == 0x1b) {
+         /* COLOR_10_10_10_2 target (the RGB10 / RGB10_A2 texture upload draws, the generatemipmap RGB10 levels,
+          * the FBO clears): the words the guest reads pack r[31:22] g[21:12] b[11:2] a[1:0] (the resource
+          * decode's numbering, measured 2026-11-26) and no Metal format matches them, so the draw renders into
+-- 
+2.54.0
+
