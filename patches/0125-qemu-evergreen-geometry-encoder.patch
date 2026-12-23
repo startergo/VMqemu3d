@@ -1,0 +1,171 @@
+From 2caff93b3cd1c5308b2fc363daa1fe4d99ab4a6d Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:18:38 -0500
+Subject: [PATCH 2/3] ati-evergreen: one encoder for consecutive geometry
+ passes
+
+Each run of a geometry or recording vertex program opened its own render
+encoder. Consecutive ones now share an encoder, with a memory barrier
+between the vertex stages.
+
+Recording 2000 small passes: 0.055 -> 0.019 ms a pass. 3DMark Vantage:
+cloth test 9.3 -> 14.5 fps, particle test 21.4 -> 28.4 fps, graphics test
+2 18.5 -> 22.3 fps.
+---
+ hw/display/ati-evergreen-metal.m | 75 +++++++++++++++++++-------------
+ 1 file changed, 45 insertions(+), 30 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 801e1b04a..dab0b2cc8 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -28,6 +28,9 @@
+     NSMutableDictionary *pipes;     /* key/format/blend/mask -> MTLRenderPipelineState */
+     id<MTLTexture> sotex;           /* the streamout pass's dummy 1x1 attachment (see eg_metal_so) */
+     id<MTLBuffer> so_gsvs;          /* the GSVS ring of the last eg_metal_gs_records (buffer 10 of its egso passes) */
++    /* the vertex-only passes (ES, GS, streamout) share one open encoder, a barrier between them (vs_enc) */
++    id<MTLRenderCommandEncoder> venc;
++    uint32_t venc_n;                /* passes in it */
+     id<MTLBuffer> gsring[3];        /* the ES's, the GS's and the raster list's buffers (gs_pre) */
+     id<MTLBuffer> so_gsx;           /* and the raster list, for a fixed-count GS (eg_metal_gs_list) */
+     NSMutableDictionary *ztex;
+@@ -1294,6 +1297,16 @@ static void rt_blit(EgMetal *m, id<MTLCommandBuffer> cb, id<MTLTexture> dst, id<
+ 
+ static void enc_close(EgMetal *m)
+ {
++    if (m->venc) {
++        id<MTLRenderCommandEncoder> v = m->venc;
++        m->venc = nil;
++        if (!atomic_load(&m->no_fence)) [v updateFence:m->fence[~m->nenc & 1] afterStages:MTLRenderStageVertex];
++        [v endEncoding];
++        [v release];
++        m->nenc++;
++        m->cur_n += m->venc_n;      /* (no flush from here: vs_enc keeps the batch bounded) */
++        m->venc_n = 0;
++    }
+     if (!m->enc) {
+         return;
+     }
+@@ -2235,6 +2248,36 @@ static bool vtex_make(EgMetal *m, const EgMetalDraw *d, id<MTLTexture> *vtex, id
+     return lib;
+ }
+ 
++/* the encoder for a vertex-only pass.  A pass of its own for each of them (three a geometry streamout draw) was most of
++ * the CP thread's time in 3DMark Vantage's cloth: consecutive ones share an encoder, each behind a barrier, since it
++ * reads what the one before wrote (rings, records in VRAM as vertices or buffer textures).  Anything else ends it
++ * (cb_begin, a flush).  Bindings: every pass sets all it reads. */
++static id<MTLRenderCommandEncoder> vs_enc(EgMetal *m)
++{
++    if (m->venc && m->cur_n + m->venc_n >= EG_BATCH) {
++        eg_metal_flush(m);
++    }
++    if (m->venc) {
++        [m->venc memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
++                            afterStages:MTLRenderStageVertex beforeStages:MTLRenderStageVertex];
++    } else {
++        if (!m->sotex) {
++            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
++                                                                                      width:1 height:1 mipmapped:NO];
++            td.usage = MTLTextureUsageRenderTarget;
++            m->sotex = [m->dev newTextureWithDescriptor:td];
++        }
++        id<MTLCommandBuffer> cb = cb_begin(m);      /* (ends any open pass) */
++        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++        rp.colorAttachments[0].texture = m->sotex;  /* (without an attachment the vertex stage does not run) */
++        m->venc = [[cb renderCommandEncoderWithDescriptor:rp] retain];
++        m->venc.label = @"vertex-only passes";
++        if (!atomic_load(&m->no_fence)) [m->venc waitForFence:m->fence[m->nenc & 1] beforeStages:MTLRenderStageVertex];
++    }
++    m->venc_n++;
++    return m->venc;
++}
++
+ /* the ES and GS passes of a geometry-shader draw (EgMetalDraw.gs): two vertex-only render passes over the draw's
+  * library (eges, eggs), the way the streamout pass runs its vertex stage (dummy attachment m->sotex: a vertex-only
+  * pass without one does not run on this host).  The rings are private scratch buffers per draw: ESGS gs_count x
+@@ -2272,12 +2315,6 @@ static int gs_pre(EgMetal *m, const EgMetalDraw *d, id<MTLLibrary> lib, NSString
+             [pp[i] release];
+         }
+     }
+-    if (!m->sotex) {
+-        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+-                                                                                  width:1 height:1 mipmapped:NO];
+-        td.usage = MTLTextureUsageRenderTarget;
+-        m->sotex = [m->dev newTextureWithDescriptor:td];
+-    }
+     uint32_t nprim = d->gsa[4], mv = d->gsa[3], ok = d->gsa[6];
+     uint32_t ns = ok == 2 ? mv * 3 : ok == 1 ? mv * 2 : mv;
+     size_t le = MAX((size_t)d->gs_count * d->gsa[0] * 4, 16), lg = MAX((size_t)nprim * d->gsa[1] * 4, 16);
+@@ -2302,13 +2339,8 @@ static int gs_pre(EgMetal *m, const EgMetalDraw *d, id<MTLLibrary> lib, NSString
+         return -1;
+     }
+     static const float zero[4] = { 0 };
+-    id<MTLCommandBuffer> cb = cb_begin(m);      /* (ends any open pass) */
+     for (int i = 0; i < 2; i++) {
+-        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+-        rp.colorAttachments[0].texture = m->sotex;
+-        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+-        enc.label = i ? @"geometry GS" : @"geometry ES";
+-        if (!atomic_load(&m->no_fence)) [enc waitForFence:m->fence[m->nenc & 1] beforeStages:MTLRenderStageVertex];
++        id<MTLRenderCommandEncoder> enc = vs_enc(m);
+         [enc setRenderPipelineState:pp[i]];
+         [enc setVertexBytes:d->cf length:512 * 16 atIndex:0];
+         {
+@@ -2360,7 +2392,6 @@ static int gs_pre(EgMetal *m, const EgMetalDraw *d, id<MTLLibrary> lib, NSString
+             [enc setVertexBuffer:gsx offset:0 atIndex:11];
+             [enc drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:nprim];
+         }
+-        [enc endEncoding];
+     }
+     *gsvs_out = gsvs;
+     *gsx_out = gsx;
+@@ -3642,12 +3673,6 @@ int eg_metal_so(EgMetal *m, const EgMetalDraw *d, uint32_t count, void *so, uint
+             [m->pipes setObject:pipe forKey:lk];
+             [pipe release];
+         }
+-        if (!m->sotex) {
+-            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+-                                                                                      width:1 height:1 mipmapped:NO];
+-            td.usage = MTLTextureUsageRenderTarget;
+-            m->sotex = [m->dev newTextureWithDescriptor:td];
+-        }
+         id<MTLBuffer> sob = nil;
+         void *sc = NULL;
+         if (!so) {
+@@ -3676,12 +3701,7 @@ int eg_metal_so(EgMetal *m, const EgMetalDraw *d, uint32_t count, void *so, uint
+             [sob release];
+             return -1;
+         }
+-        id<MTLCommandBuffer> cb = cb_begin(m);      /* (ends any open pass) */
+-        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+-        rp.colorAttachments[0].texture = m->sotex; /* the attachment that makes the vertex stage run (above) */
+-        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+-        enc.label = @"streamout";
+-        if (!atomic_load(&m->no_fence)) [enc waitForFence:m->fence[m->nenc & 1] beforeStages:MTLRenderStageVertex];
++        id<MTLRenderCommandEncoder> enc = vs_enc(m);
+         [enc setRenderPipelineState:pipe];
+         static const float zero[4] = { 0 };
+         [enc setVertexBytes:d->cf length:512 * 16 atIndex:0];
+@@ -3725,8 +3745,6 @@ int eg_metal_so(EgMetal *m, const EgMetalDraw *d, uint32_t count, void *so, uint
+         [enc setVertexBuffer:sob offset:so ? 0 : vram_off atIndex:7];
+         if (d->gs) {        /* the copy shader's records: the GSVS ring and the GL-order list (egso's R0.x) */
+             if (!m->so_gsvs || (d->gsl_gpu ? !m->so_gsx : !d->gsl || !d->gsl_n)) {
+-                [enc endEncoding];
+-                cb_end(m, cb);
+                 [sob release];
+                 snprintf(why, why_len, "geometry streamout without its records");
+                 return -1;
+@@ -3739,10 +3757,7 @@ int eg_metal_so(EgMetal *m, const EgMetalDraw *d, uint32_t count, void *so, uint
+         }
+         uint32_t sop[4] = { off_dw, stride_dw, (uint32_t)(len / 4), buf };   /* uint4 in MSL: 16 bytes */
+         [enc setVertexBytes:sop length:16 atIndex:8];
+-        if (!atomic_load(&m->no_fence)) [enc updateFence:m->fence[~m->nenc & 1] afterStages:MTLRenderStageVertex];
+         [enc drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:count];
+-        [enc endEncoding];
+-        cb_end(m, cb);
+         if (so) {
+             eg_metal_sync(m);       /* the records are CPU-visible now */
+             memcpy(so, sc, len);
+-- 
+2.54.0
+

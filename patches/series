@@ -229,3 +229,5 @@
 0123-qemu-evergreen-rgb10a2.patch
 # 0124 2026-12-23: QEMU f2cb604d0: Z_16 depth surfaces as Depth16Unorm planes — applies after 0123
 0124-qemu-evergreen-depth16.patch
+# 0125 2026-12-23: QEMU 2caff93b3: consecutive geometry / recording passes share one encoder — applies after 0124
+0125-qemu-evergreen-geometry-encoder.patch
