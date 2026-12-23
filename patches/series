@@ -223,3 +223,5 @@
 0120-qemu-evergreen-cp-dma.patch
 # 0121 2026-12-23: QEMU c7391a445: buffer uploads bounded by the copy program's code and done by the CPU — applies after 0120
 0121-qemu-evergreen-buffer-uploads-cpu.patch
+# 0122 2026-12-23: QEMU ab210a73b: geometry rings kept from draw to draw, ES / GS run once per draw, larger pending-write list — applies after 0121
+0122-qemu-evergreen-geometry-rings.patch

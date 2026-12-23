@@ -1,0 +1,226 @@
+From ab210a73b5de56d520a28b6b8d762e05fffa5eb8 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:18:11 -0500
+Subject: [PATCH 3/4] ati-evergreen: geometry passes reuse their rings and run
+ once
+
+Every geometry draw made three new Metal buffers. Keep them from draw to
+draw. A draw that records its primitives and rasterizes them ran its ES
+and GS twice; the raster pass now takes the rings of the first run.
+
+Keep one entry for a range that queued draws write again, and more of
+them: a full list made every access to video memory wait for everything
+queued.
+
+3DMark Vantage: cloth test 4.3 -> 9.3 fps, graphics tests 8.6 -> 10.7 and
+15.2 -> 18.5 fps.
+---
+ hw/display/ati-evergreen-metal.h |  1 +
+ hw/display/ati-evergreen-metal.m | 41 +++++++++++++++++++++++++-------
+ hw/display/ati-evergreen-stub.c  | 30 +++++++++++++++--------
+ 3 files changed, 53 insertions(+), 19 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index a6b9bd239..1b675bfe1 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -252,6 +252,7 @@ typedef struct EgMetalDraw {
+      * gsa[4] primitives run before the raster pass, which then draws the GS's list (nverts entries).  gsa is the
+      * MSL's constant uint4 gsa[2] (ati-evergreen-shader.h) */
+     int gs;
++    int gs_ran;                     /* the ES and GS passes of this draw ran for its streamout: their rings are used again */
+     uint32_t gs_count;
+     /* a tessellation draw (DI_PT_PATCH, EgxGsIn.tess): the LS pass over ts_count draw vertices and the HS pass over
+      * ta[4] x ta[2] (patch, output CP) run before the raster pass, which draws ta[4] Metal patches with the DS as
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index d5c16a91f..6d9baa616 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -28,6 +28,7 @@
+     NSMutableDictionary *pipes;     /* key/format/blend/mask -> MTLRenderPipelineState */
+     id<MTLTexture> sotex;           /* the streamout pass's dummy 1x1 attachment (see eg_metal_so) */
+     id<MTLBuffer> so_gsvs;          /* the GSVS ring of the last eg_metal_gs_records (buffer 10 of its egso passes) */
++    id<MTLBuffer> gsring[3];        /* the ES's, the GS's and the raster list's buffers (gs_pre) */
+     id<MTLBuffer> so_gsx;           /* and the raster list, for a fixed-count GS (eg_metal_gs_list) */
+     NSMutableDictionary *ztex;
+     NSMutableDictionary *stex;      /* the stencil plane of the same DB bases: shared Stencil8 textures */
+@@ -2264,9 +2265,21 @@ static int gs_pre(EgMetal *m, const EgMetalDraw *d, id<MTLLibrary> lib, NSString
+     uint32_t ns = ok == 2 ? mv * 3 : ok == 1 ? mv * 2 : mv;
+     size_t le = MAX((size_t)d->gs_count * d->gsa[0] * 4, 16), lg = MAX((size_t)nprim * d->gsa[1] * 4, 16);
+     size_t lx = MAX((size_t)nprim * ns * 4, 16);
+-    id<MTLBuffer> esgs = [[m->dev newBufferWithLength:le options:MTLResourceStorageModePrivate] autorelease];
+-    id<MTLBuffer> gsvs = [[m->dev newBufferWithLength:lg options:MTLResourceStorageModePrivate] autorelease];
+-    id<MTLBuffer> gsx = [[m->dev newBufferWithLength:lx options:MTLResourceStorageModePrivate] autorelease];
++    /* the rings stay from draw to draw, as on the chip: every pass here is ordered behind the one before it (fences,
++     * and Metal's hazard tracking).  Three new buffers a draw were a quarter of the CP thread in 3DMark Vantage's cloth
++     * test.  A larger one replaces its predecessor, which the queued command buffers keep */
++    size_t want[3] = { le, lg, lx };
++    for (int i = 0; i < 3; i++) {
++        if (m->gsring[i].length < want[i]) {
++            size_t n = 65536;
++            while (n < want[i] && n < ((size_t)1 << 62)) {
++                n <<= 1;
++            }
++            [m->gsring[i] release];
++            m->gsring[i] = [m->dev newBufferWithLength:n options:MTLResourceStorageModePrivate];
++        }
++    }
++    id<MTLBuffer> esgs = m->gsring[0], gsvs = m->gsring[1], gsx = m->gsring[2];
+     if (!esgs || !gsvs || !gsx) {
+         snprintf(why, why_len, "geometry rings of %zu / %zu / %zu bytes", le, lg, lx);
+         return -1;
+@@ -3233,7 +3246,10 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             join = false;
+         }
+         if (d->gs) {        /* the ES and GS passes first; the raster pass then opens anew */
+-            if (gs_pre(m, d, lib, lk, &gsvsb, &gsxb, vtex, vsmp, why, why_len) < 0) {
++            if (d->gs_ran && m->so_gsvs && m->so_gsx) {
++                gsvsb = m->so_gsvs;
++                gsxb = m->so_gsx;
++            } else if (gs_pre(m, d, lib, lk, &gsvsb, &gsxb, vtex, vsmp, why, why_len) < 0) {
+                 goto out;
+             }
+             join = false;
+@@ -3512,10 +3528,12 @@ int eg_metal_gs_list(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len
+         if (so_gs(m, d, &gsvs, &gsx, why, why_len) < 0) {
+             return -1;
+         }
++        [gsvs retain];
+         [m->so_gsvs release];
+-        m->so_gsvs = [gsvs retain];
++        m->so_gsvs = gsvs;
++        [gsx retain];
+         [m->so_gsx release];
+-        m->so_gsx = [gsx retain];
++        m->so_gsx = gsx;
+     }
+     return 0;
+ }
+@@ -3530,10 +3548,11 @@ int eg_metal_gs_records(EgMetal *m, const EgMetalDraw *d, uint32_t **list, uint3
+             return -1;
+         }
+         /* the raster list back on the CPU: per input primitive p, ns slots of buffer 11 (egx_emit) */
+-        id<MTLBuffer> sh = [[m->dev newBufferWithLength:gsx.length options:MTLResourceStorageModeShared] autorelease];
++        size_t lx = MAX((size_t)d->gsa[4] * d->gsa[3] * (d->gsa[6] == 2 ? 3 : d->gsa[6] == 1 ? 2 : 1) * 4, 16);
++        id<MTLBuffer> sh = [[m->dev newBufferWithLength:lx options:MTLResourceStorageModeShared] autorelease];
+         id<MTLCommandBuffer> cb = cb_begin(m);
+         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+-        [bl copyFromBuffer:gsx sourceOffset:0 toBuffer:sh destinationOffset:0 size:gsx.length];
++        [bl copyFromBuffer:gsx sourceOffset:0 toBuffer:sh destinationOffset:0 size:lx];
+         [bl endEncoding];
+         cb_end(m, cb);
+         eg_metal_flush(m);
+@@ -3556,8 +3575,12 @@ int eg_metal_gs_records(EgMetal *m, const EgMetalDraw *d, uint32_t **list, uint3
+                 }
+             }
+         }
++        [gsvs retain];
+         [m->so_gsvs release];
+-        m->so_gsvs = [gsvs retain];
++        m->so_gsvs = gsvs;
++        [gsx retain];
++        [m->so_gsx release];
++        m->so_gsx = gsx;
+         *list = l;
+         *n = k;
+     }
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index c0302beeb..7ed4c11c0 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -244,7 +244,7 @@ struct AtiEgStub {
+     /* VRAM ranges written by draws that are queued on Metal and not yet waited for (eg_sync) */
+     /* VRAM ranges written by queued draws, with the GPU sequence number that finishes each; finished ones are
+      * dropped (eg_prune).  pend_all_seq: the list overflowed, so any VRAM access waits for that sequence number */
+-    struct { uint64_t off, len, seq; } pend[512];
++    struct { uint64_t off, len, seq; } pend[4096];
+     uint32_t npend;
+     uint64_t pend_all_seq;
+     uint64_t syncs;
+@@ -313,7 +313,7 @@ struct AtiEgStub {
+      * the device's own CPU-side writes (eg_mem_rw), each with the write generation of its last write; the guest's
+      * own stores into the VRAM BAR are found by dirty logging (DIRTY_MEMORY_VGA) and added here when checked.
+      * A fill older than wfloor (the log overflowed) is not trusted. */
+-    struct { uint64_t off, len, gen; } wlog[256];
++    struct { uint64_t off, len, gen; } wlog[1024];
+     uint32_t nwlog;
+     uint64_t wgen, wfloor;
+     struct { uint64_t off, mip, gen; uint32_t lw, lh, nlev, fmt, cube, tarr; } mipc[64];   /* last fill of each mip texture */
+@@ -969,7 +969,15 @@ static void eg_pend(AtiEgStub *s, uint64_t off, uint64_t len)
+ #ifdef CONFIG_DARWIN
+     uint64_t seq = s->mtl ? eg_metal_seq(s->mtl) : 0;
+ 
+-    if (s->npend == ARRAY_SIZE(s->pend)) {
++    /* a range written again (streamout going back and forth between buffers) keeps one entry: a full list makes every
++     * access wait for everything queued */
++    for (uint32_t i = 0; i < s->npend; i++) {
++        if (s->pend[i].off == off && s->pend[i].len == len) {
++            s->pend[i].seq = seq;
++            return;
++        }
++    }
++    if (s->npend >= 256) {
+         eg_prune(s);
+     }
+     if (s->npend == ARRAY_SIZE(s->pend)) {
+@@ -4963,14 +4971,15 @@ static void eg_so_exec(AtiEgStub *s, EgProg *pg, uint32_t count, uint64_t ixa, u
+  * 0 0 0, expected 1 2 3 — the records were the copy shader run on draw vertices, its GSVS ring unbound).  The copy
+  * shader (the VS slot) holds the MEM_STREAM writes (capture 2026-12-09: CF 0x40 x3 after the exports); it runs once
+  * per emitted vertex in GL primitive order, the order eg_metal_gs_records reads back from the GS pass.  Called with
+- * the draw fully set up (constants, fetch buffers, rings), so it runs where the raster pass would. */
+-static void eg_so_exec_gs(AtiEgStub *s, EgProg *pg, const EgMetalDraw *md0)
++ * the draw fully set up (constants, fetch buffers, rings), so it runs where the raster pass would.  True: the ES and
++ * GS passes ran, and the raster pass takes their rings (EgMetalDraw.gs_ran). */
++static bool eg_so_exec_gs(AtiEgStub *s, EgProg *pg, const EgMetalDraw *md0)
+ {
+     char why[192], mwhy[192];
+     uint32_t wmask = 0, minrec = 0xffffffffu, nbuf = 0;
+ 
+     if (!pg->vsb.nso || !(CTX(0x28b94) & 0xf)) {
+-        return;
++        return false;
+     }
+     for (int i = 0; i < pg->vsb.nso; i++) {
+         wmask |= 1u << pg->vsb.so[i].buf;
+@@ -4986,7 +4995,7 @@ static void eg_so_exec_gs(AtiEgStub *s, EgProg *pg, const EgMetalDraw *md0)
+                  eg_metal_gs_records(s->mtl, md0, &list, &n, mwhy, sizeof(mwhy))) < 0) {
+         snprintf(why, sizeof(why), "geometry streamout: %s", mwhy);
+         eg_refuse(s, why);
+-        return;
++        return false;
+     }
+     EgMetalDraw md = *md0;
+     md.gsl = list;
+@@ -5013,10 +5022,10 @@ static void eg_so_exec_gs(AtiEgStub *s, EgProg *pg, const EgMetalDraw *md0)
+         if (nbytes > 64 * MiB) {
+             snprintf(why, sizeof(why), "geometry streamout write of %zu bytes", nbytes);
+             eg_refuse(s, why);
+-            return;
++            return true;
+         }
+         if (!eg_so_write(s, &md, b, base + (uint64_t)off * 4, nrec, stride)) {
+-            return;
++            return true;
+         }
+         if (eg_on(s, EGD_EXEC)) {
+             fprintf(s->pm4, "# exec: geometry streamout buf %d %u records (%u emitted) stride %u dwords at %010"
+@@ -5027,6 +5036,7 @@ static void eg_so_exec_gs(AtiEgStub *s, EgProg *pg, const EgMetalDraw *md0)
+     if (nbuf) {
+         s->so_wr += minrec / vpp;
+     }
++    return true;
+ }
+ 
+ /*
+@@ -7746,7 +7756,7 @@ have_programs:
+         }
+     } else {
+         if (md.gs) {
+-            eg_so_exec_gs(s, pg, &md);
++            md.gs_ran = eg_so_exec_gs(s, pg, &md);
+             if (gs_so_only) {
+                 s->draws_culled++;
+                 goto out;
+-- 
+2.54.0
+
