@@ -1,0 +1,195 @@
+From 76e1d08fa9138080d88406112914b112ea4d471e Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 17:50:16 -0500
+Subject: [PATCH 1/2] ati-evergreen: constant buffers indexed by a vertex
+ program
+
+A vertex program reads a uniform array by a run-time index with a fetch
+from buffer 128 + n: constant buffer n, described by vertex resource
+304 + n. Fetches from buffer 128 were always read from the SET_ALU_CONST
+constants, which holds only for the driver's own programs.
+
+Read the memory of the resource unless the driver sent the vertex
+constants with SET_ALU_CONST for this draw; geometry shader passes too.
+Where the resource describes plain vec4s, load them directly: with the
+general format reader, 24 matrix rows took Metal over 11 s to compile,
+with the load 0.1 s.
+
+3DMark Vantage: the characters in graphics test 1 were missing. A uniform
+block array indexed by an attribute: 24576 of 24576 wrong before, 0 now.
+---
+ hw/display/ati-evergreen-shader.c | 26 +++++++++++++++++++++-----
+ hw/display/ati-evergreen-shader.h |  6 ++++++
+ hw/display/ati-evergreen-stub.c   | 30 +++++++++++++++++++++++++++++-
+ 3 files changed, 56 insertions(+), 6 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index a22fc5029..7cd2a8e64 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -17,9 +17,10 @@
+  * loops that run while the thread stays active.
+  *
+  * Fetch-buffer ids: a fetch shader's buffer n is resource 992 + n (Mesa EG_FETCH_CONSTANTS_OFFSET_FS); a vertex
+- * shader's VFETCH from buffer 128 reads the VS constant file (constants 256 + index): the HD 5870 blit shader
+- * fetches its corners there, and the SET_ALU_CONST data at VS offset 256 holds exactly those corners and texture
+- * coordinates (capture of 2026-11-03).
++ * shader's VFETCH from buffer 128 + n reads constant buffer n by an index known at run time (VS resource 304 + n).
++ * The driver's own programs keep buffer 128 in the constant file (EgxBind.cmem 0): the HD 5870 blit shader fetches
++ * its corners there, and the SET_ALU_CONST data at VS offset 256 holds exactly those corners and texture
++ * coordinates (capture of 2026-11-03).  An application's program reads memory (3DMark Vantage's bone matrices).
+  *
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
+@@ -887,11 +888,15 @@ static void vfetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         bp(c->o, "    }\n");
+         return;
+     }
+-    if (c->ring == 2 && (buf == 128 || !c->vbind)) {
++    if (c->ring == 2 && !c->vbind) {
+         fail(c, "GS vertex fetch from buffer %d", buf);
+         return;
+     }
+-    if (c->stage == 0 && buf == 128) {      /* VS constant file, see the header comment */
++    if (c->stage == 0 && c->ring == 0 && buf == 128) {
++        c->bind->cmem_used |= 1u << 16;
++    }
++    if (c->stage == 0 && c->ring == 0 && buf == 128 && !(c->bind->cmem >> 16 & 1)) {
++        /* the VS constant file, see the header comment */
+         bp(c->o, "    { float4 f = cf[256 + " FU("R[%d].%c") " + %d];\n", src, CH[sch], off / 16);
+         snprintf(v, sizeof(v), "f");
+         dst_swizzle(c, dst, sel, v);
+@@ -917,6 +922,15 @@ static void vfetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+             vb->fs_r0w = 1;     /* (this fetch read R0 before writing it) */
+         }
+     }
++    if (constf && c->stage == 0 && c->ring == 0 && buf >= 128 && buf < 144) {
++        c->bind->cmem_used |= 1u << (buf - 128);
++        if (c->bind->cmem >> (buf - 128) & 1) {     /* plain vec4s */
++            bp(c->o, "    { float4 f = vb_f4(vb, va.vbo[%d] + " FU("R[%d].%c") " * 16u + %du);\n", k, src, CH[sch], off);
++            dst_swizzle(c, dst, sel, "f");
++            bp(c->o, "    }\n");
++            return;
++        }
++    }
+     if (constf) {   /* format and DST_SEL from the buffer resource (SQ_VTX_CONSTANT_WORD2/3), see vb_any */
+         bp(c->o, "    { float4 f = vb_any(vb, va.vbo[%d] + " FU("R[%d].%c") " * va.vbs[%d] + %du, va.vbf[%d]);\n",
+            k, src, CH[sch], k, off, k);
+@@ -2505,6 +2519,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     uint32_t flat_in = psb->flat_in;    /* and per PS input (EgxBind.flat_in) */
+     uint32_t wind = vsb->wind;          /* and the polygon-mode winding gate (EgxBind.wind): both set by the host
+                                          * before the call and given back, not derived from the bytes */
++    uint32_t cmem = vsb->cmem;          /* and where buffer 128 is (EgxBind.cmem), the same kind of input */
+     uint32_t pdual = psb->dual;         /* and the dual-source output (EgxBind.dual), the same kind of input */
+ 
+     memset(vsb, 0, sizeof(*vsb));
+@@ -2513,6 +2528,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     psb->flat_in = flat_in;
+     psb->dual = pdual;
+     vsb->wind = wind;
++    vsb->cmem = cmem;
+     memset(&fsb, 0, sizeof(fsb));
+     why[0] = 0;
+ 
+diff --git a/hw/display/ati-evergreen-shader.h b/hw/display/ati-evergreen-shader.h
+index 711db2fcf..2493609e5 100644
+--- a/hw/display/ati-evergreen-shader.h
++++ b/hw/display/ati-evergreen-shader.h
+@@ -87,6 +87,12 @@ typedef struct EgxBind {
+                                      * face from their post-transform winding (the gate reads per-draw
+                                      * parameters from vertex buffer 9).  Same program bytes + the gate = a
+                                      * different MSL, so the program key carries it (the rop pattern) */
++    uint32_t cmem;                  /* VS only, an INPUT set by the host before egx_translate, about the constant
++                                     * buffers fetched by an index (buffer 128 + n, VS resource 304 + n): bit n = its
++                                     * resource describes plain vec4s (one load; vb_any, inlined per fetch, took
++                                     * the Metal compiler minutes for 24 bone fetches); bit 16 = buffer 128 is in
++                                     * memory, not in the SET_ALU_CONST constants */
++    uint32_t cmem_used;             /* VS only: the bits of cmem the translation depends on */
+     uint32_t dual;                  /* PS only, an INPUT set by the host before egx_translate: CB_BLEND0_CONTROL
+                                      * blends with a SRC1 factor (15..18, dual-source).  Export 1 of the burst
+                                      * becomes colour 0's second source ([[color(0), index(1)]]); with no second
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 0563e16dc..3480b1d1a 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -220,6 +220,7 @@ struct AtiEgStub {
+      * the packet's dword offset */
+     uint32_t *st[7];
+     uint32_t alu_pgm[2];        /* SQ_PGM_START_{PS,VS} when SET_ALU_CONST last wrote that stage's constants */
++    bool alu_vs_new;            /* SET_ALU_CONST wrote vertex constants since the last draw */
+     FILE *drw;                  /* <log>.draws: state + shaders + vertex buffers per draw (tools/eg-draws) */
+     struct EgProgAt *pat;       /* EG_PAT_N entries, by address triple */
+     uint64_t st_pat_hit, st_pat_miss, st_pat_hit_prev, st_pat_miss_prev;
+@@ -5545,6 +5546,24 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         }
+         glh = (uint32_t)eg_fnv((const uint8_t *)lc, sizeof(lc), 0x9e3779b9u) | 1;
+     }
++    /* where a vertex program's VFETCH from buffer 128 reads (EgxBind.cmem): the constant file for the driver's own
++     * programs, which send their constants with SET_ALU_CONST before the draw; else the memory of VS resource 304 */
++    uint32_t cmem = 0;
++    for (int k = 0; k < 16 && !gsd && !tsd; k++) {
++        const uint32_t *w = &s->st[4][(304 + k) * 8];
++        if (w[7] >> 30 != 3 || !(w[0] || w[2])) {
++            continue;
++        }
++        if (k == 0 && !s->alu_vs_new && !eg_alu_file(s, 1)) {
++            cmem |= 1u << 16;
++        }
++        /* FMT_32_32_32_32 as integers (raw bits) or _FLOAT, STRIDE 16, no endian swap, DST_SEL x y z w */
++        uint32_t f = (w[2] >> 20) & 0x3f;
++        if ((f == 0x23 || (f == 0x22 && ((w[2] >> 26) & 3) == 1)) && ((w[2] >> 8) & 0x7ff) == 16 && !(w[2] >> 30) &&
++            ((w[3] >> 3) & 0xfff) == 0x688) {
++            cmem |= 1u << k;
++        }
++    }
+     bool pat_way;
+     {   /* the way that matches every variant field, else an empty way, else the least recently used */
+         EgProgAt *set = pa, *hit = NULL, *vic = NULL;
+@@ -5552,7 +5571,8 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+             EgProgAt *e = &set[k];
+             if (e->pg && e->rop == (uint32_t)md.rop && e->lch == lch && e->flat == flat && e->flat_in == flat_in &&
+                 e->wind == pwind && e->dual == pdual && e->vsa == vsa && e->psa == psa && e->fsa == fsa &&
+-                e->esa == tesa && e->gsa == tgsa && e->glh == glh && (!tsd || e->tfp == md.tfp)) {
++                e->esa == tesa && e->gsa == tgsa && e->glh == glh && (!tsd || e->tfp == md.tfp) &&
++                !((e->pg->vsb.cmem ^ cmem) & e->pg->vsb.cmem_used)) {
+                 hit = e;
+             } else if (!vic || (vic->pg && (!e->pg || e->used < vic->used))) {
+                 vic = e;
+@@ -5637,12 +5657,18 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         key = eg_fnv((const uint8_t *)glc, sizeof(glc), key);
+     }
+     pg = g_hash_table_lookup(s->progs, &key);
++    if (pg && ((pg->vsb.cmem ^ cmem) & pg->vsb.cmem_used)) {   /* the same bytes, other constant buffers */
++        uint32_t cu = cmem & pg->vsb.cmem_used;
++        key = eg_fnv((const uint8_t *)&cu, sizeof(cu), eg_fnv((const uint8_t *)"cmem", 4, key));
++        pg = g_hash_table_lookup(s->progs, &key);
++    }
+     if (!pg) {
+         pg = g_new0(EgProg, 1);
+         pg->key = key;
+         pg->psb.flat = flat;    /* the mask the MSL declares flat; EgxBind.flat, ati-evergreen-shader.h */
+         pg->psb.flat_in = flat_in;
+         pg->vsb.wind = pwind;   /* and the winding gate's MSL; EgxBind.wind */
++        pg->vsb.cmem = cmem;    /* and where buffer 128 is; EgxBind.cmem */
+         pg->psb.dual = pdual;   /* and the dual-source output; EgxBind.dual */
+         const EgxGsIn gin = { es, gs, sizeof(es), sizeof(gs), tsd ? NULL : glc, tsd ? ((md.tfp & 3) == 2 ? 2 : 1) : 0 };
+         pg->msl = egx_translate_gs(vs, sizeof(vs), fsa ? fs : NULL, fsa ? sizeof(fs) : 0, ps, sizeof(ps),
+@@ -8355,6 +8381,7 @@ static void eg_cp_type3(AtiEgStub *s, const uint32_t *d, uint32_t cnt, int depth
+             }
+             if (o + cnt - 1 > 1024) {
+                 s->alu_pgm[1] = s->st[0][(0x2885c - 0x28000) / 4];
++                s->alu_vs_new = true;
+             }
+         }
+         eg_shadow(s, op - 0x68, b[0] & 0xffff, b + 1, cnt - 1);
+@@ -8408,6 +8435,7 @@ static void eg_cp_type3(AtiEgStub *s, const uint32_t *d, uint32_t cnt, int depth
+             eg_draw_exec(s, d, cnt + 1);
+             s->st_draw_ns += qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - t0;
+             s->st_draws++;
++            s->alu_vs_new = false;
+         }
+         eg_cap_end(s);
+         break;
+-- 
+2.54.0
+
