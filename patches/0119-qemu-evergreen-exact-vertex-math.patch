@@ -1,0 +1,46 @@
+From f9f8282b32b2f3e9999642031e0c4f4d6883f830 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:34:46 -0500
+Subject: [PATCH 3/3] ati-evergreen: exact arithmetic in the vertex stages
+
+Metal's default fast math fuses and reorders MUL and ADD depending on the
+surrounding code, so two programs with the same position arithmetic gave
+positions some last bits apart. A colour pass drawn LEQUAL over its depth
+pass then lost pixels in whole 32x32 tiles.
+
+Compile the vertex stages with safe math and no contraction. The pixel
+stage keeps the default.
+
+A shader pair of 3DMark Vantage's cloth test: 16 of 113 vertices differed
+and 4.3% of the pixels were lost; now none.
+---
+ hw/display/ati-evergreen-shader.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index df5e76887..a22fc5029 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -2842,6 +2842,11 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     if (vsb->nso) {
+         snprintf(sor, sizeof(sor), "  float4 sor_[%d] = {}; (void)sor_;\n", vsb->nso);
+     }
++    /* The vertex stages compute as the hardware does: each MUL and ADD rounds by itself, in the program's order.
++     * Metal's default (fast math) fuses and reorders them by what surrounds them, so two programs with the same
++     * position arithmetic gave positions some last bits apart, and a colour pass drawn LEQUAL over its depth pass
++     * lost pixels in whole 32x32 tiles (3DMark Vantage's cloth test: 16 of 113 vertices, artifacts/invar/pair.m) */
++    bp(&o, "#pragma METAL fp math_mode(safe)\n#pragma METAL fp contract(off)\n");
+     bp(&o, "static VO egvs(uint vid, constant float4 *cf, constant float4 *kc, constant uchar *vb,"
+            " constant EgxVArgs &va%s) {\n"
+            "  VO o = {}; float4 R[128]; float4 pv = 0.0f; float ps = 0.0f;\n"
+@@ -3258,6 +3263,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         free(tail);
+     }
+     free(vp.s); free(va_.s); free(ve.s);
++    bp(&o, "#pragma METAL fp math_mode(fast)\n#pragma METAL fp contract(fast)\n");     /* the pixel stage: Metal's default */
+     if (psb->pld) {     /* LD in the pixel shader (tex_fetch): 0 outside the level, as the vertex stage's egv_ld2 */
+         bp(&o, "static float4 egp_ld2(texture2d<float> t, int x, int y, int l) {\n"
+                "  if (l < 0 || uint(l) >= t.get_num_mip_levels() || x < 0 || y < 0 || uint(x) >= t.get_width(uint(l)) ||"
+-- 
+2.54.0
+
