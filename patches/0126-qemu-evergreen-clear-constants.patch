@@ -1,0 +1,103 @@
+From 0ed922bfeacd3d925400a694a1612e37c725183d Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:18:39 -0500
+Subject: [PATCH 3/3] ati-evergreen: glClear takes the colour from
+ SET_ALU_CONST
+
+Apple's clear binds its program, sends the colour with SET_ALU_CONST and
+draws. The constant cache address of the application's last draw is still
+set then, and the clear read that buffer: a clear after a draw with a
+uniform block filled the target with the block's first vector.
+
+Remember the program bound when the packet wrote a stage's constants;
+while it stays bound, constant bank 0 of the stage reads them.
+
+3DMark Vantage: graphics test 1 flickered light blue, the planet in
+graphics test 2 was white. 48 clears of four formats: 83968 wrong pixels
+before, none now.
+---
+ hw/display/ati-evergreen-stub.c | 29 +++++++++++++++++++++++++----
+ 1 file changed, 25 insertions(+), 4 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index e6ff26689..0563e16dc 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -219,6 +219,7 @@ struct AtiEgStub {
+     /* PM4 state blocks kept for the draw capture: SET_CONTEXT_REG .. SET_CTL_CONST (opcodes 0x69..0x6f), indexed by
+      * the packet's dword offset */
+     uint32_t *st[7];
++    uint32_t alu_pgm[2];        /* SQ_PGM_START_{PS,VS} when SET_ALU_CONST last wrote that stage's constants */
+     FILE *drw;                  /* <log>.draws: state + shaders + vertex buffers per draw (tools/eg-draws) */
+     struct EgProgAt *pat;       /* EG_PAT_N entries, by address triple */
+     uint64_t st_pat_hit, st_pat_miss, st_pat_hit_prev, st_pat_miss_prev;
+@@ -1684,6 +1685,17 @@ static void eg_cap_blob(AtiEgStub *s, const char *tag, uint64_t mc, uint32_t len
+     fwrite(buf, 1, len, s->drw);
+ }
+ 
++/* Constant bank 0 of a pixel (0) / vertex (1) program comes from SET_ALU_CONST rather than from the memory at
++ * SQ_ALU_CONST_CACHE_<stage>_0: the program bound when the packet wrote the stage's constants is still bound.  Apple's
++ * clear binds its program, sends the colour with SET_ALU_CONST and draws; the cache address of the application's last
++ * draw is still set then (measured: 48 of 48 clears in a 3DMark Vantage packet log). */
++static bool eg_alu_file(AtiEgStub *s, int stage)
++{
++    uint32_t pgm = s->st[0][((stage ? 0x2885c : 0x28840) - 0x28000) / 4];
++
++    return pgm && s->alu_pgm[stage] == pgm;
++}
++
+ static void eg_cap_draw(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+ {
+     /* SQ_PGM_START_{PS,VS,FS,GS,ES} (evergreend.h): with a geometry shader (VGT_GS_MODE) the VS slot holds the
+@@ -4906,7 +4918,7 @@ static void eg_so_exec(AtiEgStub *s, EgProg *pg, uint32_t count, uint64_t ixa, u
+         kcv = g_new0(float, 4 * vsp * MAX(pg->vsb.nkc, 1));
+         for (int i = 0; i < pg->vsb.nkc; i++) {
+             uint64_t a = (uint64_t)CTX(0x28980 + 4 * pg->vsb.kc_bank[i]) << 8;
+-            if (a) {
++            if (a && !(pg->vsb.kc_bank[i] == 0 && eg_alu_file(s, 1))) {
+                 eg_mem_rw(s, a, kcv + 4 * vsp * i, 16 * vsp, false);
+             } else {
+                 memcpy(kcv + 4 * vsp * i, s->st[1] + 1024, 4096);
+@@ -6353,12 +6365,12 @@ have_programs:
+     const int vsp = pg->vsb.kc_span ? pg->vsb.kc_span : 256, psp = pg->psb.kc_span ? pg->psb.kc_span : 256;
+     g_autofree float *kcv = g_new0(float, 4 * vsp * MAX(pg->vsb.nkc, 1));
+     g_autofree float *kcp = g_new0(float, 4 * psp * MAX(pg->psb.nkc, 1));
+-    /* A bank whose SQ_ALU_CONST_CACHE_<stage>_<n> was never set reads the stage's SET_ALU_CONST constants:
++    /* A bank whose SQ_ALU_CONST_CACHE_<stage>_<n> was never set (or bank 0, eg_alu_file) reads the SET_ALU_CONST constants:
+      * Apple's clear shader reads KC0[0] with no cache address programmed while SET_ALU_CONST put the clear
+      * colour in PS c0, as the blit VS reads its corners from the VS constants (buffer 128). */
+     for (int i = 0; i < pg->vsb.nkc; i++) {
+         uint64_t a = (uint64_t)CTX(0x28980 + 4 * pg->vsb.kc_bank[i]) << 8;
+-        if (a) {
++        if (a && !(pg->vsb.kc_bank[i] == 0 && eg_alu_file(s, 1))) {
+             eg_cap_mem(s, "KCON", a, 16 * vsp, false);
+             eg_grade_in(s, 'k', a, 16 * vsp);
+             eg_mem_rw(s, a, kcv + 4 * vsp * i, 16 * vsp, false);
+@@ -6368,7 +6380,7 @@ have_programs:
+     }
+     for (int i = 0; i < pg->psb.nkc; i++) {
+         uint64_t a = (uint64_t)CTX(0x28940 + 4 * pg->psb.kc_bank[i]) << 8;
+-        if (a) {
++        if (a && !(pg->psb.kc_bank[i] == 0 && eg_alu_file(s, 0))) {
+             eg_cap_mem(s, "KCON", a, 16 * psp, false);
+             eg_grade_in(s, 'k', a, 16 * psp);
+             eg_mem_rw(s, a, kcp + 4 * psp * i, 16 * psp, false);
+@@ -8336,6 +8348,15 @@ static void eg_cp_type3(AtiEgStub *s, const uint32_t *d, uint32_t cnt, int depth
+                 s->st[op - 0x69][ix] = b[i];
+             }
+         }
++        if (op == 0x6a && cnt > 1) {    /* constants: 256 of the pixel stage, then 256 of the vertex stage */
++            uint32_t o = b[0] & 0xffff;
++            if (o < 1024) {
++                s->alu_pgm[0] = s->st[0][(0x28840 - 0x28000) / 4];
++            }
++            if (o + cnt - 1 > 1024) {
++                s->alu_pgm[1] = s->st[0][(0x2885c - 0x28000) / 4];
++            }
++        }
+         eg_shadow(s, op - 0x68, b[0] & 0xffff, b + 1, cnt - 1);
+         break;
+     case 0x34:  /* STRMOUT_BUFFER_UPDATE: control = SELECT_BUFFER [9:8] | OFFSET_SOURCE [2:1] (0 the packet's
+-- 
+2.54.0
+
