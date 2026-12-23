@@ -235,3 +235,5 @@
 0126-qemu-evergreen-clear-constants.patch
 # 0127 2026-12-23: QEMU 76e1d08fa: a vertex program's indexed fetch from buffer 128 + n reads constant buffer n — applies after 0126
 0127-qemu-evergreen-indexed-constant-buffers.patch
+# 0128 2026-12-23: QEMU f65904c76: draws into system memory are written back at the next fence — applies after 0127
+0128-qemu-evergreen-sysmem-writeback.patch
