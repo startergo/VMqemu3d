@@ -1,0 +1,677 @@
+From b816852fa6513992b6699310693d7e80b65bec51 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:34:44 -0500
+Subject: [PATCH 1/3] ati-evergreen: transform feedback without read-backs
+
+A streamout pass waited for the GPU to read the records back and copied
+them into the target buffer. Write them into the buffer in VRAM on the GPU
+instead, when every GS invocation emits the same number of vertices, and
+let later draws read a buffer that is still being written in place. The
+MEM_WRITE next to the filled size and SAMPLE_STREAMOUTSTATS do not wait.
+
+Record each register where its MEM_STREAM instruction stands: programs
+that reused the register afterwards recorded the later value. Let a GS
+fetch from buffer textures.
+
+Per pass in VRAM: VS 0.40 -> 0.05 ms, GS 0.61 -> 0.09 ms.
+---
+ hw/display/ati-evergreen-metal.h  |   7 +-
+ hw/display/ati-evergreen-metal.m  |  97 ++++++++++++------
+ hw/display/ati-evergreen-shader.c |  42 +++++---
+ hw/display/ati-evergreen-shader.h |   3 +
+ hw/display/ati-evergreen-stub.c   | 162 +++++++++++++++++++-----------
+ 5 files changed, 205 insertions(+), 106 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index 1c2a75130..a6b9bd239 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -269,6 +269,7 @@ typedef struct EgMetalDraw {
+     const void *kce;                /* a tessellation draw's LS constant-buffer banks (buffer 1 of the LS pass) */
+     size_t kce_len;
+     uint32_t gsa[12];               /* [8] GS invocations, [9] primitives, [10] instances (gsa[4] = their product) */
++    int gsl_gpu;                    /* the same list, left on the GPU by eg_metal_gs_list: gsl is not used */
+     const uint32_t *gsl;            /* streamout of a GS draw: the records' GSVS offsets in GL order (eg_metal_gs_records) */
+     uint32_t gsl_n;
+     int lines;                      /* 1: Metal line list (LINESTRIP segments, polygon mode line); 2: Metal points */
+@@ -408,11 +409,15 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+  * buffer of `len` bytes the caller pre-fills with the record region's guest contents and reads back after
+  * this returns (the pass is synced: every earlier draw has finished).  sop: the dword offset of record 0,
+  * the per-vertex stride, the staged length and the buffer selector, bound as buffer 8. */
+-int eg_metal_so(EgMetal *m, const EgMetalDraw *d, uint32_t count, void *so, size_t len, uint32_t off_dw,
++/* so: the records' bytes, in and out (waits for the GPU); NULL: written to VRAM at vram_off, not waited for */
++int eg_metal_so(EgMetal *m, const EgMetalDraw *d, uint32_t count, void *so, uint64_t vram_off, size_t len, uint32_t off_dw,
+                 uint32_t stride_dw, uint32_t buf, char *why, size_t why_len);
+ /* the streamout records of a geometry-shader draw: the ES / GS passes run (synced), and *list (g_malloc'd, *n
+  * entries) gets each emitted vertex's GSVS offset in GL primitive order — the order transform feedback writes; the
+  * GSVS ring stays bound for the eg_metal_so calls that follow (d->gsl / gsl_n set to this list) */
++/* the ES and GS passes of a draw whose GS emits exactly VGT_GS_MAX_VERT_OUT points an invocation: the raster list is
++ * the records' order as it stands, so nothing is read back; for the eg_metal_so calls that follow (d->gsl_gpu) */
++int eg_metal_gs_list(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len);
+ int eg_metal_gs_records(EgMetal *m, const EgMetalDraw *d, uint32_t **list, uint32_t *n, char *why, size_t why_len);
+ 
+ #endif
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 7c1407759..d5c16a91f 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -28,6 +28,7 @@
+     NSMutableDictionary *pipes;     /* key/format/blend/mask -> MTLRenderPipelineState */
+     id<MTLTexture> sotex;           /* the streamout pass's dummy 1x1 attachment (see eg_metal_so) */
+     id<MTLBuffer> so_gsvs;          /* the GSVS ring of the last eg_metal_gs_records (buffer 10 of its egso passes) */
++    id<MTLBuffer> so_gsx;           /* and the raster list, for a fixed-count GS (eg_metal_gs_list) */
+     NSMutableDictionary *ztex;
+     NSMutableDictionary *stex;      /* the stencil plane of the same DB bases: shared Stencil8 textures */
+     uint64_t ds_key;                /* the DB base of ds_depth/ds_stencil (the last ds_planes result — the
+@@ -2299,18 +2300,19 @@ static int gs_pre(EgMetal *m, const EgMetalDraw *d, id<MTLLibrary> lib, NSString
+             [enc setVertexTexture:vtex[t] atIndex:t];
+             [enc setVertexSamplerState:vsmp[t] atIndex:t];
+         }
++        /* the ES's fetch buffers, and the buffer textures of either stage */
++        if (d->vb_buf) {
++            [enc setVertexBuffer:(id<MTLBuffer>)d->vb_buf offset:0 atIndex:2];
++        } else if (d->vb_vram) {
++            [enc setVertexBuffer:m->vram offset:0 atIndex:2];
++        } else if (d->vb_len > 4096) {
++            [enc setVertexBuffer:[[m->dev newBufferWithBytes:d->vb length:d->vb_len
++                                                      options:MTLResourceStorageModeShared] autorelease]
++                          offset:0 atIndex:2];
++        } else {
++            [enc setVertexBytes:d->vb_len ? d->vb : zero length:d->vb_len ? d->vb_len : 16 atIndex:2];
++        }
+         if (i == 0) {
+-            if (d->vb_buf) {
+-                [enc setVertexBuffer:(id<MTLBuffer>)d->vb_buf offset:0 atIndex:2];
+-            } else if (d->vb_vram) {
+-                [enc setVertexBuffer:m->vram offset:0 atIndex:2];
+-            } else if (d->vb_len > 4096) {
+-                [enc setVertexBuffer:[[m->dev newBufferWithBytes:d->vb length:d->vb_len
+-                                                          options:MTLResourceStorageModeShared] autorelease]
+-                              offset:0 atIndex:2];
+-            } else {
+-                [enc setVertexBytes:d->vb_len ? d->vb : zero length:d->vb_len ? d->vb_len : 16 atIndex:2];
+-            }
+             if (d->ix_buf) {
+                 [enc setVertexBuffer:(id<MTLBuffer>)d->ix_buf offset:0 atIndex:4];
+             } else if (d->ix_vram) {
+@@ -3481,26 +3483,50 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+     return ret;
+ }
+ 
++/* the ES and GS passes ahead of the streamout passes: their GSVS ring and raster list, autoreleased */
++static int so_gs(EgMetal *m, const EgMetalDraw *d, id<MTLBuffer> *gsvs, id<MTLBuffer> *gsx, char *why, size_t why_len)
++{
++    NSString *lk = nil;
++    id<MTLLibrary> lib = so_lib(m, d, &lk, why, why_len);
++    if (!lib) {
++        return -1;
++    }
++    id<MTLTexture> vtex[EGX_MAX_TEX] = { nil };
++    id<MTLSamplerState> vsmp[EGX_MAX_TEX] = { nil };
++    bool ok_ = vtex_make(m, d, vtex, vsmp, why, why_len) &&
++               gs_pre(m, d, lib, lk, gsvs, gsx, vtex, vsmp, why, why_len) >= 0;
++    for (int i = 0; i < EGX_MAX_TEX; i++) {
++        [vtex[i] release];
++        [vsmp[i] release];
++    }
++    if (!ok_) {
++        return -1;
++    }
++    return 0;
++}
++
++int eg_metal_gs_list(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len)
++{
++    @autoreleasepool {
++        id<MTLBuffer> gsvs = nil, gsx = nil;
++        if (so_gs(m, d, &gsvs, &gsx, why, why_len) < 0) {
++            return -1;
++        }
++        [m->so_gsvs release];
++        m->so_gsvs = [gsvs retain];
++        [m->so_gsx release];
++        m->so_gsx = [gsx retain];
++    }
++    return 0;
++}
++
+ int eg_metal_gs_records(EgMetal *m, const EgMetalDraw *d, uint32_t **list, uint32_t *n, char *why, size_t why_len)
+ {
+     *list = NULL;
+     *n = 0;
+     @autoreleasepool {
+-        NSString *lk = nil;
+-        id<MTLLibrary> lib = so_lib(m, d, &lk, why, why_len);
+-        if (!lib) {
+-            return -1;
+-        }
+-        id<MTLTexture> vtex[EGX_MAX_TEX] = { nil };
+-        id<MTLSamplerState> vsmp[EGX_MAX_TEX] = { nil };
+         id<MTLBuffer> gsvs = nil, gsx = nil;
+-        bool ok_ = vtex_make(m, d, vtex, vsmp, why, why_len) &&
+-                   gs_pre(m, d, lib, lk, &gsvs, &gsx, vtex, vsmp, why, why_len) >= 0;
+-        for (int i = 0; i < EGX_MAX_TEX; i++) {
+-            [vtex[i] release];
+-            [vsmp[i] release];
+-        }
+-        if (!ok_) {
++        if (so_gs(m, d, &gsvs, &gsx, why, why_len) < 0) {
+             return -1;
+         }
+         /* the raster list back on the CPU: per input primitive p, ns slots of buffer 11 (egx_emit) */
+@@ -3538,7 +3564,7 @@ int eg_metal_gs_records(EgMetal *m, const EgMetalDraw *d, uint32_t **list, uint3
+     return 0;
+ }
+ 
+-int eg_metal_so(EgMetal *m, const EgMetalDraw *d, uint32_t count, void *so, size_t len, uint32_t off_dw,
++int eg_metal_so(EgMetal *m, const EgMetalDraw *d, uint32_t count, void *so, uint64_t vram_off, size_t len, uint32_t off_dw,
+                 uint32_t stride_dw, uint32_t buf, char *why, size_t why_len)
+ {
+     int ret = -1;
+@@ -3575,7 +3601,9 @@ int eg_metal_so(EgMetal *m, const EgMetalDraw *d, uint32_t count, void *so, size
+         }
+         id<MTLBuffer> sob = nil;
+         void *sc = NULL;
+-        {
++        if (!so) {
++            sob = [m->vram retain];
++        } else {
+             /* a shared staging buffer over the records: the CPU pre-filled it from the guest's memory, the GPU
+              * writes it, the CPU reads it back after the sync below */
+             sob = eg_metal_buf_new(m, len, &sc);
+@@ -3645,9 +3673,9 @@ int eg_metal_so(EgMetal *m, const EgMetalDraw *d, uint32_t count, void *so, size
+             [enc setVertexTexture:vtex[i] atIndex:i];
+             [enc setVertexSamplerState:vsmp[i] atIndex:i];
+         }
+-        [enc setVertexBuffer:sob offset:0 atIndex:7];
++        [enc setVertexBuffer:sob offset:so ? 0 : vram_off atIndex:7];
+         if (d->gs) {        /* the copy shader's records: the GSVS ring and the GL-order list (egso's R0.x) */
+-            if (!m->so_gsvs || !d->gsl || !d->gsl_n) {
++            if (!m->so_gsvs || (d->gsl_gpu ? !m->so_gsx : !d->gsl || !d->gsl_n)) {
+                 [enc endEncoding];
+                 cb_end(m, cb);
+                 [sob release];
+@@ -3655,8 +3683,9 @@ int eg_metal_so(EgMetal *m, const EgMetalDraw *d, uint32_t count, void *so, size
+                 return -1;
+             }
+             [enc setVertexBuffer:m->so_gsvs offset:0 atIndex:10];
+-            [enc setVertexBuffer:[[m->dev newBufferWithBytes:d->gsl length:(NSUInteger)d->gsl_n * 4
+-                                                      options:MTLResourceStorageModeShared] autorelease]
++            [enc setVertexBuffer:d->gsl_gpu ? m->so_gsx :
++                                 [[m->dev newBufferWithBytes:d->gsl length:(NSUInteger)d->gsl_n * 4
++                                                     options:MTLResourceStorageModeShared] autorelease]
+                           offset:0 atIndex:11];
+         }
+         uint32_t sop[4] = { off_dw, stride_dw, (uint32_t)(len / 4), buf };   /* uint4 in MSL: 16 bytes */
+@@ -3665,8 +3694,10 @@ int eg_metal_so(EgMetal *m, const EgMetalDraw *d, uint32_t count, void *so, size
+         [enc drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:count];
+         [enc endEncoding];
+         cb_end(m, cb);
+-        eg_metal_sync(m);       /* the records are CPU-visible now */
+-        memcpy(so, sc, len);
++        if (so) {
++            eg_metal_sync(m);       /* the records are CPU-visible now */
++            memcpy(so, sc, len);
++        }
+         [sob release];
+         ret = 0;
+     }
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 072d35807..5853234ef 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -87,6 +87,7 @@ typedef struct Ctx {
+                                      * GPR + 1 of SET_GRADIENTS_H / _V (r600d.h:3741-3742), 0 when not set */
+     int gsel[2][4];                 /* its four source selects */
+     int kc_span;                    /* constants per kc[] bank slot: 256, or the VS / PS prescan's (kc_span_of) */
++    int nest, vary, nemit;          /* the GS's EMITs: open predicate / loop levels; one was, or may be, skipped; count */
+     int tex0;                       /* the GS: its texture slots start here (the ES's come before) */
+     int kx;                         /* the ALU clause has an ALU_EXTENDED prefix: 1, | 2 << k: kcache set 2 + k locked */
+ } Ctx;
+@@ -669,6 +670,7 @@ static void alu_clause(Ctx *c, uint32_t addr, uint32_t count, const int kb[4], c
+                                   !strncmp(k, "GE", 2) ? ">=" : "!=";
+                 const char *cast = strstr(k, "_UINT") ? "as_type<uint>" : strstr(k, "_INT") ? "as_type<int>" : "";
+                 if (c->ring == 2) {     /* a GS invocation killed: it emits nothing more (eggs returns) */
++                    c->vary = 1;
+                     bp(c->o, "      if (%s%s(%s) %s %s(%s)) return;\n", pgate[i], cast, a, cmp, cast, b);
+                     continue;
+                 }
+@@ -774,6 +776,7 @@ static void alu_clause(Ctx *c, uint32_t addr, uint32_t count, const int kb[4], c
+             }
+             if (upd & 1) {
+                 bp(c->o, "      if (r[%d] == 0.0f) st = 1u;\n", slot_of[i]);
++                c->vary |= c->nest <= 0;    /* no level to restore it: the rest of the program is conditional */
+                 stw = 1;
+             }
+         }
+@@ -884,7 +887,7 @@ static void vfetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         bp(c->o, "    }\n");
+         return;
+     }
+-    if (c->ring == 2) {
++    if (c->ring == 2 && (buf == 128 || !c->vbind)) {
+         fail(c, "GS vertex fetch from buffer %d", buf);
+         return;
+     }
+@@ -900,8 +903,9 @@ static void vfetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+      * buffers at resource 992 + id (the fetch shader's), so it is registered as id b - 816 */
+     /* an HS buffer b is HS fetch resource 496 + b (EG_FETCH_CONSTANTS_OFFSET_HS; tes-input-*: an indexed uniform
+      * array fetched from buffer 143, as the VS does), an LS buffer LS resource 656 + b (EG_FETCH_CONSTANTS_OFFSET_LS;
+-     * tcs-input-float): they join the draw's buffer list, registered as id b - 496 / b - 336 */
+-    int k = vb_slot(c, c->stage != 0 ? buf : c->ring == 5 ? buf - 496 : c->ring == 4 ? buf - 336 : buf - 816);
++     * tcs-input-float): they join the draw's buffer list, registered as id b - 496 / b - 336.  A GS buffer b is GS
++     * resource 336 + b (EG_FETCH_CONSTANTS_OFFSET_GS; a buffer texture): id b - 656 */
++    int k = vb_slot(c, c->stage != 0 ? buf : c->ring == 2 ? buf - 656 : c->ring == 5 ? buf - 496 : c->ring == 4 ? buf - 336 : buf - 816);
+     {   /* the index source and extent (EgxBind.vb_ix / vb_end): the fetch shader (stage 1) starts with R0 = (vertex,
+          * instance / STEP_RATE_0, instance / STEP_RATE_1, instance) */
+         EgxBind *vb = c->stage == 0 && c->vbind ? c->vbind : c->bind;
+@@ -1527,16 +1531,20 @@ static void streamout(Ctx *c, int inst, uint32_t w0, uint32_t w1)
+     c->bind->so[c->bind->nso].base = base;
+     c->bind->nso++;
+     bp(c->o, "    // streamout buf %d R%d mask %#x base %d\n", buf, gpr, mask, base);
++    /* the record is written after the program (egso), the register read here: a later instruction may reuse it */
++    bp(c->o, "    if (st == 0u) sor_[%d] = R[%d];\n", c->bind->nso - 1, gpr);
+ }
+ 
+ /* per-thread flow-control state: see the header comment */
+ static void cf_push(Ctx *c)
+ {
++    c->nest++;
+     bp(c->o, "    if (sp < 32) stk[sp] = st; sp++;\n");
+ }
+ 
+ static void cf_pop(Ctx *c, int n)
+ {
++    c->nest -= n;
+     if (n) {
+         bp(c->o, "    { sp -= %d; uint sv = (sp >= 0 && sp < 32) ? stk[sp] : 0u; if (st < 2u) st = sv; }\n", n);
+     }
+@@ -1807,6 +1815,7 @@ static void program(Ctx *c, const uint8_t *fs, size_t fs_len, EgxBind *fsb)
+             bp(c->o, "    if (st == 3u) st = 0u;\n    if (st != 0u) break;\n    }\n");
+             c->open--;
+             bp(c->o, "    { uint sv = stk[--sp]; st = sv; }\n");
++            c->nest--;
+             break;
+         case 0x08:                                                  /* LOOP_CONTINUE */
+             bp(c->o, "    if (st == 0u) st = 3u;\n");
+@@ -1836,6 +1845,8 @@ static void program(Ctx *c, const uint8_t *fs, size_t fs_len, EgxBind *fsb)
+                 fail(c, "CF instruction %#x outside the GS", inst);
+                 return;
+             }
++            c->vary |= c->nest != 0;
++            c->nemit += inst != 0x17;
+             /* stream 0 assumed: MEM_RING1..3 (the other streams' writes) refuse in the default branch */
+             bp(c->o, "    if (st == 0u) { %s }\n", inst == 0x15 ? "egx_emit(nv, sv, nt, p, gsa, gsx);" :
+                inst == 0x16 ? "egx_emit(nv, sv, nt, p, gsa, gsx); sv = 0u;" : "sv = 0u;");
+@@ -2518,7 +2529,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         scr_wrap(&ebody, c.scr);
+         if (!c.err) {
+             memset(&c, 0, sizeof(c));
+-            c.o = &gbody; c.p = g->gs; c.len = g->gs_len; c.stage = 0; c.ring = g->tess ? 5 : 2; c.bind = &gsb; c.vbind = g->tess ? &fsb : NULL;
++            c.o = &gbody; c.p = g->gs; c.len = g->gs_len; c.stage = 0; c.ring = g->tess ? 5 : 2; c.bind = &gsb; c.vbind = &fsb;
+             c.loopc = g->gs_lc;
+             if (!g->tess) {     /* the GS's texture slots follow the ES's */
+                 c.tex0 = e_ntex = gsb.ntex = esb.ntex;
+@@ -2530,7 +2541,10 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+                 memcpy(gsb.tex_cmp, esb.tex_cmp, sizeof(gsb.tex_cmp));
+             }
+             c.why = why; c.why_len = why_len; c.ar_used = &g_ar;
++            int nvb0 = fsb.nvb;
+             program(&c, NULL, 0, NULL);
++            vsb->gs_vb = !g->tess && fsb.nvb > nvb0;
++            vsb->gs_emit = g->tess || c.vary ? 0 : c.nemit;
+             vsb->hs_nseg = c.nseg;
+             vsb->hs_scr = c.scr;
+             if (!g->tess) {
+@@ -2824,19 +2838,23 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         bp(&va_, ", vt%d, vsm%d", i, i);
+         bp(&ve, ", EG_VT%d vt%d [[texture(%d)]], sampler vsm%d [[sampler(%d)]]", i, i, i, i, i);
+     }
++    char sor[96] = "";      /* the registers the MEM_STREAM instructions record (streamout) */
++    if (vsb->nso) {
++        snprintf(sor, sizeof(sor), "  float4 sor_[%d] = {}; (void)sor_;\n", vsb->nso);
++    }
+     bp(&o, "static VO egvs(uint vid, constant float4 *cf, constant float4 *kc, constant uchar *vb,"
+            " constant EgxVArgs &va%s) {\n"
+            "  VO o = {}; float4 R[128]; float4 pv = 0.0f; float ps = 0.0f;\n"
+            "  uint st = 0u; bool pred = false; uint stk[32]; int sp = 0;%s\n"
+            "  for (int i = 0; i < 128; i++) R[i] = 0.0f;\n"
+-           "  %s\n"
++           "  %s\n%s"
+            "  {\n%s  }\n  (void)pv; (void)ps; (void)vb; (void)kc; (void)cf; (void)va; (void)pred; (void)stk; (void)sp;%s"
+            " (void)vtsw; (void)vtdim;\n  return o;\n}\n",
+        vp.s, v_ar ? " int ar = 0;" : "",
+        g && g->tess ? "R[0] = tr0; uint oqa[16]; uint oqh = 0u, oqt = 0u; uint oqb[16]; uint oqbh = 0u, oqbt = 0u; (void)oqa; (void)oqh; (void)oqt; (void)oqb; (void)oqbh; (void)oqbt; (void)lds;"
+                       " (void)lb; (void)hb; (void)vid; (void)iid_;"
+                     : "R[0] = as_type<float4>(uint4(vid, iid_ / max(va.istep[0], 1u), iid_ / max(va.istep[1], 1u), iid_));",
+-       vbody.s ? vbody.s : "", v_ar ? " (void)ar;" : "");
++       sor, vbody.s ? vbody.s : "", v_ar ? " (void)ar;" : "");
+     if (vsb->nso) {
+         /* the streamout pass: the vertex stage once per GUEST vertex (draw order, one record each), writing the
+          * captured dwords into buffer 7 (the staged streamout buffer; sop = x the record-0 dword offset, y the
+@@ -2858,8 +2876,8 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+                 }
+                 for (int k = 0; k < 4; k++) {
+                     if (vsb->so[i].mask & (1 << k)) {
+-                        bp(&sw, "    if (sb + %du < sop.z) so[sb + %du] = as_type<uint>(R[%d].%c);\n",
+-                           vsb->so[i].base + k, vsb->so[i].base + k, vsb->so[i].gpr, CH[k]);
++                        bp(&sw, "    if (sb + %du < sop.z) so[sb + %du] = as_type<uint>(sor_[%d].%c);\n",
++                           vsb->so[i].base + k, vsb->so[i].base + k, i, CH[k]);
+                     }
+                 }
+             }
+@@ -2880,7 +2898,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+                "  if (va.prim.w == 2u) { rbase = 0u; rcorner = rprim + rk; }                    /* strip: t, t+1, t+2 */\n"
+                "  if (va.prim.w == 3u) { rbase = 0u; rcorner = rprim + rk; }                    /* line strip: t, t+1 */\n"
+                "  if (va.prim.w == 4u) { rbase = 0u; rcorner = (rprim + rk) %% va.prim.x; }     /* line loop */\n"
+-               "  R[0] = as_type<float4>(uint4(%s, 0u, 0u, 0u));\n"
++               "  R[0] = as_type<float4>(uint4(%s, 0u, 0u, 0u));\n%s"
+                "  {\n%s  }\n"
+                "  uint sb = sop.x + n * sop.y;\n"
+                "%s"
+@@ -2889,7 +2907,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+            ve.s, g ? ", device const uint *gsl [[buffer(11)]]" : "", v_ar ? " int ar = 0;" : "",
+            /* a geometry-shader draw: record n is the copy shader run on the n-th emitted vertex in GL primitive
+             * order, its GSVS offset from the list the host built (eg_metal_gs_records) */
+-           g ? "gsl[n]" : "eg_ix(rbase + rcorner, ix, va)", vbody.s ? vbody.s : "", sw.s ? sw.s : "",
++           g ? "gsl[n]" : "eg_ix(rbase + rcorner, ix, va)", sor, vbody.s ? vbody.s : "", sw.s ? sw.s : "",
+            v_ar ? " (void)ar;" : "");
+         free(sw.s);
+     }
+@@ -2999,7 +3017,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         bp(&o, "vertex void eggs(uint p [[vertex_id]], constant float4 *cf [[buffer(0)]],"
+                " constant float4 *kc [[buffer(1)]], constant EgxVArgs &va [[buffer(3)]],"
+                " device const uint *esgs [[buffer(7)]], constant uint4 *gsa [[buffer(8)]],"
+-               " device uint *gsvs [[buffer(10)]], device uint *gsx [[buffer(11)]]%s) {\n"
++               " device uint *gsvs [[buffer(10)]], device uint *gsx [[buffer(11)]]%s%s) {\n"
+                "  float4 R[128]; float4 pv = 0.0f; float ps = 0.0f;\n"
+                "  uint st = 0u; bool pred = false; uint stk[32]; int sp = 0;%s\n"
+                "  for (int i = 0; i < 128; i++) R[i] = 0.0f;\n"
+@@ -3041,7 +3059,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+                "  uint gb = p * gsa[0].y, nv = 0u, sv = 0u, nt = 0u;\n"
+                "  {\n%s  }\n"
+                "  (void)pv; (void)ps; (void)kc; (void)cf; (void)va; (void)pred; (void)stk; (void)sp; (void)gb; (void)nt;%s\n}\n",
+-           gve.s ? gve.s : "", g_ar ? " int ar = 0;" : "", gbody.s ? gbody.s : "", g_ar ? " (void)ar;" : "");
++           gve.s ? gve.s : "", vsb->gs_vb ? ", constant uchar *vb [[buffer(2)]]" : "", g_ar ? " int ar = 0;" : "", gbody.s ? gbody.s : "", g_ar ? " (void)ar;" : "");
+         free(gve.s);
+         free(ebody.s);
+         free(gbody.s);
+diff --git a/hw/display/ati-evergreen-shader.h b/hw/display/ati-evergreen-shader.h
+index 438522b26..711db2fcf 100644
+--- a/hw/display/ati-evergreen-shader.h
++++ b/hw/display/ati-evergreen-shader.h
+@@ -101,6 +101,9 @@ typedef struct EgxBind {
+                                      * translation depends on no other program byte, so equal bytes (and, with
+                                      * `flat`, an equal mask) give the same MSL */
+     uint32_t fs_used;               /* VS only: the same for the fetch shader */
++    int gs_emit;                    /* VS only, geometry-shader draws: vertices every GS invocation emits, when no EMIT is
++                                     * conditional (0: not a fixed count) */
++    int gs_vb;                      /* VS only: the GS fetches from buffers (they join the draw's list, ids past 992) */
+     uint32_t es_used, gs_used;      /* VS only, geometry-shader draws: the same for the ES and the GS */
+     int gs_nkc;                     /* VS only, geometry-shader draws: the GS's constant-buffer banks (its kc at
+                                      * buffer 1 of the GS pass, SQ_ALU_CONST_CACHE_GS_n 0x289c0) */
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 1300a3cf6..c78ffe6a6 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -423,6 +423,7 @@ struct AtiEgStub {
+      * the PRIMITIVES_GENERATED query) and of complete primitives it wrote (NumPrimitivesWritten, the
+      * PRIMITIVES_WRITTEN query); the VGT keeps them monotonic and SAMPLE_STREAMOUTSTATS samples the pair */
+     uint64_t so_gen, so_wr;
++    uint64_t so_fsa[4];             /* the filled-size address of the last STRMOUT_BUFFER_UPDATE per buffer */
+     uint32_t so_noted;              /* SAMPLE_STREAMOUTSTATS notes written (diag exec) */
+     char refuse_why[200];           /* the last refusal reason (diag grade prints it on the refused draw's line) */
+     uint32_t grade_lines;
+@@ -924,6 +925,21 @@ static void eg_sync_range(AtiEgStub *s, uint64_t off, uint64_t len, int cause)
+     }
+ }
+ 
++/* a queued GPU write to the range that has not finished */
++static bool eg_pend_hits(AtiEgStub *s, uint64_t off, uint64_t len)
++{
++#ifdef CONFIG_DARWIN
++    uint64_t done = s->mtl ? eg_metal_done(s->mtl) : UINT64_MAX;
++
++    for (uint32_t i = 0; i < s->npend; i++) {
++        if (s->pend[i].seq > done && off < s->pend[i].off + s->pend[i].len && s->pend[i].off < off + len) {
++            return true;
++        }
++    }
++#endif
++    return false;
++}
++
+ /* VRAM [off, off + len) was (or is queued to be) written: see AtiEgStub.wlog */
+ static void eg_vram_written(AtiEgStub *s, uint64_t off, uint64_t len)
+ {
+@@ -3554,8 +3570,17 @@ static uint8_t *eg_gather_bufs(AtiEgStub *s, int res_base, const EgxBind *b, Egx
+     if (res_base == 992) {
+         eg_vbc_reap(s);     /* a new draw: the previous one is encoded */
+     }
++    bool place = false;     /* a queued draw or streamout pass writes one of them: a copy would wait for it */
+ #ifndef CONFIG_EG_OPTICS
+-    if (qatomic_read(&s->vb_copy) && b->nvb > 0 && b->nvb <= EGX_MAX_VB) {
++    if (qatomic_read(&s->vb_copy) && b->nvb > 0) {
++        for (int i = 0; i < b->nvb && !place; i++) {
++            const uint32_t *w = &s->st[4][(res_base + b->vb_id[i]) * 8];
++            uint32_t len = MIN(w[1] + 1, 16 * MiB);
++            int64_t o = eg_vram_flat(s, ((uint64_t)(w[2] & 0xff) << 32) | w[0], len);
++            place = o >= 0 && eg_pend_hits(s, o, len);
++        }
++    }
++    if (!place && qatomic_read(&s->vb_copy) && b->nvb > 0 && b->nvb <= EGX_MAX_VB) {
+         uint64_t addr[EGX_MAX_VB], off[EGX_MAX_VB];
+         uint32_t len[EGX_MAX_VB], lay[EGX_MAX_VB];
+         bool all = true;
+@@ -3580,7 +3605,7 @@ static uint8_t *eg_gather_bufs(AtiEgStub *s, int res_base, const EgxBind *b, Egx
+     }
+ #endif
+ 
+-    *in_vram = b->nvb > 0 && !qatomic_read(&s->vb_copy);
++    *in_vram = b->nvb > 0 && (place || !qatomic_read(&s->vb_copy));
+ #ifdef CONFIG_EG_OPTICS
+     *in_vram = 0;                   /* Optics binds host bytes only */
+ #endif
+@@ -4740,6 +4765,50 @@ static bool eg_vtex_setup(AtiEgStub *s, EgProg *pg, EgMetalDraw *md, uint8_t **v
+     return true;
+ }
+ 
++/* one buffer's records of a streamout pass: written by the GPU where they belong when that is contiguous VRAM (queued
++ * like a draw's colour target), else in a staged copy that goes back through the GART after a wait */
++static bool eg_so_write(AtiEgStub *s, const EgMetalDraw *md, int b, uint64_t rec0, uint64_t nrec, uint32_t stride)
++{
++    char why[256], mwhy[192];
++    size_t nbytes = nrec * stride * 4;
++    int64_t vo = eg_vram_flat(s, rec0, nbytes);
++
++    if (vo >= 0) {
++        if (eg_metal_so(s->mtl, md, nrec, NULL, vo, nbytes, 0, stride, b, mwhy, sizeof(mwhy)) < 0) {
++            snprintf(why, sizeof(why), "streamout buffer %d: %s", b, mwhy);
++            eg_refuse(s, why);
++            return false;
++        }
++        eg_pend(s, vo, nbytes);
++        return true;
++    }
++    g_autofree uint8_t *stage = g_malloc(nbytes), *orig = NULL;
++    if (!eg_mem_rw(s, rec0, stage, nbytes, false)) {
++        snprintf(why, sizeof(why), "streamout buffer %d %010" PRIx64 " not readable", b, rec0);
++        eg_refuse(s, why);
++        return false;
++    }
++    orig = g_memdup2(stage, nbytes);
++    if (eg_metal_so(s->mtl, md, nrec, stage, 0, nbytes, 0, stride, b, mwhy, sizeof(mwhy)) < 0) {
++        snprintf(why, sizeof(why), "streamout buffer %d: %s", b, mwhy);
++        eg_refuse(s, why);
++        return false;
++    }
++    for (size_t a = 0; a < nbytes; ) {
++        if (stage[a] == orig[a]) {
++            a++;
++            continue;
++        }
++        size_t e = a + 1;
++        while (e < nbytes && (stage[e] != orig[e] || (e + 16 < nbytes && memcmp(stage + e, orig + e, 16)))) {
++            e++;
++        }
++        eg_mem_rw(s, rec0 + a, stage + a, e - a, true);
++        a = e;
++    }
++    return true;
++}
++
+ /* transform feedback (the VS's CF MEM_STREAM writes): one record per guest vertex of the draw, appended at
+  * each streamout buffer's write offset.  VGT_STRMOUT_BUFFER_n {SIZE, VTX_STRIDE, BASE, OFFSET} at 0x28ad0 +
+  * 16n / 0x28ad4 + 16n / 0x28ad8 + 16n (256-byte units) / 0x28adc + 16n (dwords; SIZE and VTX_STRIDE in
+@@ -4752,7 +4821,7 @@ static bool eg_vtex_setup(AtiEgStub *s, EgProg *pg, EgMetalDraw *md, uint8_t **v
+ static void eg_so_exec(AtiEgStub *s, EgProg *pg, uint32_t count, uint64_t ixa, unsigned op,
+                        const uint32_t prim[4], uint32_t nverts)
+ {
+-    char why[192], mwhy[192];
++    char why[192];
+     uint32_t wmask = 0;
+     /* the streamout statistics the SAMPLE_STREAMOUTSTATS event samples: PRIMITIVES_GENERATED counts every
+      * primitive the draw feeds the streamout stage (the decomposed ones: a quad is two triangles — the
+@@ -4864,34 +4933,9 @@ static void eg_so_exec(AtiEgStub *s, EgProg *pg, uint32_t count, uint64_t ixa, u
+             return;
+         }
+ 
+-        /* the record region staged in host memory (a GART buffer is rendered in a copy and written back after,
+-         * like the system-memory colour target; the region is pre-filled so an untouched dword keeps its
+-         * value) */
+-        g_autofree uint8_t *stage = g_malloc(nbytes), *orig = NULL;
+-        uint64_t rec0 = base + (uint64_t)off * 4;
+-        if (!eg_mem_rw(s, rec0, stage, nbytes, false)) {
+-            snprintf(why, sizeof(why), "streamout buffer %d %010" PRIx64 " +%u dwords not readable", b, base, off);
+-            eg_refuse(s, why);
+-            return;
+-        }
+-        orig = g_memdup2(stage, nbytes);
+-        if (eg_metal_so(s->mtl, &md, nrec, stage, nbytes, 0, stride, b, mwhy, sizeof(mwhy)) < 0) {
+-            snprintf(why, sizeof(why), "streamout buffer %d: %s", b, mwhy);
+-            eg_refuse(s, why);
++        if (!eg_so_write(s, &md, b, base + (uint64_t)off * 4, nrec, stride)) {
+             return;
+         }
+-        for (size_t a = 0; a < nbytes; ) {
+-            if (stage[a] == orig[a]) {
+-                a++;
+-                continue;
+-            }
+-            size_t e = a + 1;
+-            while (e < nbytes && (stage[e] != orig[e] || (e + 16 < nbytes && memcmp(stage + e, orig + e, 16)))) {
+-                e++;
+-            }
+-            eg_mem_rw(s, rec0 + a, stage + a, e - a, true);
+-            a = e;
+-        }
+         if (eg_on(s, EGD_EXEC)) {
+             fprintf(s->pm4, "# exec: streamout buf %d %u records (draw %u vertices) stride %u dwords at %010" PRIx64
+                             " +%u -> %zu bytes\n", b, (uint32_t)nrec, count, stride, base, off, nbytes);
+@@ -4923,7 +4967,13 @@ static void eg_so_exec_gs(AtiEgStub *s, EgProg *pg, const EgMetalDraw *md0)
+     }
+     g_autofree uint32_t *list = NULL;
+     uint32_t n = 0;
+-    if (eg_metal_gs_records(s->mtl, md0, &list, &n, mwhy, sizeof(mwhy)) < 0) {
++    /* a GS that always emits its maximum, as points: the records are the raster list as the GPU has it */
++    bool fixed = !md0->gsa[6] && pg->vsb.gs_emit && (uint32_t)pg->vsb.gs_emit == md0->gsa[3];
++    if (fixed) {
++        n = md0->gsa[4] * md0->gsa[3];
++    }
++    if ((fixed ? eg_metal_gs_list(s->mtl, md0, mwhy, sizeof(mwhy)) :
++                 eg_metal_gs_records(s->mtl, md0, &list, &n, mwhy, sizeof(mwhy))) < 0) {
+         snprintf(why, sizeof(why), "geometry streamout: %s", mwhy);
+         eg_refuse(s, why);
+         return;
+@@ -4931,6 +4981,7 @@ static void eg_so_exec_gs(AtiEgStub *s, EgProg *pg, const EgMetalDraw *md0)
+     EgMetalDraw md = *md0;
+     md.gsl = list;
+     md.gsl_n = n;
++    md.gsl_gpu = fixed;
+     uint32_t ok = md0->gsa[6], vpp = ok == 2 ? 3 : ok == 1 ? 2 : 1;
+     s->so_gen += n / vpp;
+     for (int b = 0; b < 4 && wmask >> b; b++) {
+@@ -4954,31 +5005,9 @@ static void eg_so_exec_gs(AtiEgStub *s, EgProg *pg, const EgMetalDraw *md0)
+             eg_refuse(s, why);
+             return;
+         }
+-        g_autofree uint8_t *stage = g_malloc(nbytes), *orig = NULL;
+-        uint64_t rec0 = base + (uint64_t)off * 4;
+-        if (!eg_mem_rw(s, rec0, stage, nbytes, false)) {
+-            snprintf(why, sizeof(why), "streamout buffer %d %010" PRIx64 " +%u dwords not readable", b, base, off);
+-            eg_refuse(s, why);
+-            return;
+-        }
+-        orig = g_memdup2(stage, nbytes);
+-        if (eg_metal_so(s->mtl, &md, nrec, stage, nbytes, 0, stride, b, mwhy, sizeof(mwhy)) < 0) {
+-            snprintf(why, sizeof(why), "geometry streamout buffer %d: %s", b, mwhy);
+-            eg_refuse(s, why);
++        if (!eg_so_write(s, &md, b, base + (uint64_t)off * 4, nrec, stride)) {
+             return;
+         }
+-        for (size_t a = 0; a < nbytes; ) {
+-            if (stage[a] == orig[a]) {
+-                a++;
+-                continue;
+-            }
+-            size_t e = a + 1;
+-            while (e < nbytes && (stage[e] != orig[e] || (e + 16 < nbytes && memcmp(stage + e, orig + e, 16)))) {
+-                e++;
+-            }
+-            eg_mem_rw(s, rec0 + a, stage + a, e - a, true);
+-            a = e;
+-        }
+         if (eg_on(s, EGD_EXEC)) {
+             fprintf(s->pm4, "# exec: geometry streamout buf %d %u records (%u emitted) stride %u dwords at %010"
+                             PRIx64 " +%u\n", b, (uint32_t)nrec, n, stride, base, off);
+@@ -7965,9 +7994,21 @@ static void eg_cp_type3(AtiEgStub *s, const uint32_t *d, uint32_t cnt, int depth
+     case 0x3d:  /* MEM_WRITE: addr lo, hi[7:0] | 32-bit flag [18], data lo, data hi */
+         if (cnt >= 4) {
+             uint64_t a = ((uint64_t)(b[1] & 0xff) << 32) | (b[0] & ~3u);
+-            eg_mem_w32(s, a, b[2]);
+-            if (!(b[1] & (1u << 18))) {
+-                eg_mem_w32(s, a + 4, b[3]);
++            uint32_t v[2] = { cpu_to_le32(b[2]), cpu_to_le32(b[3]) }, n = b[1] & (1u << 18) ? 4 : 8;
++            bool so = false;
++            /* Apple's glBeginTransformFeedback / resume loads each buffer's filled size (STRMOUT_BUFFER_UPDATE from X)
++             * and stores 1 at X + 8 of the same 16-byte record, a "started" mark; no completion, so nothing to wait
++             * for (3DMark Vantage's cloth: half of the CP thread's time) */
++            for (int k = 0; k < 4; k++) {
++                so |= s->so_fsa[k] && a == s->so_fsa[k] + 8;
++            }
++            if (so) {
++                eg_mem_rw(s, a, v, n, true);
++            } else {
++                eg_mem_w32(s, a, b[2]);
++                if (n == 8) {
++                    eg_mem_w32(s, a + 4, b[3]);
++                }
+             }
+         }
+         break;
+@@ -8006,10 +8047,8 @@ static void eg_cp_type3(AtiEgStub *s, const uint32_t *d, uint32_t cnt, int depth
+              * zpass counter. */
+             uint64_t a = ((uint64_t)(b[2] & 0xff) << 32) | (b[1] & ~7u);
+             uint64_t w[2] = { s->so_gen | 1ull << 63, s->so_wr | 1ull << 63 };
+-            eg_mem_w32(s, a + 0, (uint32_t)w[0]);
+-            eg_mem_w32(s, a + 4, (uint32_t)(w[0] >> 32));
+-            eg_mem_w32(s, a + 8, (uint32_t)w[1]);
+-            eg_mem_w32(s, a + 12, (uint32_t)(w[1] >> 32));
++            uint64_t le[2] = { cpu_to_le64(w[0]), cpu_to_le64(w[1]) };
++            eg_mem_rw(s, a, le, 16, true);      /* counts the device knows already: not a completion to wait for */
+             if (s->so_noted < 16) {       /* (diag exec: the first 16, then quiet) */
+                 char note[120];
+                 s->so_noted++;
+@@ -8140,6 +8179,9 @@ static void eg_cp_type3(AtiEgStub *s, const uint32_t *d, uint32_t cnt, int depth
+             uint64_t saddr = ((uint64_t)(cnt >= 5 ? (b[4] & 0xff) : 0) << 32) | b[3];
+             uint32_t src = (ctl >> 1) & 3;
+             if (buf < 4) {
++                if ((ctl & 1) || src == 2) {
++                    s->so_fsa[buf] = ctl & 1 ? daddr : saddr;
++                }
+                 if (ctl & 1) {
+                     uint32_t v = cpu_to_le32(CTX(0x28adc + 16 * buf));
+                     eg_mem_rw(s, daddr, &v, 4, true);
+-- 
+2.54.0
+

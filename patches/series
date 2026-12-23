@@ -213,3 +213,5 @@
 0115-qemu-evergreen-snorm-3d-slots.patch
 # 0116 2026-12-22: QEMU 40475ed72: transform feedback from programs whose vertex or geometry stage samples textures (refused before) — applies after 0115
 0116-qemu-evergreen-streamout-textures.patch
+# 0117 2026-12-22: QEMU b816852fa: transform feedback written on the GPU without read-backs; records read at their MEM_STREAM; GS buffer fetches — applies after 0116
+0117-qemu-evergreen-streamout-no-readback.patch
