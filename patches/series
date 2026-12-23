@@ -215,3 +215,5 @@
 0116-qemu-evergreen-streamout-textures.patch
 # 0117 2026-12-22: QEMU b816852fa: transform feedback written on the GPU without read-backs; records read at their MEM_STREAM; GS buffer fetches — applies after 0116
 0117-qemu-evergreen-streamout-no-readback.patch
+# 0118 2026-12-22: QEMU 097638982: the viewport transform without dividing by w (near-plane quads lost 81% of their pixels) — applies after 0117
+0118-qemu-evergreen-homogeneous-viewport.patch

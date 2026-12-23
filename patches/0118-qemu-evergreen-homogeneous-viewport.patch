@@ -1,0 +1,37 @@
+From 0976389822e8bbd52da86fac894dd414a7f9e75f Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:34:45 -0500
+Subject: [PATCH 2/3] ati-evergreen: apply the viewport without dividing by w
+
+The vertex shader divided the position by w, applied the viewport and
+multiplied again. Vertices on the near plane came out on either side of
+it: a quad at z = -w drawn with GEQUAL 0 lost 81% of its pixels. Compute
+the same transform in homogeneous coordinates.
+---
+ hw/display/ati-evergreen-shader.c | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 5853234ef..df5e76887 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -3204,10 +3204,13 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+            "   * rect (va.vprect): Metal clips x/y at NDC 1, which is the guest PA's frustum clip — the viewport\n"
+            "   * rect, not the target.  The ndc->pixel round trip is the identity (pixel = vprect.x + (ndc+1)/2\n"
+            "   * * vprect.z = win.x), for either sign of vscale, so only the clip rect changes. */\n"
++           "  /* homogeneous, without dividing by w: dividing and multiplying again moved vertices on the near plane\n"
++           "   * (z = -w) to either side of it, where they were clipped or failed GEQUAL 0, and w = 0 gave NaN.  The\n"
++           "   * usual viewport leaves x and y as they are, and z = -w gives exactly 0 (0.5 z + 0.5 w). */\n"
+            "  float w = o.pos.w;\n"
+-           "  float3 win = o.pos.xyz / w * va.vscale.xyz + va.voff.xyz;\n"
+-           "  o.pos = float4(((win.x - va.vprect.x) * 2.0f / va.vprect.z - 1.0f) * w,"
+-           " (1.0f - (win.y - va.vprect.y) * 2.0f / va.vprect.w) * w, win.z * w, w);\n"
++           "  float4 vk = float4(va.vscale.xy, va.voff.xy - va.vprect.xy) * 2.0f / va.vprect.zwzw;\n"
++           "  o.pos = float4(o.pos.x * vk.x + w * (vk.z - 1.0f), w * (1.0f - vk.w) - o.pos.y * vk.y,"
++           " o.pos.z * va.vscale.z + w * va.voff.z, w);\n"
+            "  r.pos = o.pos;\n  r.psz = va.psize.y != 0.0f ? clamp(o.vpsz, 1.0f, 511.0f) : va.psize.x;\n%s",
+            remap ? "" : "  r.vpsz = 0.0f;\n");
+     if (remap) {
+-- 
+2.54.0
+
