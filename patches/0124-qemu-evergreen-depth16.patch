@@ -1,0 +1,273 @@
+From f2cb604d0fccd963945b8cb49b85a94dc7ef7572 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:18:38 -0500
+Subject: [PATCH 1/3] ati-evergreen: 16-bit depth planes
+
+A DB_Z_INFO FORMAT 1 (Z_16) surface was rendered with 32-bit float depth.
+Depth copied from one 16-bit surface to another came back rounded, and a
+following GL_EQUAL pass missed. Use Depth16Unorm for the plane, in the
+pipeline and in the read-back.
+
+A test of equal-depth passes: 1419454 pixels missing before, none now.
+---
+ hw/display/ati-evergreen-metal.h |  3 +-
+ hw/display/ati-evergreen-metal.m | 58 +++++++++++++++++++++++---------
+ hw/display/ati-evergreen-stub.c  |  3 +-
+ 3 files changed, 46 insertions(+), 18 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index 1b675bfe1..02eda961d 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -279,6 +279,7 @@ typedef struct EgMetalDraw {
+                                      * neither lines nor points) */
+     /* depth: a private Metal depth texture per DB_Z_WRITE_BASE (never mirrored to VRAM) */
+     uint64_t zkey;                  /* 0 = no depth buffer */
++    int z16;                        /* DB_Z_INFO FORMAT Z_16: the plane is Depth16Unorm, so the test rounds as the chip's */
+     uint32_t zw, zh;
+     int ztest, zwrite;
+     uint32_t zfunc;                 /* DB_DEPTH_CONTROL.ZFUNC: 0 never 1 less 2 equal 3 lequal 4 greater ... 7 always */
+@@ -380,7 +381,7 @@ int eg_metal_stencil_to_vram(EgMetal *m, uint64_t key, uint8_t *buf, uint32_t
+  * the allocation bound of the image writes.  0, or -1 when there is no plane. */
+ int eg_metal_ds_plane_get(EgMetal *m, uint64_t key, int stencil, uint32_t *w, uint32_t *h);
+ /* fill depth buffer `zkey` (created at zw x zh when new, with `samples` when multisampled) with `value` */
+-int eg_metal_clear_depth(EgMetal *m, uint64_t zkey, uint32_t zw, uint32_t zh, int what, float value, uint32_t sval,
++int eg_metal_clear_depth(EgMetal *m, uint64_t zkey, uint32_t zw, uint32_t zh, int z16, int what, float value, uint32_t sval,
+                          uint32_t samples);
+ /* CB_COLOR_CONTROL MODE 3: average the samples of the multisampled surface `src` (samples from PA_SC_AA_CONFIG)
+  * into the single-sample target `dst`; < 0 fills why */
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 6d9baa616..801e1b04a 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -1548,7 +1548,7 @@ static void plane_overlap(EgMetal *m, id<MTLTexture> old, id<MTLTexture> t)
+     cb_end(m, cb);
+ }
+ 
+-static void ds_planes(EgMetal *m, uint64_t key, uint32_t w, uint32_t h, uint32_t samples);
++static void ds_planes(EgMetal *m, uint64_t key, uint32_t w, uint32_t h, uint32_t samples, int z16);
+ 
+ /* both planes of DB base `key` if the base has none yet, created at (w, h) and cleared whole (a clear draw's
+  * DB_DEPTH_SIZE — 512x512 for a 128x128 window — must NOT resize existing planes: the original single-texture
+@@ -1565,7 +1565,7 @@ static void plane_overlap(EgMetal *m, id<MTLTexture> old, id<MTLTexture> t)
+  * uploaded depth texture's plane to 1.0) and the EGD_DSREG instrument lines "clear zkey X lands on cache
+  * ds_key Y" 1:1 with every failure.  No resize, no create: DB_DEPTH_SIZE no longer resizes the planes
+  * (the FPS gate of 5dfafdd4f) — this only retargets. */
+-static void ds_ensure(EgMetal *m, uint64_t key, uint32_t w, uint32_t h, uint32_t samples)
++static void ds_ensure(EgMetal *m, uint64_t key, uint32_t w, uint32_t h, uint32_t samples, int z16)
+ {
+     NSString *k = [NSString stringWithFormat:@"%07llx/%u", (unsigned long long)key, samples];
+     id<MTLTexture> nd = [m->ztex objectForKey:k], ns = [m->stex objectForKey:k];
+@@ -1581,10 +1581,10 @@ static void ds_ensure(EgMetal *m, uint64_t key, uint32_t w, uint32_t h, uint32_t
+         }
+         return;
+     }
+-    ds_planes(m, key, w, h, samples);       /* creates both (nothing to preserve) */
++    ds_planes(m, key, w, h, samples, z16);      /* creates both (nothing to preserve) */
+ }
+ 
+-/* both planes of DB base `key` at (w, h), samples: DEPTH a private Depth32Float texture (RenderTarget |
++/* both planes of DB base `key` at (w, h), samples: DEPTH a private Depth32Float (Z_16: Depth16Unorm) texture (RenderTarget |
+  * ShaderRead — the ZCOPY kernels read it), STENCIL a Stencil8 texture, shared when single-sample (the only
+  * measured way this device's stencil plane reaches the host, getBytes), private for multisample (shared
+  * storage has no multisampled textures).  A size change recreates BOTH planes: first cleared whole to the
+@@ -1593,14 +1593,15 @@ static void ds_ensure(EgMetal *m, uint64_t key, uint32_t w, uint32_t h, uint32_t
+  * 2026-11-22: glfeat stencil's colour-masked REPLACE pass runs at rt 512x128, the comparing pass at 128x128;
+  * the old single-texture code blitted both aspects after one clear, which is where the rule comes from — RESULTS
+  * 2026-11-16 08:xx).  Multisample planes keep nothing (a blit cannot copy samples; the resolve reads colour). */
+-static void ds_planes(EgMetal *m, uint64_t key, uint32_t w, uint32_t h, uint32_t samples)
++static void ds_planes(EgMetal *m, uint64_t key, uint32_t w, uint32_t h, uint32_t samples, int z16)
+ {
++    MTLPixelFormat zf = z16 ? MTLPixelFormatDepth16Unorm : MTLPixelFormatDepth32Float;
+     NSString *k = [NSString stringWithFormat:@"%07llx/%u", (unsigned long long)key, samples];
+     id<MTLTexture> nd = [m->ztex objectForKey:k], ns = [m->stex objectForKey:k];
+     id<MTLTexture> od, os;
+     NSNumber *cv;
+ 
+-    if (nd && nd.width == w && nd.height == h && ns && ns.width == w && ns.height == h) {
++    if (nd && nd.width == w && nd.height == h && nd.pixelFormat == zf && ns && ns.width == w && ns.height == h) {
+         /* the steady path of every draw: both planes already at this size (no work, no clear) */
+         [m->ds_depth release];
+         [m->ds_stencil release];
+@@ -1614,9 +1615,9 @@ static void ds_planes(EgMetal *m, uint64_t key, uint32_t w, uint32_t h, uint32_t
+     os = [ns retain];
+     cv = [m->zclear objectForKey:@(key)];
+ 
+-    if (!nd || nd.width != w || nd.height != h) {
++    if (!nd || nd.width != w || nd.height != h || nd.pixelFormat != zf) {
+         MTLTextureDescriptor *td = [MTLTextureDescriptor
+-            texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:w height:h mipmapped:NO];
++            texture2DDescriptorWithPixelFormat:zf width:w height:h mipmapped:NO];
+         if (samples > 1) {
+             td.textureType = MTLTextureType2DMultisample;
+             td.sampleCount = samples;
+@@ -1652,7 +1653,7 @@ static void ds_planes(EgMetal *m, uint64_t key, uint32_t w, uint32_t h, uint32_t
+          * window rows lose the 3 — hiz-stencil-test-window-depth0 fails after that row and passes solo) */
+         NSNumber *sv = [m->sclear objectForKey:@(key)];
+         depth_fill(m, nd, ns, 3, cv ? [cv floatValue] : 1.0f, sv ? [sv intValue] : 0);
+-        if (od && samples < 2) {
++        if (od && samples < 2 && od.pixelFormat == nd.pixelFormat) {    /* (another format: another surface) */
+             plane_overlap(m, od, nd);
+         }
+         if (os && samples < 2) {
+@@ -1755,6 +1756,19 @@ int eg_metal_depth_to_vram(EgMetal *m, uint64_t zkey, int f32, uint64_t off, uin
+     return 0;
+ }
+ 
++/* the n texels a depth plane's blit left in p (4 bytes each apart: the callers' row) as floats, in place */
++static void z_floats(id<MTLTexture> t, void *p, size_t n)
++{
++    if (t.pixelFormat == MTLPixelFormatDepth16Unorm) {
++        for (size_t i = n; i-- > 0; ) {
++            uint16_t v;
++            memcpy(&v, (uint8_t *)p + 2 * i, 2);
++            float f = v / 65535.0f;
++            memcpy((uint8_t *)p + 4 * i, &f, 4);
++        }
++    }
++}
++
+ float *eg_metal_read_depth(EgMetal *m, uint64_t zkey, uint32_t *w, uint32_t *h)
+ {
+     float *out = NULL;
+@@ -1764,7 +1778,7 @@ int eg_metal_depth_to_vram(EgMetal *m, uint64_t zkey, int f32, uint64_t off, uin
+         if (!t) {
+             return NULL;
+         }
+-        NSUInteger tw = t.width, th = t.height;
++        NSUInteger tw = t.width, th = t.height, zb = t.pixelFormat == MTLPixelFormatDepth16Unorm ? 2 : 4;
+         id<MTLBuffer> b = [[m->dev newBufferWithLength:tw * th * 4 options:MTLResourceStorageModeShared]
+                            autorelease];
+         id<MTLCommandBuffer> cb = cb_begin(m);
+@@ -1772,13 +1786,14 @@ int eg_metal_depth_to_vram(EgMetal *m, uint64_t zkey, int f32, uint64_t off, uin
+         if (!atomic_load(&m->no_fence)) [be waitForFence:m->fence[m->nenc & 1]];
+         [be copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                  sourceSize:MTLSizeMake(tw, th, 1) toBuffer:b destinationOffset:0
+-          destinationBytesPerRow:tw * 4 destinationBytesPerImage:tw * th * 4];
++          destinationBytesPerRow:tw * zb destinationBytesPerImage:tw * th * zb];
+         if (!atomic_load(&m->no_fence)) [be updateFence:m->fence[~m->nenc & 1]];
+         [be endEncoding];
+         cb_end(m, cb);
+         eg_metal_sync(m);
+         out = g_malloc(tw * th * 4);
+         memcpy(out, b.contents, tw * th * 4);
++        z_floats(t, out, tw * th);
+         *w = tw;
+         *h = th;
+     }
+@@ -1801,6 +1816,7 @@ int eg_metal_read_ds(EgMetal *m, uint64_t zkey, float **depth, uint8_t **stencil
+             return -1;
+         }
+         NSUInteger tw = t.width, th = t.height, srow = (tw + 3) & ~(NSUInteger)3;
++        NSUInteger zb = t.pixelFormat == MTLPixelFormatDepth16Unorm ? 2 : 4;
+         id<MTLBuffer> db = [[m->dev newBufferWithLength:tw * th * 4 options:MTLResourceStorageModeShared]
+                             autorelease];
+         id<MTLCommandBuffer> cb = cb_begin(m);
+@@ -1808,13 +1824,14 @@ int eg_metal_read_ds(EgMetal *m, uint64_t zkey, float **depth, uint8_t **stencil
+         if (!atomic_load(&m->no_fence)) [be waitForFence:m->fence[m->nenc & 1]];
+         [be copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                  sourceSize:MTLSizeMake(tw, th, 1) toBuffer:db destinationOffset:0
+-          destinationBytesPerRow:tw * 4 destinationBytesPerImage:tw * th * 4];
++          destinationBytesPerRow:tw * zb destinationBytesPerImage:tw * th * zb];
+         if (!atomic_load(&m->no_fence)) [be updateFence:m->fence[~m->nenc & 1]];
+         [be endEncoding];
+         cb_end(m, cb);
+         eg_metal_sync(m);   /* the stencil plane is CPU-visible (shared): its queued writes must land first */
+         *depth = g_malloc(tw * th * 4);
+         memcpy(*depth, db.contents, tw * th * 4);
++        z_floats(t, *depth, tw * th);
+         *stencil = g_malloc0(tw * th);
+         if (st && st.width == tw && st.height == th) {
+             for (NSUInteger y = 0; y < th; y++) {
+@@ -1877,7 +1894,7 @@ int eg_metal_ds_plane_get(EgMetal *m, uint64_t key, int stencil, uint32_t *w, ui
+     return 0;
+ }
+ 
+-int eg_metal_clear_depth(EgMetal *m, uint64_t zkey, uint32_t zw, uint32_t zh, int what, float value, uint32_t sval,
++int eg_metal_clear_depth(EgMetal *m, uint64_t zkey, uint32_t zw, uint32_t zh, int z16, int what, float value, uint32_t sval,
+                          uint32_t samples)
+ {
+     @autoreleasepool {
+@@ -1892,7 +1909,7 @@ int eg_metal_clear_depth(EgMetal *m, uint64_t zkey, uint32_t zw, uint32_t zh, in
+         if (!zw || !zh || zw > 16384 || zh > 16384 || (samples > 1 && ![m->dev supportsTextureSampleCount:samples])) {
+             return -1;
+         }
+-        ds_ensure(m, zkey, zw, zh, samples);
++        ds_ensure(m, zkey, zw, zh, samples, z16);
+         depth_fill(m, m->ds_depth, m->ds_stencil, what, value, sval);
+     }
+     return 0;
+@@ -2866,6 +2883,9 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+          * corner map, no rect / quad corners, no line stipple, no line / point / polygon-line fill, no GS / tess, no
+          * split target, an index buffer that is a Metal buffer at a 4-byte offset, and a program that has the entry
+          * (none for flat or polygon-mode-gated programs) — the vertex stage then runs per distinct vertex */
++        if (d->zkey && d->z16) {
++            mfold ^= 0x5a31360000000000ull;
++        }
+         bool ixf = (d->va.idx[0] == 1 || d->va.idx[0] == 2) && d->va.prim[0] == 3 && d->va.prim[1] == 0 &&
+                    d->va.prim[2] == 3 && d->va.prim[3] == 0 && d->va.map[0] == 0 && d->va.map[1] == 1 &&
+                    d->va.map[2] == 2 && !d->va.lstip[0] && !d->lines && !d->plines && !d->gs && !d->ts &&
+@@ -2899,6 +2919,9 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             if (ixf) {
+                 [s appendString:@"/ix"];
+             }
++            if (d->zkey && d->z16) {
++                [s appendString:@"/z16"];
++            }
+             [s appendFormat:@"/bc%x", nobc];
+             return s;
+         });
+@@ -2935,7 +2958,8 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             ca.pixelFormat = fmt_of_surf(&d->rt);        /* DEGAMMA: the sRGB variant — blend linear, encode
+                                                          * at store, exactly the CB's NUMBER_SRGB semantics */
+             if (d->zkey) {
+-                pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;       /* the split planes (depth_fill) */
++                pd.depthAttachmentPixelFormat = d->z16 ? MTLPixelFormatDepth16Unorm :
++                                                         MTLPixelFormatDepth32Float;    /* the split planes (depth_fill) */
+                 /* only when this draw tests or writes the plane: the pass and the pipeline must agree
+                  * (a pipeline that declares a stencil attachment over a pass without one is a mismatch) */
+                 pd.stencilAttachmentPixelFormat = st_use ? MTLPixelFormatStencil8 : MTLPixelFormatInvalid;
+@@ -2986,6 +3010,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         /* join the open render pass: same target and depth buffer, a target in VRAM, and no texture over it.
+          * DEGAMMA on/off are different Metal target formats (the sRGB variant), so they never join. */
+         bool join = !d->nomerge && m->enc && m->cur && !d->rt_host && !d->rt.host && m->enc_zkey == d->zkey &&
++                    (!d->zkey || (m->ds_depth.pixelFormat == MTLPixelFormatDepth16Unorm) == (d->z16 != 0)) &&
+                     m->enc_stencil == (uint32_t)st_use &&
+                     m->enc_rt.off == d->rt.off && m->enc_rt.pitch == d->rt.pitch && m->enc_rt.w == d->rt.w &&
+                     m->enc_rt.h == d->rt.h && m->enc_rt.fmt == d->rt.fmt &&
+@@ -3185,9 +3210,10 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             if (!join) {
+                 enc_close(m);       /* (ds_planes may clear or blit in an encoder of its own) */
+                 if (m->ds_key != d->zkey || m->ds_samples != samples || !m->ds_depth ||
++                    (m->ds_depth.pixelFormat == MTLPixelFormatDepth16Unorm) != (d->z16 != 0) ||
+                     m->ds_depth.width != d->rt.w || m->ds_depth.height != d->rt.h || !m->ds_stencil ||
+                     m->ds_stencil.width != d->rt.w || m->ds_stencil.height != d->rt.h) {
+-                    ds_planes(m, d->zkey, d->rt.w, d->rt.h, samples);    /* updates the cache */
++                    ds_planes(m, d->zkey, d->rt.w, d->rt.h, samples, d->z16);    /* updates the cache */
+                 }
+                 rp.depthAttachment.texture = m->ds_depth;
+                 rp.depthAttachment.loadAction = MTLLoadActionLoad;
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index f1c3ab64a..e6ff26689 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -5413,7 +5413,7 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         }
+         float zc;
+         memcpy(&zc, &zb, 4);
+-        if (eg_metal_clear_depth(s->mtl, (uint64_t)CTX(0x28050) << 8, zw, zh, CTX(0x28000) & 3, zc, CTX(0x28028),
++        if (eg_metal_clear_depth(s->mtl, (uint64_t)CTX(0x28050) << 8, zw, zh, (CTX(0x28040) & 3) == 1, CTX(0x28000) & 3, zc, CTX(0x28028),
+                                  1u << (CTX(0x28c04) & 3)) < 0) {
+             char note[160];
+             snprintf(note, sizeof(note), "depth clear at %010" PRIx64 " %ux%u, %u samples: not made by the host "
+@@ -5754,6 +5754,7 @@ have_programs:
+     uint32_t dctl = CTX(0x28800), zinfo = CTX(0x28040), zsize = CTX(0x28058);
+     if ((zinfo & 3) && CTX(0x28050)) {
+         md.zkey = (uint64_t)CTX(0x28050) << 8;
++        md.z16 = (zinfo & 3) == 1;
+         md.zw = ((zsize & 0x7ff) + 1) * 8;
+         md.zh = (((zsize >> 11) & 0x7ff) + 1) * 8;
+         /* Apple rounds the surface's tile rows DOWN in DB_DEPTH_SIZE (a 123-row surface -> HEIGHT_TILE_MAX
+-- 
+2.54.0
+

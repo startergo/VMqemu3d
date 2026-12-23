@@ -227,3 +227,5 @@
 0122-qemu-evergreen-geometry-rings.patch
 # 0123 2026-12-23: QEMU 42c10f6bc: COLOR / FMT_2_10_10_10 (R10G10B10A2) as target and texture — applies after 0122
 0123-qemu-evergreen-rgb10a2.patch
+# 0124 2026-12-23: QEMU f2cb604d0: Z_16 depth surfaces as Depth16Unorm planes — applies after 0123
+0124-qemu-evergreen-depth16.patch
