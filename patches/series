@@ -219,3 +219,5 @@
 0118-qemu-evergreen-homogeneous-viewport.patch
 # 0119 2026-12-22: QEMU f9f8282b3: safe math in the vertex stages (LEQUAL passes lost whole 32x32 tiles) — applies after 0118
 0119-qemu-evergreen-exact-vertex-math.patch
+# 0120 2026-12-23: QEMU edf4ed6f1: CP_DMA executed (glBufferSubData into a used buffer and glCopyBufferSubData were lost) — applies after 0119
+0120-qemu-evergreen-cp-dma.patch

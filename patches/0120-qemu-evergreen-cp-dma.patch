@@ -1,0 +1,91 @@
+From edf4ed6f195babc71847fe8262912b259c697631 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:18:09 -0500
+Subject: [PATCH 1/4] ati-evergreen: execute CP_DMA
+
+The packet was only logged. Apple's OpenGL driver updates a buffer the GPU
+may still use this way: glBufferSubData() into a buffer that a draw already
+used and glCopyBufferSubData() changed nothing.
+
+Copy (or fill) in the order of the command stream. Draws take their own
+copy of what the CPU wrote, so pages the CPU wrote last are stored to at
+once; for others the queued draws are waited for.
+
+3DMark Vantage's cloth test drew one flag of twelve; now all.
+---
+ hw/display/ati-evergreen-stub.c | 52 +++++++++++++++++++++++++++++++++
+ 1 file changed, 52 insertions(+)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index c78ffe6a6..b8d4b914a 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -7949,6 +7949,53 @@ static void eg_shadow(AtiEgStub *s, int t, uint32_t off, const uint32_t *v, uint
+     eg_mem_rw(s, s->shadow[t] + (uint64_t)off * 4, le, n * 4, true);
+ }
+ 
++/*
++ * CP_DMA (Mesa r600d.h / evergreend.h PKT3_CP_DMA): SRC_ADDR_LO (or the data word), CP_SYNC [31] | SRC_SEL [30:29] |
++ * DST_SEL [21:20] | SRC_ADDR_HI [7:0], DST_ADDR_LO, DST_ADDR_HI [7:0], COMMAND [31:21] (SAS [26], DAS [27]: register
++ * space) | BYTE_COUNT [20:0].  Apple's GL driver updates a buffer the GPU may still use this way (glBufferSubData from
++ * a staging copy, glCopyBufferSubData).  The copy runs in the packet's order: draws before it read the old bytes.  Draws
++ * take their own copy of what the CPU wrote (eg_cpuw: vertex, index and texture data; constants always), so pages the
++ * CPU wrote last are stored to at once; others wait for the queued draws, which may read them in place, and are
++ * CPU-sourced from then on.
++ */
++static void eg_cp_dma(AtiEgStub *s, const uint32_t *b)
++{
++    uint64_t src = (uint64_t)(b[1] & 0xff) << 32 | b[0], dst = (uint64_t)(b[3] & 0xff) << 32 | b[2];
++    uint32_t n = b[4] & 0x1fffff, ssel = (b[1] >> 29) & 3, dsel = (b[1] >> 20) & 3;
++    g_autofree uint8_t *buf = NULL;
++
++    if (!n) {
++        return;
++    }
++    if ((ssel != 0 && ssel != 2) || dsel || (b[4] & (3u << 26))) {
++        char note[96];
++        snprintf(note, sizeof(note), "CP_DMA with source %u, destination %u, command %08x: not executed", ssel, dsel,
++                 b[4]);
++        eg_note(s, note);
++        return;
++    }
++    buf = g_malloc(n);
++    if (ssel == 2) {
++        for (uint32_t i = 0; i < n; i++) {
++            buf[i] = b[0] >> (8 * (i & 3));
++        }
++    } else {
++        eg_mem_rw(s, src, buf, n, false);
++    }
++    int64_t vo = eg_vram_flat(s, dst, n);
++    bool cpu = vo >= 0 && eg_cpuw;
++    for (uint64_t pg = cpu ? (uint64_t)vo >> 12 : 1, e = cpu ? ((uint64_t)vo + n - 1) >> 12 : 0; cpu && pg <= e; pg++) {
++        cpu = test_bit(pg, eg_cpuw);
++    }
++    if (!cpu) {
++        eg_sync_c(s, EG_SYNC_VRAM);
++    }
++    eg_mem_rw(s, dst, buf, n, true);
++    if (vo >= 0) {
++        eg_cpuw_set(vo, n, true);
++    }
++}
++
+ /* one type-3 packet; d[0] is the header */
+ static void eg_cp_type3(AtiEgStub *s, const uint32_t *d, uint32_t cnt, int depth)
+ {
+@@ -8012,6 +8059,11 @@ static void eg_cp_type3(AtiEgStub *s, const uint32_t *d, uint32_t cnt, int depth
+             }
+         }
+         break;
++    case 0x41:  /* CP_DMA */
++        if (cnt >= 5) {
++            eg_cp_dma(s, b);
++        }
++        break;
+     case 0x46:  /* EVENT_WRITE: event [5:0] | EVENT_INDEX [11:8], then (for some events) addr lo, hi[7:0] */
+ #ifdef CONFIG_DARWIN
+         if (cnt >= 3 && (b[0] & 0x3f) == 0x15 && s->mtl) {
+-- 
+2.54.0
+
