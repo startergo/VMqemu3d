@@ -221,3 +221,5 @@
 0119-qemu-evergreen-exact-vertex-math.patch
 # 0120 2026-12-23: QEMU edf4ed6f1: CP_DMA executed (glBufferSubData into a used buffer and glCopyBufferSubData were lost) — applies after 0119
 0120-qemu-evergreen-cp-dma.patch
+# 0121 2026-12-23: QEMU c7391a445: buffer uploads bounded by the copy program's code and done by the CPU — applies after 0120
+0121-qemu-evergreen-buffer-uploads-cpu.patch

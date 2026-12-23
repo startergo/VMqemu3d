@@ -1,0 +1,239 @@
+From c7391a4459b3ebf82fc92f0e6d03f7835e045f0e Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:18:10 -0500
+Subject: [PATCH 2/4] ati-evergreen: buffer uploads by the CPU
+
+Apple's driver uploads buffers with a draw that copies texels from system
+memory. The draw was known by a hash of fixed windows of memory, which
+changed with whatever lay behind the shaders, and then the whole texture
+was gathered: 1.5 MB for each 4 KB. Hash the code alone.
+
+When such a draw is a plain copy into a linear buffer, do it on the CPU.
+It cost a render pass and a staging buffer, and the next draw waited for
+the GPU to read constants uploaded this way.
+
+3DMark Vantage, graphics test 2: 1700 -> 12000 draws a second with the
+copies bounded; with them on the CPU test 1 got to frame 854 instead of
+69 in the same time.
+---
+ hw/display/ati-evergreen-stub.c | 141 +++++++++++++++++++++++++++-----
+ 1 file changed, 122 insertions(+), 19 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index b8d4b914a..c0302beeb 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -300,6 +300,7 @@ struct AtiEgStub {
+     bool no_merge;
+     MemoryRegion *gram_mr;          /* guest RAM viewed in place by Metal (eg_metal_set_guest_ram), or NULL */
+     uint64_t st_tex_zc, st_tex_gather, st_tex_bytes, st_tex_bound;  /* system-memory textures (perf line) */
++    uint64_t st_vcopy_cpu, st_store_wait;   /* Apple's vertex copies made by the CPU; stores that waited (perf line) */
+     bool mmio_lockless;             /* QOM "mmio-lockless": CP_RB_WPTR writes skip the BQL (the region is always
+                                      * registered without it; the handlers take it for everything else) */
+     uint64_t st_wptr_lockless;      /* kicks taken without the BQL (perf line) */
+@@ -1592,6 +1593,11 @@ static void eg_perf(AtiEgStub *s)
+                     s->st_tex_bytes / 1e6, s->st_tex_bound);
+             s->st_tex_zc = s->st_tex_gather = s->st_tex_bytes = s->st_tex_bound = 0;
+         }
++        if (s->st_vcopy_cpu || s->st_store_wait) {
++            fprintf(s->log, "# perf buffer copies made by the CPU %" PRIu64 "; stores that waited for the GPU %" PRIu64 "\n",
++                    s->st_vcopy_cpu, s->st_store_wait);
++            s->st_vcopy_cpu = s->st_store_wait = 0;
++        }
+         {
+             static uint64_t th0, tm0;
+             if (eg_stc_hit != th0 || eg_stc_miss != tm0) {
+@@ -1754,6 +1760,7 @@ typedef struct EgProg {
+     char why[200];
+     EgxBind vsb, psb;
+     uint64_t key;
++    uint64_t ckey;              /* hash of the VS and PS code alone (EG_CKEY_APPLE_VCOPY) */
+     int ncap;                   /* draws recorded past the capture cap */
+ } EgProg;
+ 
+@@ -4322,8 +4329,11 @@ static void eg_draw_exec(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+ /* Apple's vertex copy (a buffer in system memory viewed as a 16384-wide FMT_32_32_32_32 texture, drawn into a VRAM
+  * vertex buffer): the same RECTLIST and VS constant layout, texture coordinates in c4..c7.  Measured (EG_GATHER_LOG,
+  * 3DMark06 GT1, 693 gathers of this key): y of all four corners 3.05176e-05 (row 0 of the declared 16384), x up to
+- * 0.234375 (3840 texels, 61 KB), while the gather copied 34-256 rows of 256 KB (8.9-67 MB) */
+-#define EG_KEY_APPLE_VCOPY 0xc7af9ff9879add0dull
++ * 0.234375 (3840 texels, 61 KB), while the gather copied 34-256 rows of 256 KB (8.9-67 MB).  Known by its code
++ * (EgProg.ckey), not by the program key: that hashes a fixed window of memory, what lies behind the code included, so
++ * the same program had another key wherever its neighbours differed (3DMark Vantage: 513 of these copies of 4 KB in a
++ * packet log of about a second, each gathering 1.5 MB) */
++#define EG_CKEY_APPLE_VCOPY 0x3dbbca4293e77634ull
+ /* rows from one cube face to the next: faces one after another, each the face height padded to the 8-row micro
+  * tile when ARRAY_MODE >= 2 (measured with guest/gltest/cubetest, face sizes 1..256).  Each cube resource is
+  * logged once as a note with its words. */
+@@ -4375,7 +4385,7 @@ static bool eg_tex_sysmem(AtiEgStub *s, EgMetalDraw *md, EgProg *pg, int i, uint
+     }
+     /* the corners are c[v + 4] for the draw's vertex indices v (VGT_INDX_OFFSET included: the VS reads the vertex
+      * index), and the RECTLIST's fourth corner the one after the last; an unknown range is not bounded */
+-    if ((md->key == EG_KEY_APPLE_COPY || md->key == EG_KEY_APPLE_VCOPY) && prim == 0x11 && i == 0 && vr && vr[0] &&
++    if ((md->key == EG_KEY_APPLE_COPY || pg->ckey == EG_CKEY_APPLE_VCOPY) && prim == 0x11 && i == 0 && vr && vr[0] &&
+         vr[2] - vr[1] < 8 && (uint64_t)MAX(vr[2], vr[1] + 3) + 4 < 256) {
+         const float *c = (const float *)md->cf + 1024;     /* VS constants: cf[256 + k] */
+         float u1 = 0, v1 = 0;
+@@ -5019,6 +5029,107 @@ static void eg_so_exec_gs(AtiEgStub *s, EgProg *pg, const EgMetalDraw *md0)
+     }
+ }
+ 
++/*
++ * A copy the command stream asks for, made by the CPU in its order: draws queued before it must read the old bytes.
++ * They took their own copy of what the CPU wrote (eg_cpuw: vertex, index and texture data; constants always), so pages
++ * the CPU wrote last are stored to at once; others wait for the queued draws, which may read them in place, and are
++ * CPU-sourced from then on.
++ */
++static void eg_cpu_store(AtiEgStub *s, uint64_t dst, uint8_t *buf, uint32_t n)
++{
++    int64_t vo = eg_vram_flat(s, dst, n);
++    bool cpu = vo >= 0 && eg_cpuw && !eg_pend_hits(s, vo, n);
++
++    if (cpu) {
++        uint64_t e = ((uint64_t)vo + n + 0xfff) >> 12;
++        cpu = find_next_zero_bit(eg_cpuw, e, (uint64_t)vo >> 12) >= e;
++    }
++    if (!cpu) {
++        eg_sync_c(s, EG_SYNC_VRAM);
++        s->st_store_wait++;
++    }
++    eg_mem_rw(s, dst, buf, n, true);
++    if (vo >= 0) {
++        eg_cpuw_set(vo, n, true);
++    }
++}
++
++#ifdef CONFIG_DARWIN
++/*
++ * Apple's vertex copy (EG_CKEY_APPLE_VCOPY) of bytes in system memory to a linear target of the same 16-byte format, texel
++ * for texel: a buffer upload.  Made by the CPU: as a draw it cost a render pass and a staging buffer, and the constants
++ * uploaded this way were waited for by the draw behind it (3DMark Vantage: 3500 of these a second, 43 % of the CP
++ * thread in that wait).  False: anything else about the draw, which then runs as a draw.
++ */
++static bool eg_vcopy_cpu(AtiEgStub *s, const EgProg *pg, uint32_t prim, uint32_t count)
++{
++    const uint32_t *w = &s->st[4][pg->psb.tex_res[0] * 8];
++    const float *c = (const float *)s->st[1] + 1024;       /* VS constants */
++    uint32_t info = CTX(0x28c70), pitch = ((CTX(0x28c64) & 0x7ff) + 1) * 8, tw = ((w[0] >> 18) & 0x3fff) + 1;
++    uint32_t th = (w[1] & 0x3fff) + 1, tp = (((w[0] >> 6) & 0xfff) + 1) * 8;
++    static const uint32_t scr[3][2] = { { 0x28030, 0x28034 }, { 0x28240, 0x28244 }, { 0x28204, 0x28208 } };
++    uint64_t src = (uint64_t)w[2] << 8, dst = (uint64_t)CTX(0x28c60) << 8, a;
++    float x0 = c[0], y0 = c[1], x1 = c[0], y1 = c[1], u0 = c[16], v0 = c[17], u1 = c[16], v1 = c[17];
++
++    if (prim != 0x11 || count != 4 || CTX(0x28408) || pg->psb.ntex != 1 || pg->psb.tex_unnorm[0]) {
++        return false;
++    }
++    /* the target: 32_32_32_32 UINT, linear, no blending or raster operation, every channel; no depth */
++    if (((info >> 2) & 0x3f) != 0x22 || ((info >> 8) & 0xf) > 1 || ((info >> 12) & 7) != 4 || ((info >> 15) & 3) ||
++        CTX(0x28808) != 0x00cc0010 || (CTX(0x28780) & (1u << 30)) || (CTX(0x28238) & 0xf) != 0xf ||
++        (CTX(0x28800) & 7) || CTX(0x28200) || CTX(0x28c6c)) {
++        return false;
++    }
++    /* the texture: the same format, integer, xyzw, linear, in system memory */
++    if ((w[7] & 0x3f) != 0x22 || ((w[4] >> 8) & 3) != 1 || ((w[4] >> 16) & 0xfff) != 0x688 || (w[1] >> 28) > 1 ||
++        eg_xlate(s, src, &a) != EG_MEM_SYS) {
++        return false;
++    }
++    for (int k = 1; k < 4; k++) {
++        x0 = MIN(x0, c[4 * k]);           x1 = MAX(x1, c[4 * k]);
++        y0 = MIN(y0, c[4 * k + 1]);       y1 = MAX(y1, c[4 * k + 1]);
++        u0 = MIN(u0, c[16 + 4 * k]);      u1 = MAX(u1, c[16 + 4 * k]);
++        v0 = MIN(v0, c[16 + 4 * k + 1]);  v1 = MAX(v1, c[16 + 4 * k + 1]);
++    }
++    if (!(x0 >= 0 && y0 >= 0 && u0 >= 0 && v0 >= 0 && x1 <= pitch && y1 <= 16384 && u1 <= 1 && v1 <= 1)) {
++        return false;
++    }
++    /* left to right and top to bottom in both (no mirrored copy): the corners pair up the same way */
++    for (int k = 0; k < 4; k++) {
++        if ((c[4 * k] == x0) != (c[16 + 4 * k] == u0) ||
++            (v0 != v1 && (c[4 * k + 1] == y0) != (c[16 + 4 * k + 1] == v0))) {
++            return false;
++        }
++    }
++    uint32_t dx = x0, dy = y0, nx = x1 - x0, ny = y1 - y0;
++    double sx = (double)u0 * tw, sy = (double)v0 * th;
++    uint32_t ix = lrint(sx), iy = v0 == v1 ? (uint32_t)sy : lrint(sy);     /* (one row: its centre at every corner) */
++    if (dx != x0 || dy != y0 || nx != x1 - x0 || ny != y1 - y0 || !nx || !ny || (uint64_t)nx * ny > (4 * MiB >> 4) ||
++        fabs(sx - ix) > 0.01 || fabs((double)(u1 - u0) * tw - nx) > 0.01 ||
++        (v0 == v1 ? ny != 1 : fabs(sy - iy) > 0.01 || fabs((double)(v1 - v0) * th - ny) > 0.01)) {
++        return false;
++    }
++    for (int k = 0; k < 3; k++) {
++        uint32_t tl = CTX(scr[k][0]), br = CTX(scr[k][1]);
++        if ((tl & 0x7fff) > dx || ((tl >> 16) & 0x7fff) > dy || (br & 0x7fff) < dx + nx ||
++            ((br >> 16) & 0x7fff) < dy + ny) {
++            return false;
++        }
++    }
++    dst += ((uint64_t)dy * pitch + dx) * 16;
++    if (eg_vram_flat(s, dst, ((uint64_t)(ny - 1) * pitch + nx) * 16) < 0) {
++        return false;
++    }
++    g_autofree uint8_t *buf = g_malloc(nx * 16);
++    for (uint32_t y = 0; y < ny; y++) {
++        eg_mem_rw(s, src + ((uint64_t)(iy + y) * tp + ix) * 16, buf, nx * 16, false);
++        eg_cpu_store(s, dst + (uint64_t)y * pitch * 16, buf, nx * 16);
++    }
++    s->st_vcopy_cpu++;
++    return true;
++}
++#endif
++
+ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+ {
+ #ifdef CONFIG_DARWIN
+@@ -5506,6 +5617,8 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         pg->msl = egx_translate_gs(vs, sizeof(vs), fsa ? fs : NULL, fsa ? sizeof(fs) : 0, ps, sizeof(ps),
+                                    &pg->vsb, &pg->psb, md.rop, vlc, plc, gsd || tsd ? &gin : NULL,
+                                    pg->why, sizeof(pg->why));
++        pg->ckey = eg_fnv(ps, MIN(pg->psb.used, sizeof(ps)),
++                          eg_fnv(vs, MIN(pg->vsb.used, sizeof(vs)), 0xcbf29ce484222325ull));
+         g_hash_table_insert(s->progs, &pg->key, pg);
+         if (s->scene_max && pg->msl && s->scenes < s->scene_max && !s->scene_wait) {
+             s->scene_wait = 20;
+@@ -5582,6 +5695,10 @@ have_programs:
+     }
+     md.key = key;
+     md.msl = pg->msl;
++    if (pg->ckey == EG_CKEY_APPLE_VCOPY && !md.gs && !md.ts && op == 0x2d &&
++        eg_vcopy_cpu(s, pg, prim, count)) {
++        return;
++    }
+     eg_so_exec(s, pg, count, ixa, op, md.va.prim, md.nverts);  /* records before the colour gates (a
+         discarded draw — CB_COLOR_CONTROL mode disable, and Apple's rasterizer-discard idiom below — has
+         no pixels but still writes them) */
+@@ -7953,10 +8070,7 @@ static void eg_shadow(AtiEgStub *s, int t, uint32_t off, const uint32_t *v, uint
+  * CP_DMA (Mesa r600d.h / evergreend.h PKT3_CP_DMA): SRC_ADDR_LO (or the data word), CP_SYNC [31] | SRC_SEL [30:29] |
+  * DST_SEL [21:20] | SRC_ADDR_HI [7:0], DST_ADDR_LO, DST_ADDR_HI [7:0], COMMAND [31:21] (SAS [26], DAS [27]: register
+  * space) | BYTE_COUNT [20:0].  Apple's GL driver updates a buffer the GPU may still use this way (glBufferSubData from
+- * a staging copy, glCopyBufferSubData).  The copy runs in the packet's order: draws before it read the old bytes.  Draws
+- * take their own copy of what the CPU wrote (eg_cpuw: vertex, index and texture data; constants always), so pages the
+- * CPU wrote last are stored to at once; others wait for the queued draws, which may read them in place, and are
+- * CPU-sourced from then on.
++ * a staging copy, glCopyBufferSubData).  The copy runs in the packet's order: draws before it read the old bytes.
+  */
+ static void eg_cp_dma(AtiEgStub *s, const uint32_t *b)
+ {
+@@ -7982,18 +8096,7 @@ static void eg_cp_dma(AtiEgStub *s, const uint32_t *b)
+     } else {
+         eg_mem_rw(s, src, buf, n, false);
+     }
+-    int64_t vo = eg_vram_flat(s, dst, n);
+-    bool cpu = vo >= 0 && eg_cpuw;
+-    for (uint64_t pg = cpu ? (uint64_t)vo >> 12 : 1, e = cpu ? ((uint64_t)vo + n - 1) >> 12 : 0; cpu && pg <= e; pg++) {
+-        cpu = test_bit(pg, eg_cpuw);
+-    }
+-    if (!cpu) {
+-        eg_sync_c(s, EG_SYNC_VRAM);
+-    }
+-    eg_mem_rw(s, dst, buf, n, true);
+-    if (vo >= 0) {
+-        eg_cpuw_set(vo, n, true);
+-    }
++    eg_cpu_store(s, dst, buf, n);
+ }
+ 
+ /* one type-3 packet; d[0] is the header */
+-- 
+2.54.0
+
