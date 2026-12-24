@@ -237,3 +237,5 @@
 0127-qemu-evergreen-indexed-constant-buffers.patch
 # 0129 2026-12-24: QEMU 9a65cbdde: a small buffer a queued draw writes is used in place, not waited for — applies after 0127
 0129-qemu-evergreen-small-buffers-in-place.patch
+# 0130 2026-12-24: QEMU 344e2d4fa: fetch buffer formats compiled into pixel programs — applies after 0129
+0130-qemu-evergreen-pixel-fetch-formats.patch

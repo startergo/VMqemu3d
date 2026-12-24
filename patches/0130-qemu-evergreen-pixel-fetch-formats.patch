@@ -1,0 +1,80 @@
+From 344e2d4fade4778fefe10c31a3fe727647cfba2b Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 15:38:51 -0500
+Subject: [PATCH] ati-evergreen: compile the fetch formats into pixel programs
+
+A pixel program's buffer fetch takes its format and swizzle from the
+resource. They were read at run time, a switch of 20 cases for every fetch,
+in programs that walk light lists for every pixel.
+
+The formats are known at the draw: define them (EG_VBFn) when the library
+is compiled, and hash them into its key. Such programs are compiled once
+more after the update.
+
+3DMark Vantage, graphics test 1: the water pass takes 2.1 ms, 5.2 before;
+the last 12 s run at 31 frames a second, 16 before.
+---
+ hw/display/ati-evergreen-metal.m  | 12 ++++++++++++
+ hw/display/ati-evergreen-shader.c |  9 +++++++--
+ 2 files changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index dab0b2cc8..bc9c59695 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -2752,6 +2752,13 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                 volk = (volk ^ volk >> 29) >> 8 | 1;
+             }
+         }
++        /* the pixel program's fetch buffer formats (EG_VBFn) are compiled in: hashed into the same 56 bits */
++        for (int i = 0; i < 8; i++) {
++            if (d->pva.vbf[i]) {
++                volk = ((volk ^ (uint64_t)(i + 17) << 32 ^ d->pva.vbf[i]) * 0x9e3779b97f4a7c15ull);
++                volk = (volk ^ volk >> 29) >> 8 | 1;
++            }
++        }
+         /* PA_SC_AA_CONFIG of this draw (EgMetalSurface.samples): a multisampled pass differs from a
+          * single-sample one in its rasterSampleCount and its target texture, so the key carries it too */
+         uint32_t samples = d->rt.samples > 1 ? d->rt.samples : 1;
+@@ -2815,6 +2822,11 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                     [src appendFormat:@"#define EG_BC%d(v, c, cz, d, bc, fl) (v)\n", i];
+                 }
+             }
++            for (int i = 0; i < 8; i++) {
++                if (d->pva.vbf[i]) {
++                    [src appendFormat:@"#define EG_VBF%d %#xu\n", i, d->pva.vbf[i]];
++                }
++            }
+             for (int i = 0; i < 32; i++) {    /* noperspective parameter slots (EgMetalDraw.npmask) */
+                 if ((d->npmask >> i) & 1) {
+                     [src appendFormat:@"#define EG_NP%d , center_no_perspective\n", i];
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 7cd2a8e64..6e4753b88 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -932,8 +932,10 @@ static void vfetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         }
+     }
+     if (constf) {   /* format and DST_SEL from the buffer resource (SQ_VTX_CONSTANT_WORD2/3), see vb_any */
+-        bp(c->o, "    { float4 f = vb_any(vb, va.vbo[%d] + " FU("R[%d].%c") " * va.vbs[%d] + %du, va.vbf[%d]);\n",
+-           k, src, CH[sch], k, off, k);
++        /* a pixel program's formats are compile-time constants where the host defines EG_VBFn (metal.m): vb_any's switch
++         * and swizzle fold to one load */
++        bp(c->o, "    { float4 f = vb_any(vb, va.vbo[%d] + " FU("R[%d].%c") " * va.vbs[%d] + %du, %s%d%s);\n",
++           k, src, CH[sch], k, off, c->stage == 2 ? "EG_VBF" : "va.vbf[", k, c->stage == 2 ? "" : "]");
+         dst_swizzle(c, dst, sel, "f");
+         bp(c->o, "    }\n");
+         return;
+@@ -2726,6 +2728,9 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     for (int i = 0; i < (np > npi ? np : npi); i++) {
+         bp(&o, "#ifndef EG_NP%d\n#define EG_NP%d\n#endif\n", i, i);
+     }
++    for (int i = 0; i < psb->nvb; i++) {     /* a pixel fetch buffer's format, read at run time unless the host names it */
++        bp(&o, "#ifndef EG_VBF%d\n#define EG_VBF%d va.vbf[%d]\n#endif\n", i, i, i);
++    }
+     /* each pixel texture slot's border / sRGB step: the full emulation unless the host specialised the slot */
+     for (int i = 0; i < (psb->ntex > 8 ? psb->ntex : 8); i++) {     /* (8 at least: the MSL of programs that fit
+                                                                      * 8 slots is what it was before 16) */
+-- 
+2.54.0
+
