@@ -1,0 +1,38 @@
+From 9a65cbddeaa25de1e35747c5851aceb9f30049f2 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 15:38:51 -0500
+Subject: [PATCH] ati-evergreen: small buffers a queued draw writes are used in
+ place
+
+A texture or buffer in a page the guest's CPU has written is copied when a
+draw is decoded. A buffer of a few hundred bytes that a queued draw had
+just written shares its page with others, so it was copied too, and the
+command thread waited for that draw first.
+
+Leave it in place when a queued write covers part of it: it is ordered
+behind that draw, and the guest does not store there before a fence.
+
+3DMark Vantage, both graphics tests: 36.5 s of waits before, 1.5 s now.
+---
+ hw/display/ati-evergreen-stub.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 3480b1d1a..c3f349711 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -3426,6 +3426,11 @@ static void eg_texc(AtiEgStub *s, EgMetalDraw *md, const uint32_t *w, uint32_t s
+     if (!eg_cpuw_any(t->off, len)) {
+         return;
+     }
++    if (eg_pend_hits(s, t->off, len)) {
++        /* a queued draw writes it (a target smaller than a page, whose page still counts as the CPU's): a copy would
++         * wait for that draw; in place it is ordered behind it, and the guest does not store there before a fence */
++        return;
++    }
+     /* same test as the mip setup in the caller (sampler WORD0 MIP_FILTER, WORD4 BASE_LEVEL, WORD5 LAST_LEVEL) */
+     if (qatomic_read(&s->mips) && (w[4] >> 28) <= (w[5] & 0xf) && (w[5] & 0xf) && ((samp >> 15) & 3)) {
+         eg_texc_mip++;
+-- 
+2.54.0
+
