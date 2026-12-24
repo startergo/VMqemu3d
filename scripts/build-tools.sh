@@ -31,6 +31,7 @@ mkdir -p "$T/VMqemu3d Tools"
 cp "$PT_AGENT" "$T/VMqemu3d Tools/pt-agent"
 [ -f "$VMQ3D_AVD" ] && file "$VMQ3D_AVD" | grep -q "bundle x86_64" && cp "$VMQ3D_AVD" "$T/VMqemu3d Tools/vmq3d-avd"
 cp "product/tools/Install VMqemu3d Tools.command" "product/tools/Uninstall VMqemu3d Tools.command" "$T/VMqemu3d Tools/"
+cp guest/gld-inline-patch.sh "$T/VMqemu3d Tools/"
 chmod 755 "$T/VMqemu3d Tools/"*.command "$T/VMqemu3d Tools/pt-agent"
 
 if [ "$NO_WINE" != 1 ]; then
@@ -81,6 +82,8 @@ After that:
 - The video decode framework is allowed to use the HD 5870 (AppleGVA allowSingleGPU).
 - On OS X 10.9: H.264 is decoded on the Mac (QuickTime Player and other video players); the uninstaller puts
   Apple's decoder plugin back.
+- On OS X 10.9.5: a fault in Apple's Radeon graphics driver that stops some 3D programs is corrected; the
+  uninstaller puts Apple's driver back.
 - On OS X 10.9 and later: "Wine Mavericks" in Applications runs Windows programs (see the Wine Mavericks folder).
 
 To remove them, double-click "Uninstall VMqemu3d Tools.command".

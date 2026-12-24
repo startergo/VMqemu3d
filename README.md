@@ -115,6 +115,8 @@ patchers and OpenCore Legacy Patcher do on real Mac Pros. That is not done yet.
    10.9 it also decodes H.264 on the Mac: VMqemu3d's decoder plugin takes the place of Apple's AMD one (kept beside
    it) and hands each frame to the Mac's VideoToolbox, so QuickTime Player and other VideoDecodeAcceleration /
    VideoToolbox users get hardware-speed decoding.
+   On 10.9.5 it also corrects a fault in Apple's Radeon GL driver that stops some 3D programs (real Radeon cards have
+   it too); *Uninstall VMqemu3d Tools* puts Apple's driver back.
 4. **Shut down** with the window's close button or *Shut Down…*: Mac OS X shows its shut-down dialog, as Apple menu >
    Shut Down does. Before anyone has logged in, Mac OS X sleeps instead and VMqemu3d ends the machine then. *Force
    Stop* is there when Mac OS X does not answer.

@@ -6,6 +6,7 @@
 #  - AppleGVA allowSingleGPU, so the video decode framework considers the HD 5870 (a single AMD GPU).
 #  - OS X 10.9 and later: Wine Mavericks.app in /Applications (Wine 11.23 for 10.9, from this disk).
 #  - OS X 10.9: H.264 decoding on the Mac (vmq3d-avd in place of Apple's AMDRadeonVADriver, Apple's kept beside it).
+#  - OS X 10.9.5: a fix for a fault in Apple's Radeon GL driver that stops some 3D programs (gld-inline-patch.sh).
 # SPDX-License-Identifier: GPL-2.0-or-later
 set -e
 cd "$(dirname "$0")"
@@ -78,6 +79,12 @@ if [ -f vmq3d-avd ] && [ "$(sw_vers -productVersion | cut -d. -f2)" = 9 ] && [ -
     fi
     sudo chown root:wheel "$AVD/AMDRadeonVADriver"
     sudo chmod 755 "$AVD/AMDRadeonVADriver"
+fi
+
+# Apple's 10.9.5 Radeon GL driver stops a program when its command list fills up in the middle of a small draw;
+# gld-inline-patch.sh corrects the driver in place (only that exact file; Apple's is kept in $DIR).
+if [ -f gld-inline-patch.sh ] && [ -d /System/Library/Extensions/AMDRadeonX3000GLDriver.bundle ]; then
+    echo "Radeon GL driver fix: $(bash gld-inline-patch.sh apply || true)."
 fi
 
 # Wine Mavericks.app (OS X 10.9 and later): built here, because osacompile has to run on the system that runs the
