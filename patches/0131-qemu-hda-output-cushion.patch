@@ -1,0 +1,158 @@
+From 4d5028dc3f3e5ada221511aa57ccfbba4ad51a3a Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 14:12:12 -0500
+Subject: [PATCH] hda-codec: a cushion and a steady clock for the output stream
+
+The output buffer held 8 KiB, 23 ms of the 32-bit stereo stream AppleHDA
+uses. It ran empty, and hda_timer_sync_adjust() then moved the DMA clock
+forward by up to 4 ms at once, which reads samples the guest has not
+written yet. A full buffer was thrown away whole.
+
+Make it 64 KiB, start playing once 30 ms stay in it, follow the backend's
+clock by at most 20 us a callback, and skip only the excess when it
+overflows. The input keeps its 4 KiB target.
+
+Mac OS X 10.9.5, a 20 s tone recorded in QEMU: 2 to 14 breaks and at most
+0.16 s of silence, 360 to 381 breaks and 6.5 s before. The buffer is part
+of the saved state: its section is now version 2.
+---
+ hw/audio/hda-codec.c | 67 ++++++++++++++++++++++++++++++++------------
+ 1 file changed, 49 insertions(+), 18 deletions(-)
+
+diff --git a/hw/audio/hda-codec.c b/hw/audio/hda-codec.c
+index 22055dd17..3af0c7ef1 100644
+--- a/hw/audio/hda-codec.c
++++ b/hw/audio/hda-codec.c
+@@ -193,11 +193,13 @@ struct HDAAudioStream {
+     } voice;
+     uint8_t compat_buf[HDA_BUFFER_SIZE];
+     uint32_t compat_bpos;
+-    uint8_t buf[8192]; /* size must be power of two */
++    uint8_t buf[65536]; /* size must be power of two; 186 ms of 44.1 kHz stereo in 32-bit samples */
+     int64_t rpos;
+     int64_t wpos;
+     QEMUTimer *buft;
+     int64_t buft_start;
++    bool primed;        /* output: the cushion was filled since the start or the last underrun */
++    uint32_t dry;       /* output: callbacks in a row that emptied the buffer */
+ };
+ 
+ struct HDAAudioState {
+@@ -247,7 +249,7 @@ static inline uint32_t hda_bytes_per_second(HDAAudioStream *st)
+ 
+ static inline void hda_timer_sync_adjust(HDAAudioStream *st, int64_t target_pos)
+ {
+-    int64_t limit = B_SIZE / 8;
++    int64_t limit = 1024;
+     int64_t corr = 0;
+ 
+     if (target_pos > limit) {
+@@ -334,7 +336,7 @@ static void hda_audio_input_cb(void *opaque, int avail)
+         }
+     }
+ 
+-    hda_timer_sync_adjust(st, -((wpos - rpos) - (B_SIZE >> 1)));
++    hda_timer_sync_adjust(st, -((wpos - rpos) - 4096));     /* (the input keeps its 4 KiB target) */
+ }
+ 
+ static void hda_audio_output_timer(void *opaque)
+@@ -383,37 +385,64 @@ out_timer:
+     }
+ }
+ 
++/*
++ * The guest writes its samples a short time ahead of where it believes the DMA is: it interpolates between the
++ * buffer completion interrupts, and AppleHDA's margin is 34 samples.  The DMA must therefore run at a steady pace.
++ * hda_timer_sync_adjust() moves it by 1 or 4 ms at once: a jump forward reads samples that are not there yet, and
++ * a full buffer is thrown away whole.  Instead: play once a cushion is there, follow the backend's clock by at
++ * most 0.2 %, and skip only the excess when the buffer overflows.
++ */
++#define HDA_CUSHION_MS  30
++#define HDA_SLEW_NS     20000       /* per callback, about 100 a second */
++
+ static void hda_audio_output_cb(void *opaque, int avail)
+ {
+     HDAAudioStream *st = opaque;
++    int64_t cushion = (int64_t)hda_bytes_per_second(st) * HDA_CUSHION_MS / 1000 & ~7ll;
++    int64_t fill = st->wpos - st->rpos;
+ 
+-    int64_t wpos = st->wpos;
+-    int64_t rpos = st->rpos;
+-
+-    int64_t to_transfer = MIN(wpos - rpos, avail);
++    if (!st->primed) {
++        /* the backend takes `avail` bytes at once: the cushion is what stays here after that */
++        if (fill < MIN(cushion + avail, (int64_t)B_SIZE * 3 / 4)) {
++            return;
++        }
++        st->primed = true;
++        st->dry = 0;
++    }
+ 
+-    if (wpos - rpos == B_SIZE) {
+-        /* drop buffer, reset timer adjust */
+-        st->rpos = 0;
+-        st->wpos = 0;
+-        st->buft_start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    if (fill > (int64_t)B_SIZE * 7 / 8) {
++        st->rpos += (fill - cushion) & ~7ll;
+         trace_hda_audio_overrun(st->node->name);
+-        return;
+     }
+ 
++    int64_t to_transfer = MIN(st->wpos - st->rpos, avail);
+     while (to_transfer) {
+-        uint32_t start = (uint32_t) (rpos & B_MASK);
++        uint32_t start = (uint32_t) (st->rpos & B_MASK);
+         uint32_t chunk = (uint32_t) MIN(B_SIZE - start, to_transfer);
+         uint32_t written = AUD_write(st->voice.out, st->buf + start, chunk);
+-        rpos += written;
+-        to_transfer -= written;
+         st->rpos += written;
++        to_transfer -= written;
+         if (chunk != written) {
+             break;
+         }
+     }
+ 
+-    hda_timer_sync_adjust(st, (wpos - rpos) - (B_SIZE >> 1));
++    fill = st->wpos - st->rpos;
++    if (fill == 0) {
++        if (++st->dry >= 5) {
++            st->primed = false;     /* one gap, then a cushion again, rather than many small gaps */
++        }
++    } else {
++        st->dry = 0;
++    }
++    if (fill < cushion / 2) {
++        st->buft_start -= HDA_SLEW_NS;
++    } else if (fill > cushion * 2) {
++        st->buft_start += HDA_SLEW_NS;
++    } else {
++        return;
++    }
++    trace_hda_audio_adjust(st->node->name, fill - cushion);
+ }
+ 
+ static void hda_audio_compat_input_cb(void *opaque, int avail)
+@@ -483,6 +512,7 @@ static void hda_audio_set_running(HDAAudioStream *st, bool running)
+             int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+             st->rpos = 0;
+             st->wpos = 0;
++            st->primed = false;
+             st->buft_start = now;
+             timer_mod_anticipate_ns(st->buft, now + HDA_TIMER_TICKS);
+         } else {
+@@ -875,7 +905,8 @@ static bool vmstate_hda_audio_stream_buf_needed(void *opaque)
+ 
+ static const VMStateDescription vmstate_hda_audio_stream_buf = {
+     .name = "hda-audio-stream/buffer",
+-    .version_id = 1,
++    .version_id = 2,
++    .minimum_version_id = 2,
+     .needed = vmstate_hda_audio_stream_buf_needed,
+     .fields = (const VMStateField[]) {
+         VMSTATE_BUFFER(buf, HDAAudioStream),
+-- 
+2.54.0
+

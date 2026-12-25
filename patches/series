@@ -239,3 +239,5 @@
 0129-qemu-evergreen-small-buffers-in-place.patch
 # 0130 2026-12-24: QEMU 344e2d4fa: fetch buffer formats compiled into pixel programs — applies after 0129
 0130-qemu-evergreen-pixel-fetch-formats.patch
+# 0131 2026-12-25: QEMU 4d5028dc3: a cushion and a steady clock for the HDA codec's output — applies after 0130
+0131-qemu-hda-output-cushion.patch
