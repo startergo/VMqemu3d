@@ -420,7 +420,7 @@ struct MachineView: View {
     @EnvironmentObject var model: Model
     let machine: Machine
     @State private var cfg = MachineConfig(name: "")
-    @State private var confirmingUUID = false
+    @State private var confirmingIdentity = false
     @State private var choosingDisc = false
     @State private var choosingROM = false
     /// boot-args from the machine's NVRAM (nil: none yet, the firmware's default comes at the first start)
@@ -528,19 +528,23 @@ struct MachineView: View {
                 if case .success(let u) = r { model.setCardROM(u, for: machine) }
             }
             Section("Identity") {
-                HStack {
-                    LabeledContent("System UUID") {
-                        Text(cfg.uuid ?? "Shared default").textSelection(.enabled)
-                            .font(cfg.uuid == nil ? .body : .system(.body, design: .monospaced))
-                    }
-                    Button("Generate New…") { confirmingUUID = true }
+                LabeledContent("System UUID") {
+                    Text(cfg.uuid ?? "Shared default").textSelection(.enabled)
+                        .font(cfg.uuid == nil ? .body : .system(.body, design: .monospaced))
                 }
-                Text("Mac OS X's Hardware UUID and the machine's serial number come from it. New machines get their own random UUID; one made by an older VMqemu3d has the same default as every other such machine.")
-                    .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                LabeledContent(cfg.uuid == nil ? "Ethernet address" : "Ethernet address and ROM") {
+                    Text(cfg.mac).textSelection(.enabled).font(.system(.body, design: .monospaced))
+                }
+                HStack(alignment: .top) {
+                    Text("Mac OS X's Hardware UUID and the serial number come from the system UUID. A new machine gets a random UUID and a random Ethernet address with one of Apple's prefixes. One made by an older VMqemu3d has the same default UUID and ROM as every other such machine.")
+                        .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("Generate New…") { confirmingIdentity = true }
+                }
             }
             .disabled(isRunning)
-            .confirmationDialog("Give “\(machine.id)” a new system UUID?", isPresented: $confirmingUUID) {
-                Button("Generate New UUID") { cfg.uuid = UUID().uuidString }
+            .confirmationDialog("Give “\(machine.id)” a new identity?", isPresented: $confirmingIdentity) {
+                Button("Generate New Identity") { cfg.newIdentity() }
             } message: {
                 Text("To Mac OS X it is then a different Mac: settings kept per Mac start fresh, and iTunes, iCloud or other software may ask you to sign in or authorize it again.")
             }

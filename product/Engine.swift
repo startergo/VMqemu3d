@@ -127,7 +127,7 @@ struct MachineConfig: Codable, Equatable {
     static let vramChoices = [256, 512, 1024]
     var mac: String = MachineConfig.randomMAC()
     /// The machine's system UUID (QEMU -uuid): a random version 4 UUID, made once with the machine.  AppleOvmfPkg derives
-    /// the serial number, MLB and ROM from it and Mac OS X its Hardware UUID.  nil (a machine from an older app): no
+    /// the serial number and MLB from it and Mac OS X its Hardware UUID.  nil (a machine from an older app): no
     /// -uuid, the firmware's placeholder, which is the same in every such machine
     var uuid: String? = UUID().uuidString
     /// An Install DVD attached as the machine's optical drive (path), or nil
@@ -167,10 +167,22 @@ struct MachineConfig: Codable, Equatable {
         installerIsDisk = try c.decodeIfPresent(Bool.self, forKey: .installerIsDisk) ?? false
     }
 
+    /// Ethernet prefixes (OUI) assigned to Apple, as listed in Wireshark's manuf file
+    static let applePrefixes = [
+        "00:16:CB", "00:17:F2", "00:19:E3", "00:1B:63", "00:1E:C2", "00:1F:5B", "00:1F:F3", "00:21:E9", "00:22:41", "00:23:12",
+        "00:23:32", "00:23:6C", "00:23:DF", "00:24:36", "00:25:00", "00:25:4B", "00:25:BC", "00:26:08", "00:26:4A", "00:26:B0",
+        "00:26:BB"]
+
+    /// An Apple prefix and three random bytes.  The address stays behind QEMU's NAT, it never appears on the local network
     static func randomMAC() -> String {
-        var b = (0..<6).map { _ in UInt8.random(in: 0...255) }
-        b[0] = (b[0] & 0xfc) | 0x02          // locally administered, unicast
-        return b.map { String(format: "%02X", $0) }.joined(separator: ":")
+        let tail = (0..<3).map { _ in String(format: "%02X", UInt8.random(in: 0...255)) }
+        return ([applePrefixes.randomElement()!] + tail).joined(separator: ":")
+    }
+
+    /// A new system UUID and Ethernet address (with it the ROM, see Engine.romArguments)
+    mutating func newIdentity() {
+        uuid = UUID().uuidString
+        mac = MachineConfig.randomMAC()
     }
 }
 
@@ -592,6 +604,7 @@ enum Engine {
         if let u = m.config.uuid { a += ["-uuid", u] }
         a += installerArguments(m)
         a += identityArguments(m)
+        a += romArguments(m)
         a += [
             "-device", "isa-applesmc,osk=\(osk)",
             "-vga", "none",
@@ -658,6 +671,16 @@ enum Engine {
             guard FileManager.default.fileExists(atPath: f.path) else { return [] }
             return ["-fw_cfg", "name=opt/com.apple/\(k),file=" + f.path.replacingOccurrences(of: ",", with: ",,")]
         }
+    }
+
+    /// The Mac's ROM value is the address of its built-in Ethernet: the firmware's own is six bytes of the UUID.  Only with
+    /// an own UUID (an older machine keeps what it had), and not over an install identity's ROM
+    static func romArguments(_ m: Machine) -> [String] {
+        let rom = m.config.mac.replacingOccurrences(of: ":", with: "")
+        let installROM = m.config.installer != nil
+            && FileManager.default.fileExists(atPath: m.installIdentity.appendingPathComponent("ROM").path)
+        guard m.config.uuid != nil, !installROM, rom.count == 12, rom.allSatisfy(\.isHexDigit) else { return [] }
+        return ["-fw_cfg", "name=opt/com.apple/ROM,string=\(rom)"]
     }
 
     /// NAT through QEMU's user network (slirp); SSH reaches the guest's Remote Login through a port on 127.0.0.1.

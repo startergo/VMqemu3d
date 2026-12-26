@@ -9,6 +9,7 @@
 //   VMqemu3d --verify-recovery <image> <chunklist>  check a recovery image against its signed chunklist
 //   VMqemu3d --start <name>               start it (the SMC key comes from the Keychain, or VMQEMU3D_OSK_FILE)
 //   VMqemu3d --boot-args <name> [<value>]  print or set the machine's NVRAM boot-args (machine off)
+//   VMqemu3d --new-identity <name>        a new system UUID, Ethernet address and ROM (machine off)
 //   VMqemu3d --args <name>                print the QEMU command line, the SMC key replaced by <osk>
 import Foundation
 
@@ -95,6 +96,13 @@ enum CLI {
                 }
                 if a.count > 2 { try NVRAM.setBootArgs(m.vars, a[2]) }
                 print(NVRAM.bootArgs(m.vars) ?? "(none yet: the firmware writes its default at the first start)")
+            case "--new-identity":
+                guard a.count > 1, var m = Machine.loadAll().first(where: { $0.config.name == a[1] }) else {
+                    throw EngineError.failed("--new-identity <name>: no machine named \(a.count > 1 ? a[1] : "?")")
+                }
+                m.config.newIdentity()
+                try m.save()
+                print("ok: new identity (takes effect at the next start)")
             case "--start", "--args":
                 guard a.count > 1, let m = Machine.loadAll().first(where: { $0.config.name == a[1] }) else {
                     throw EngineError.failed("no machine named \(a.count > 1 ? a[1] : "?")")
