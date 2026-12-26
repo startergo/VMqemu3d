@@ -126,6 +126,10 @@ struct MachineConfig: Codable, Equatable {
     var vramMB: Int = 1024
     static let vramChoices = [256, 512, 1024]
     var mac: String = MachineConfig.randomMAC()
+    /// The machine's system UUID (QEMU -uuid): a random version 4 UUID, made once with the machine.  AppleOvmfPkg derives
+    /// the serial number, MLB and ROM from it and Mac OS X its Hardware UUID.  nil (a machine from an older app): no
+    /// -uuid, the firmware's placeholder, which is the same in every such machine
+    var uuid: String? = UUID().uuidString
     /// An Install DVD attached as the machine's optical drive (path), or nil
     var installer: String?
     /// The disc's volume name and version, for the window ("Mac OS X Install DVD, 10.6.3")
@@ -155,6 +159,8 @@ struct MachineConfig: Codable, Equatable {
         hybridEngine = try c.decodeIfPresent(Bool.self, forKey: .hybridEngine) ?? true
         vramMB = try c.decodeIfPresent(Int.self, forKey: .vramMB) ?? 1024
         mac = try c.decodeIfPresent(String.self, forKey: .mac) ?? MachineConfig.randomMAC()
+        // not a new one here: it would change an installed system's Hardware UUID, at every load until saved
+        uuid = (try c.decodeIfPresent(String.self, forKey: .uuid)).flatMap { UUID(uuidString: $0)?.uuidString }
         installer = try c.decodeIfPresent(String.self, forKey: .installer)
         installerLabel = try c.decodeIfPresent(String.self, forKey: .installerLabel)
         ownDisk = try c.decodeIfPresent(Bool.self, forKey: .ownDisk) ?? false
@@ -583,6 +589,7 @@ enum Engine {
             "-drive", "if=none,id=d0,format=qcow2,file=\(m.disk.path)",
             "-device", "ide-hd,bus=ide.0,drive=d0,bootindex=0",
         ]
+        if let u = m.config.uuid { a += ["-uuid", u] }
         a += installerArguments(m)
         a += identityArguments(m)
         a += [

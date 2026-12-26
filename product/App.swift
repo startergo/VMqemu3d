@@ -420,6 +420,7 @@ struct MachineView: View {
     @EnvironmentObject var model: Model
     let machine: Machine
     @State private var cfg = MachineConfig(name: "")
+    @State private var confirmingUUID = false
     @State private var choosingDisc = false
     @State private var choosingROM = false
     /// boot-args from the machine's NVRAM (nil: none yet, the firmware's default comes at the first start)
@@ -525,6 +526,23 @@ struct MachineView: View {
             .disabled(isRunning)
             .fileImporter(isPresented: $choosingROM, allowedContentTypes: [.data]) { r in
                 if case .success(let u) = r { model.setCardROM(u, for: machine) }
+            }
+            Section("Identity") {
+                HStack {
+                    LabeledContent("System UUID") {
+                        Text(cfg.uuid ?? "Shared default").textSelection(.enabled)
+                            .font(cfg.uuid == nil ? .body : .system(.body, design: .monospaced))
+                    }
+                    Button("Generate New…") { confirmingUUID = true }
+                }
+                Text("Mac OS X's Hardware UUID and the machine's serial number come from it. New machines get their own random UUID; one made by an older VMqemu3d has the same default as every other such machine.")
+                    .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            .disabled(isRunning)
+            .confirmationDialog("Give “\(machine.id)” a new system UUID?", isPresented: $confirmingUUID) {
+                Button("Generate New UUID") { cfg.uuid = UUID().uuidString }
+            } message: {
+                Text("To Mac OS X it is then a different Mac: settings kept per Mac start fresh, and iTunes, iCloud or other software may ask you to sign in or authorize it again.")
             }
             Section("Startup") {
                 Toggle("Verbose boot", isOn: Binding(
