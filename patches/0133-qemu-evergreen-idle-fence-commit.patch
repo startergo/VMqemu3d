@@ -1,0 +1,86 @@
+From 835f1634a0fbfa08dc7ebe06fa531b23570b41fa Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 09:31:44 -0500
+Subject: [PATCH] ati-evergreen: commit a fence's batch when the GPU is idle
+
+Draws are batched into one command buffer, and a fence written in the
+middle of a long ring run was held back to the end of the run even when
+the GPU had nothing left to do. Commit the open batch when it holds a
+fence and every earlier command buffer has finished.
+
+Also place the retire listener on the oldest queued fence. The guest
+waits for its oldest submission; with the listener on the newest one it
+waited for all the later ones too.
+---
+ hw/display/ati-evergreen-metal.h |  1 +
+ hw/display/ati-evergreen-metal.m |  6 ++++++
+ hw/display/ati-evergreen-stub.c  | 16 ++++++++++++----
+ 3 files changed, 19 insertions(+), 4 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index 02eda961d..818958b10 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -307,6 +307,7 @@ void eg_metal_inject_failure(EgMetal *m);
+ /* sequence number signalled by the last committed command buffer, and the highest one the GPU has finished */
+ uint64_t eg_metal_seq(EgMetal *m);
+ uint64_t eg_metal_done(EgMetal *m);
++bool eg_metal_idle(EgMetal *m);
+ /* commit the draws queued so far (they are batched into one command buffer until then) */
+ void eg_metal_flush(EgMetal *m);
+ /* Metal GPU capture to a .gputrace document (QOM "gpu-capture"): path starts one, NULL stops it; carried out by
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index bc9c59695..1edde2447 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -2108,6 +2108,12 @@ uint64_t eg_metal_done(EgMetal *m)
+     return m->ev ? m->ev.signaledValue : m->evn;
+ }
+ 
++/* every committed command buffer has finished */
++bool eg_metal_idle(EgMetal *m)
++{
++    return !m->ev || m->ev.signaledValue >= m->evn;
++}
++
+ void eg_metal_notify(EgMetal *m, uint64_t seq, void (*cb)(void *), void *opaque)
+ {
+     if (!m->ev) {
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 962c5c9f7..df7b8882b 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -1282,11 +1282,12 @@ static void eg_retire(AtiEgStub *s, bool all)
+         eg_rq_apply(s, i);
+     }
+     if (s->rq_n && s->mtl && s->rq_lis && s->rq_lis <= done) {
+-        /* eop-batch: the listener that brought us here has fired; one for the newest queued entry */
+-        uint64_t tail = s->rq[(s->rq_head + s->rq_n - 1) % ARRAY_SIZE(s->rq)].seq;
+-        s->rq_lis = tail;
++        /* eop-batch: the listener that brought us here has fired; one for the oldest queued entry.  The guest waits
++         * for its oldest submission: with the listener on the newest entry it waited for all the later ones too */
++        uint64_t head = s->rq[s->rq_head].seq;
++        s->rq_lis = head;
+         s->st_eop_lis++;
+-        eg_metal_notify(s->mtl, tail, eg_retire_notify, s);
++        eg_metal_notify(s->mtl, head, eg_retire_notify, s);
+     }
+     s->retiring = false;
+ #endif
+@@ -8519,6 +8520,13 @@ static void eg_cp_buffer(AtiEgStub *s, const uint32_t *d, uint32_t n, uint64_t m
+             s->op_ns[t == 3 ? (h >> 8) & 0xff : 256] += get_clock_realtime() - t0;
+         }
+         i += len;
++#ifdef CONFIG_DARWIN
++        if (!depth && s->eop_open && s->mtl && eg_metal_idle(s->mtl)) {
++            /* a fence waits in the open batch and the GPU has nothing to do: a long run held both back to its end */
++            s->eop_open = false;
++            eg_opt_flush(s);
++        }
++#endif
+     }
+ }
+ 
+-- 
+2.54.0
+

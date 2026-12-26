@@ -1,0 +1,88 @@
+From f5753029fc4cdd96c78e3907ceb0abd24dc33afe Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 09:31:42 -0500
+Subject: [PATCH] ati-evergreen: read constant buffers up to their size
+ registers
+
+A bank was read at the full length a program can address, whatever
+SQ_ALU_CONST_BUFFER_SIZE_<stage>_<n> said. Constants past the end came
+from whatever lies next in memory; the hardware returns 0 there. When a
+driver packs the buffers of many draws into one ring, that is the next
+draw's data, so equal draws looked different.
+
+Limit each read to the register (units of 256 bytes) for the pixel,
+vertex, geometry, hull and local shader banks. The rest stays 0. A size
+of 0 means the register was never set: no limit, as before.
+---
+ hw/display/ati-evergreen-stub.c | 20 +++++++++++++++-----
+ 1 file changed, 15 insertions(+), 5 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index c3f349711..962c5c9f7 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -1811,6 +1811,15 @@ static uint64_t eg_pat_tick;
+ 
+ #define CTX(reg)        (s->st[0][((reg) - 0x28000) / 4])
+ 
++/* bytes of constant bank n a program may read, at most len: SQ_ALU_CONST_BUFFER_SIZE_<stage>_<n> (sreg + 4 n) counts
++ * units of 16 constants (Mesa evergreen_emit_constant_buffers: DIV_ROUND_UP(size, 256)).  The hardware returns 0 past
++ * it; what lies there in memory is another buffer's.  0: never set, no limit */
++static uint32_t eg_kc_len(AtiEgStub *s, uint32_t sreg, int n, uint32_t len)
++{
++    uint32_t sz = CTX(sreg + 4 * n) & 0x1ff;
++    return sz ? MIN(len, sz * 256) : len;
++}
++
+ /* into the open capture record: len bytes at mc as tag, unless this capture file has them already.  post: only
+  * note the content (what a draw left behind), write nothing */
+ static void eg_cap_mem(AtiEgStub *s, const char *tag, uint64_t mc, uint64_t len, bool post)
+@@ -4925,7 +4934,7 @@ static void eg_so_exec(AtiEgStub *s, EgProg *pg, uint32_t count, uint64_t ixa, u
+         for (int i = 0; i < pg->vsb.nkc; i++) {
+             uint64_t a = (uint64_t)CTX(0x28980 + 4 * pg->vsb.kc_bank[i]) << 8;
+             if (a && !(pg->vsb.kc_bank[i] == 0 && eg_alu_file(s, 1))) {
+-                eg_mem_rw(s, a, kcv + 4 * vsp * i, 16 * vsp, false);
++                eg_mem_rw(s, a, kcv + 4 * vsp * i, eg_kc_len(s, 0x28180, pg->vsb.kc_bank[i], 16 * vsp), false);
+             } else {
+                 memcpy(kcv + 4 * vsp * i, s->st[1] + 1024, 4096);
+             }
+@@ -6404,7 +6413,7 @@ have_programs:
+         if (a && !(pg->vsb.kc_bank[i] == 0 && eg_alu_file(s, 1))) {
+             eg_cap_mem(s, "KCON", a, 16 * vsp, false);
+             eg_grade_in(s, 'k', a, 16 * vsp);
+-            eg_mem_rw(s, a, kcv + 4 * vsp * i, 16 * vsp, false);
++            eg_mem_rw(s, a, kcv + 4 * vsp * i, eg_kc_len(s, 0x28180, pg->vsb.kc_bank[i], 16 * vsp), false);
+         } else {
+             memcpy(kcv + 4 * vsp * i, s->st[1] + 1024, 4096);
+         }
+@@ -6414,7 +6423,7 @@ have_programs:
+         if (a && !(pg->psb.kc_bank[i] == 0 && eg_alu_file(s, 0))) {
+             eg_cap_mem(s, "KCON", a, 16 * psp, false);
+             eg_grade_in(s, 'k', a, 16 * psp);
+-            eg_mem_rw(s, a, kcp + 4 * psp * i, 16 * psp, false);
++            eg_mem_rw(s, a, kcp + 4 * psp * i, eg_kc_len(s, 0x28140, pg->psb.kc_bank[i], 16 * psp), false);
+         } else {
+             memcpy(kcp + 4 * psp * i, s->st[1], 4096);
+         }
+@@ -6433,7 +6442,8 @@ have_programs:
+             uint64_t a = (uint64_t)CTX(kreg + 4 * pg->vsb.gs_kc_bank[i]) << 8;
+             if (a) {
+                 eg_cap_mem(s, "KCON", a, 4096, false);
+-                eg_mem_rw(s, a, kcg + 1024 * i, 4096, false);
++                eg_mem_rw(s, a, kcg + 1024 * i,
++                          eg_kc_len(s, md.ts ? 0x28f80 : 0x281c0, pg->vsb.gs_kc_bank[i], 4096), false);
+             }
+         }
+         md.kcg = kcg;
+@@ -6447,7 +6457,7 @@ have_programs:
+             uint64_t a = (uint64_t)CTX(0x28f40 + 4 * pg->vsb.es_kc_bank[i]) << 8;
+             if (a) {
+                 eg_cap_mem(s, "KCON", a, 4096, false);
+-                eg_mem_rw(s, a, kce + 1024 * i, 4096, false);
++                eg_mem_rw(s, a, kce + 1024 * i, eg_kc_len(s, 0x28fc0, pg->vsb.es_kc_bank[i], 4096), false);
+             }
+         }
+         md.kce = kce;
+-- 
+2.54.0
+

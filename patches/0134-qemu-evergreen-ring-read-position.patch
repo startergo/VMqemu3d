@@ -1,0 +1,86 @@
+From b0ff560a62f0229f98fedb3e0f1c213eaa5899d6 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 09:31:46 -0500
+Subject: [PATCH] ati-evergreen: report the ring's read position during a run
+
+CP_RB_RPTR and its copy in memory were updated only at the end of a run.
+Apple's driver polls the position every millisecond when it finds the
+ring full (waitForCommandRingSpace), so it slept through the whole run
+and then left the command processor without work until it woke.
+
+Publish the position every 64 dwords, as the packets are read.
+
+3DMark Vantage on Mac OS X 10.9.5 with this and the two commits before
+it, and Wine's constant buffer ring: 43 and 62 FPS in the two games.
+3DMark06: SM2.0 3846 and HDR/SM3.0 3803, 3540 and 3602 before.
+---
+ hw/display/ati-evergreen-stub.c | 36 ++++++++++++++++++++++++---------
+ 1 file changed, 27 insertions(+), 9 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index df7b8882b..82e82e03e 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -8484,10 +8484,27 @@ static void eg_cp_log(AtiEgStub *s, uint64_t mc, const uint32_t *d, uint32_t n,
+     fprintf(s->pm4, n > 12 ? " ... (%u)\n" : "\n", n);
+ }
+ 
++/* the ring's read position: the register, and its copy in memory unless CP_RB_CNTL turns that off.  It only says the
++ * packets were read: no wait for queued draws */
++static void eg_cp_rptr_publish(AtiEgStub *s, uint32_t rptr)
++{
++    s->cp_rptr = rptr;
++    stl_le_p(&s->regs[CP_RB_RPTR], rptr);
++    if (!(ldl_le_p(&s->regs[CP_RB_CNTL]) & RB_NO_UPDATE)) {
++        uint32_t le = cpu_to_le32(rptr);
++        eg_mem_rw(s, ((uint64_t)(ldl_le_p(&s->regs[CP_RB_RPTR_ADDR_HI]) & 0xff) << 32) |
++                  (ldl_le_p(&s->regs[CP_RB_RPTR_ADDR]) & ~3u), &le, 4, true);
++    }
++}
++
++/* dwords of the ring between two reports of the read position inside a run */
++#define EG_RPTR_STEP 64
++
+ /* a linear buffer (an IB, or ring contents already unwrapped) */
+ static void eg_cp_buffer(AtiEgStub *s, const uint32_t *d, uint32_t n, uint64_t mc, int depth)
+ {
+-    uint32_t i = 0;
++    uint32_t i = 0, told = 0;
++    const uint32_t rptr0 = s->cp_rptr;
+ 
+     while (i < n) {
+         uint32_t h = d[i], t = h >> 30, len = t == 2 ? 1 : ((h >> 16) & 0x3fff) + 2;
+@@ -8527,6 +8544,14 @@ static void eg_cp_buffer(AtiEgStub *s, const uint32_t *d, uint32_t n, uint64_t m
+             eg_opt_flush(s);
+         }
+ #endif
++        if (!depth && i < n && i - told >= EG_RPTR_STEP) {
++            /* as the hardware does, while the run goes on: a driver that found the ring full polls the position
++             * every ms (Apple's waitForCommandRingSpace), and told only at the end it slept through the whole run
++             * and then left the CP without work until it woke */
++            uint32_t ndw = (8u << (ldl_le_p(&s->regs[CP_RB_CNTL]) & 0x3f)) / 4;
++            eg_cp_rptr_publish(s, (rptr0 + i) & (ndw - 1));
++            told = i;
++        }
+     }
+ }
+ 
+@@ -8592,14 +8617,7 @@ static void eg_cp_run(AtiEgStub *s)
+     eg_rtd_check(s);        /* rt-dump: the window ended (one atomic load when off) */
+     eg_cbf_check(s);        /* failed command buffers */
+ #endif
+-    s->cp_rptr = wptr;
+-    stl_le_p(&s->regs[CP_RB_RPTR], wptr);
+-    if (!(cntl & RB_NO_UPDATE)) {
+-        /* the ring position only says the packets were read (they were, here): no wait for queued draws */
+-        uint32_t le = cpu_to_le32(wptr);
+-        eg_mem_rw(s, ((uint64_t)(ldl_le_p(&s->regs[CP_RB_RPTR_ADDR_HI]) & 0xff) << 32) |
+-                  (ldl_le_p(&s->regs[CP_RB_RPTR_ADDR]) & ~3u), &le, 4, true);
+-    }
++    eg_cp_rptr_publish(s, wptr);
+     if (eg_on(s, EGD_PM4 | EGD_EXEC)) {
+         fflush(s->pm4);
+     }
+-- 
+2.54.0
+

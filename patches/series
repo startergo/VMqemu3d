@@ -241,3 +241,9 @@
 0130-qemu-evergreen-pixel-fetch-formats.patch
 # 0131 2026-12-25: QEMU 4d5028dc3: a cushion and a steady clock for the HDA codec's output — applies after 0130
 0131-qemu-hda-output-cushion.patch
+# 0132 2026-12-26: QEMU f5753029f: constant buffers are read up to their size registers — applies after 0131
+0132-qemu-evergreen-constant-buffer-sizes.patch
+# 0133 2026-12-26: QEMU 835f1634a: a fence's batch is committed when the GPU is idle — applies after 0132
+0133-qemu-evergreen-idle-fence-commit.patch
+# 0134 2026-12-26: QEMU b0ff560a6: the ring's read position is reported every 64 dwords — applies after 0133
+0134-qemu-evergreen-ring-read-position.patch
