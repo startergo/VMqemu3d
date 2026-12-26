@@ -1,0 +1,70 @@
+vrend: EGL on macOS without GBM, and fence polls that do not wait
+
+For utmapp/virglrenderer, branch macos-next, dd0652b1 (2026-11-09).
+Used with the virtio-gpu path; the emulated HD 5870 does not need it.
+scripts/build-virgl.sh does not apply it. To use it:
+  git -C src/virglrenderer apply ../../patches/virglrenderer/0001-vrend-egl-on-macos-without-gbm.patch
+
+- vrend_winsys_init: without GBM let virgl_egl_init pick the display,
+  surfaceless Mesa or the default one (ANGLE).
+- vrend_renderer_check_fences: EGL fences are polled without switching to
+  context 0, which made Mesa flush the outgoing guest context.
+- virgl_egl_client_wait_fence: ask EGL on macOS. There is no kernel
+  sync_file, so the poll turned a non-blocking check into a wait.
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 7ea111b6..46b19da1 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -11893,7 +11893,12 @@ void vrend_renderer_check_fences(void)
+       }
+       mtx_unlock(&vrend_state.fence_mutex);
+    } else {
+-      vrend_renderer_force_ctx_0();
++      /* EGL fences are polled without a current GL context; switching to
++       * ctx 0 on every poll makes Mesa flush (and wait for) the outgoing
++       * guest context.  Only GL fences need ctx 0 here; queries below switch
++       * contexts themselves. */
++      if (!vrend_state.use_egl_fence)
++         vrend_renderer_force_ctx_0();
+ 
+       list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_list, fences) {
+          if (do_wait(fence, /* can_block */ false)) {
+diff --git a/src/vrend/vrend_winsys.c b/src/vrend/vrend_winsys.c
+index d4c9b9e0..7e13e038 100644
+--- a/src/vrend/vrend_winsys.c
++++ b/src/vrend/vrend_winsys.c
+@@ -75,6 +75,16 @@ int vrend_winsys_init(uint32_t flags, int preferred_fd)
+          return -1;
+       }
+ 
++      use_context = CONTEXT_EGL;
++#elif defined(HAVE_EPOXY_EGL_H)
++      /* No GBM (macOS): let virgl_egl_init pick the display itself --
++       * surfaceless Mesa when available, else the default display (ANGLE). */
++      (void)preferred_fd;
++      egl = virgl_egl_init(EGL_DEFAULT_DISPLAY, flags & VIRGL_RENDERER_USE_SURFACELESS,
++                           flags & VIRGL_RENDERER_USE_GLES);
++      if (!egl)
++         return -1;
++
+       use_context = CONTEXT_EGL;
+ #else
+       (void)preferred_fd;
+diff --git a/src/vrend/vrend_winsys_egl.c b/src/vrend/vrend_winsys_egl.c
+index 184a5eea..24b846d9 100644
+--- a/src/vrend/vrend_winsys_egl.c
++++ b/src/vrend/vrend_winsys_egl.c
+@@ -1036,7 +1036,11 @@ static bool client_wait_fence(struct virgl_egl *egl, EGLSyncKHR fence, bool bloc
+ 
+ bool virgl_egl_client_wait_fence(struct virgl_egl *egl, EGLSyncKHR fence, bool blocking)
+ {
+-#ifndef _WIN32
++   /* macOS: there is no kernel sync_file.  Mesa's Vulkan drivers there export
++    * a "sync file" by waiting for the fence (vk_sync_binary_export_sync_file),
++    * so the poll below would turn a non-blocking check into an unbounded wait.
++    * Ask EGL directly instead. */
++#if !defined(_WIN32) && !defined(__APPLE__)
+    /* attempt to poll the native fence fd instead of eglClientWaitSyncKHR() to
+     * avoid Mesa's eglapi global-display-lock synchronizing vrend's sync_thread.
+     */
