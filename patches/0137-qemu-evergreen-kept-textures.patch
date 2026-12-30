@@ -1,0 +1,258 @@
+From d905373a0a58cc96524dc929d7b2f859577cf7ff Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 19:23:33 -0500
+Subject: [PATCH] ati-evergreen: keep textures over a small fill, and 4096 of
+ them
+
+A fill through a colour target declared 16384 x 16384 was logged as a
+write of the whole target and dropped every kept texture behind it. When
+the vertex program is the plain rectangle one, log the rectangle's bytes.
+The decode cache keeps 4096 entries, 256 before, found by a hash.
+
+From VMvoodooW98 patch 0047.
+---
+ hw/display/ati-evergreen-metal.m |   2 +-
+ hw/display/ati-evergreen-stub.c  | 117 +++++++++++++++++++++++++++++--
+ 2 files changed, 113 insertions(+), 6 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 845b1b922..2b6a1731f 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -299,7 +299,7 @@ static NSUInteger bc_block_of(MTLPixelFormat pf)
+         m->sclear = [[NSMutableDictionary alloc] init];
+         m->miptex = [[NSMutableDictionary alloc] init];
+         m->hosttex = [[NSCache alloc] init];
+-        m->hosttex.countLimit = 1024;
++        m->hosttex.countLimit = 8192;      /* (the byte limit governs; the stub keeps up to 4096 decodes) */
+         m->hosttex.totalCostLimit = (NSUInteger)1 << 30;
+         m->mstex = [[NSMutableDictionary alloc] init];
+         m->rpipe = [[NSMutableDictionary alloc] init];
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 82e82e03e..fa56de701 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -783,6 +783,7 @@ static uint64_t eg_vbw_saved, eg_vbw_draws;             /* bytes the vertex wind
+ static uint64_t eg_ixr_hit, eg_ixr_scan;                /* index ranges from the cache / read and scanned */
+ static uint64_t eg_pat_miss_new, eg_pat_miss_bytes, eg_pat_miss_gsd;     /* program-cache misses by kind */     /* vb-copy cache (eg_vbc_get): perf counters */
+ static uint64_t eg_bcc_hit, eg_bcc_miss, eg_bcc_uncached, eg_bcc_bytes, eg_bcc_sys_hit;
++static uint64_t eg_bcc_evict, eg_bcc_floor, eg_bcc_over;    /* why entries went: room, write log restarted, written */
+ static uint64_t eg_dcc_hit, eg_dcc_miss;   /* depth-copy cache (eg_dcc_find) */
+ static uint64_t eg_zimg_hit;                /* compare textures bound as their depth plane (eg_zimg_find) */
+ static uint64_t eg_stc_hit, eg_stc_miss;    /* system-memory textures kept by content hash (eg_tex_sysmem) */
+@@ -1533,6 +1534,8 @@ static void eg_perf(AtiEgStub *s)
+                     dm0 = eg_dcc_miss;
+                     static uint64_t bsh0;
+                     fprintf(s->log, "# perf bc-decode cache system-memory hits %" PRIu64 "\n", eg_bcc_sys_hit - bsh0);
++                    fprintf(s->log, "# perf bc-decode cache lost (total): evicted %" PRIu64 ", write log restarted %"
++                            PRIu64 ", written over %" PRIu64 "\n", eg_bcc_evict, eg_bcc_floor, eg_bcc_over);
+                     bsh0 = eg_bcc_sys_hit;
+                     fprintf(s->log, "# perf bc-decode cache hits %" PRIu64 ", decoded and kept %" PRIu64
+                             ", decoded not kept %" PRIu64 ", kept MiB %" PRIu64 "\n", eg_bcc_hit - bh0,
+@@ -1783,6 +1786,7 @@ typedef struct EgProg {
+     EgxBind vsb, psb;
+     uint64_t key;
+     uint64_t ckey;              /* hash of the VS and PS code alone (EG_CKEY_APPLE_VCOPY) */
++    bool cpos;                  /* the VS's position is VS constant c[vertex index], nothing else (eg_vs_cpos) */
+     int ncap;                   /* draws recorded past the capture cap */
+ } EgProg;
+ 
+@@ -3135,8 +3139,11 @@ static void *eg_vbc_get(AtiEgStub *s, int n, const uint64_t *addr, const uint64_
+  * every draw decoded every bound BC texture again (3DMark06 Proxycon, 2026-12-18: eg_bc_decode + eg_bc_rg ~38% of
+  * the device thread's samples). */
+ /* 256 entries / 1 GiB: 3DMark06's texture set with the system-memory entries filled 64 / 512 MiB and evicted
+- * 78-173 decodes a second (staging165) */
+-#define EG_BCC_N 256
++ * 78-173 decodes a second (staging165).  4096 entries: AquaMark3's scenes use more than 256 small textures a frame,
++ * and with 256 slots the least recently used one was always the next one needed: 2000-3300 decodes a second with
++ * 34-40 MiB of the 1 GiB kept.  The entries are found through a hash of their key, not by a walk of the table. */
++#define EG_BCC_N 4096
++#define EG_BCC_H 8192           /* hash heads (a power of two) */
+ #define EG_BCC_BYTES (1024 * MiB)
+ static struct {
+     uint32_t w[8];
+@@ -3150,7 +3157,9 @@ static struct {
+     uint64_t chash;         /* eg_h64 of the level-0 blocks, then the mip chain's (sys entries) */
+     uint8_t *buf;
+     size_t len;
++    int next;               /* the next entry of the same hash head, + 1 (0: none) */
+ } eg_bcc[EG_BCC_N];
++static int eg_bcc_head[EG_BCC_H];       /* an entry + 1 (0: none) */
+ static uint64_t eg_bcc_tick;
+ static uint8_t *eg_bcc_dead[EG_BCC_N];
+ static int eg_bcc_ndead;
+@@ -3162,11 +3171,28 @@ static void eg_bcc_reap(void)
+     }
+ }
+ 
++static uint32_t eg_bcc_slot(const uint32_t *w, int mipt)
++{
++    uint64_t h = mipt ? 0x9e3779b97f4a7c15ull : 0xc2b2ae3d27d4eb4full;
++    for (int i = 0; i < 8; i++) {
++        h = (h ^ w[i]) * 0x9fb21c651e98df25ull;
++        h ^= h >> 29;
++    }
++    return h & (EG_BCC_H - 1);
++}
++
+ static void eg_bcc_drop(int k)
+ {
+     if (!eg_bcc[k].buf) {
+         return;
+     }
++    for (int *l = &eg_bcc_head[eg_bcc_slot(eg_bcc[k].w, eg_bcc[k].mipt)]; *l; l = &eg_bcc[*l - 1].next) {
++        if (*l == k + 1) {
++            *l = eg_bcc[k].next;
++            break;
++        }
++    }
++    eg_bcc[k].next = 0;
+     if (eg_bcc_ndead < EG_BCC_N) {
+         eg_bcc_dead[eg_bcc_ndead++] = eg_bcc[k].buf;
+     } else {
+@@ -3217,7 +3243,7 @@ static uint64_t eg_h64(uint64_t h, const uint8_t *p, size_t len)
+  * caller: eg_bcc[k].chash against the bytes there now) */
+ static int eg_bcc_find_sys(const uint32_t *w, int mipt)
+ {
+-    for (int k = 0; k < EG_BCC_N; k++) {
++    for (int k = eg_bcc_head[eg_bcc_slot(w, mipt)] - 1; k >= 0; k = eg_bcc[k].next - 1) {
+         if (eg_bcc[k].buf && eg_bcc[k].sys && eg_bcc[k].mipt == mipt && !memcmp(eg_bcc[k].w, w, sizeof(eg_bcc[k].w))) {
+             return k;
+         }
+@@ -3232,7 +3258,7 @@ static int eg_bcc_find(AtiEgStub *s, const uint32_t *w, int mipt)
+         return -1;
+     }
+     eg_cpu_scan_batch(s);
+-    for (int k = 0; k < EG_BCC_N; k++) {
++    for (int k = eg_bcc_head[eg_bcc_slot(w, mipt)] - 1; k >= 0; k = eg_bcc[k].next - 1) {
+         if (!eg_bcc[k].buf || eg_bcc[k].sys || eg_bcc[k].mipt != mipt ||
+             memcmp(eg_bcc[k].w, w, sizeof(eg_bcc[k].w))) {
+             continue;
+@@ -3246,6 +3272,11 @@ static int eg_bcc_find(AtiEgStub *s, const uint32_t *w, int mipt)
+             eg_bcc_hit++;
+             return k;
+         }
++        if (eg_bcc[k].gen < s->wfloor) {
++            eg_bcc_floor++;
++        } else {
++            eg_bcc_over++;
++        }
+         eg_bcc_drop(k);                 /* written over: decoded again below */
+         break;
+     }
+@@ -3388,6 +3419,7 @@ static uint64_t eg_bcc_put(AtiEgStub *s, const uint32_t *w, int mipt, uint32_t n
+             eg_bcc_uncached++;
+             return 0;
+         }
++        eg_bcc_evict++;
+         eg_bcc_drop(lru);
+     }
+     memcpy(eg_bcc[k].w, w, sizeof(eg_bcc[k].w));
+@@ -3404,6 +3436,9 @@ static uint64_t eg_bcc_put(AtiEgStub *s, const uint32_t *w, int mipt, uint32_t n
+     eg_bcc[k].key = ++eg_bcc_tick;
+     eg_bcc[k].sys = sys;
+     eg_bcc[k].chash = chash;
++    int *head = &eg_bcc_head[eg_bcc_slot(w, mipt)];
++    eg_bcc[k].next = *head;
++    *head = k + 1;
+     eg_bcc_bytes += len;
+     return eg_bcc[k].key;
+ }
+@@ -5177,6 +5212,72 @@ static bool eg_vcopy_cpu(AtiEgStub *s, const EgProg *pg, uint32_t prim, uint32_t
+ }
+ #endif
+ 
++#ifdef CONFIG_DARWIN
++/* true when the translated VS exports VS constant c[vertex index] as its position and does nothing before that:
++ * Catalyst's fill and copy rectangles.  The whole text up to the export is compared: anything else is false. */
++static bool eg_vs_cpos(const char *msl)
++{
++    static const char body[] =
++        "R0_=as_type<float4>(uint4(vid,iid_/max(va.istep[0],1u),iid_/max(va.istep[1],1u),iid_));"
++        "{if(st==0u){"
++        "{floatr[5]={0.0f,0.0f,0.0f,0.0f,0.0f};r[4]=((float)as_type<int>(R0_.x));"
++        "pv=float4(r[0],r[1],r[2],r[3]);ps=r[4];}"
++        "{floatr[5]={0.0f,0.0f,0.0f,0.0f,0.0f};r[0]=as_type<float>((int)floor(ps));R0_.x=r[0];"
++        "pv=float4(r[0],r[1],r[2],r[3]);ps=r[4];}}"
++        "if(st==0u){{float4f=cf[256+as_type<uint>(R0_.x)+0];R0_.x=f.x;R0_.y=f.y;R0_.z=f.z;R0_.w=f.w;}}"
++        "o.pos=float4(R0_.x,R0_.y,R0_.z,R0_.w);";
++    const char *a = msl ? strstr(msl, "static VO egvs(") : NULL, *b = body;
++    a = a ? strstr(a, "R0_ = as_type<float4>") : NULL;
++    if (!a) {
++        return false;
++    }
++    while (*b) {
++        if (*a == ' ' || *a == '\n') {
++            a++;
++        } else if (a[0] == '/' && a[1] == '/') {        /* the translator's address comments */
++            a += strcspn(a, "\n");
++        } else if (*a++ != *b++) {
++            return false;
++        }
++    }
++    const char *e = strstr(a, "return o;"), *q = strstr(a, "o.pos");
++    return e && (!q || q > e);
++}
++
++/* the bytes of its linear colour target a rectangle of such a VS writes, as [*lo, *hi) from the target's base; false:
++ * not known (the caller takes the whole target).  Catalyst fills buffers through a target declared 16384 x 16384 with
++ * the scissor open, and draws a rectangle of 256 x 1 pixels in it: taken as written whole (58 MiB, to the end of
++ * VRAM), one such fill a frame dropped every texture kept behind it (AquaMark3: 2000-3300 decodes a second). */
++static bool eg_rect_bytes(AtiEgStub *s, const EgMetalDraw *md, const EgProg *pg, uint32_t prim, const uint32_t *vr,
++                          uint32_t bpp, uint64_t *lo, uint64_t *hi)
++{
++    const float *c = (const float *)s->st[1] + 1024;       /* VS constants */
++    float x0, y0, x1, y1;
++
++    if (!pg->cpos || prim != 0x11 || !vr[0] || vr[2] - vr[1] < 2 || vr[2] - vr[1] > 3 || vr[2] >= 256 ||
++        (CTX(0x28818) & 0x10f) != 0x100 || CTX(0x28200) || !bpp) {   /* XY in pixels, no viewport or window offset */
++        return false;
++    }
++    c += 4 * vr[1];
++    x0 = x1 = c[0] + c[8] - c[4];           /* the corner the rectangle list derives */
++    y0 = y1 = c[1] + c[9] - c[5];
++    for (int k = 0; k < 3; k++) {
++        x0 = MIN(x0, c[4 * k]);
++        x1 = MAX(x1, c[4 * k]);
++        y0 = MIN(y0, c[4 * k + 1]);
++        y1 = MAX(y1, c[4 * k + 1]);
++    }
++    if (!(x0 >= 0 && y0 >= 0 && x1 <= 16384 && y1 <= 16384 && x1 > x0 && y1 > y0)) {
++        return false;
++    }
++    /* whole pixels outwards; the rows between the first and the last are taken whole */
++    *lo = (uint64_t)floorf(y0) * md->rt.pitch + ((uint64_t)floorf(x0) + md->xshift) * bpp;
++    *hi = (uint64_t)(ceilf(y1) - 1) * md->rt.pitch + ((uint64_t)ceilf(x1) + md->xshift) * bpp;
++    *hi = MIN(*hi, (uint64_t)md->rt.pitch * md->rt.h);
++    return *lo < *hi;
++}
++#endif
++
+ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+ {
+ #ifdef CONFIG_DARWIN
+@@ -5691,6 +5792,7 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+                                    pg->why, sizeof(pg->why));
+         pg->ckey = eg_fnv(ps, MIN(pg->psb.used, sizeof(ps)),
+                           eg_fnv(vs, MIN(pg->vsb.used, sizeof(vs)), 0xcbf29ce484222325ull));
++        pg->cpos = !gsd && !tsd && eg_vs_cpos(pg->msl);
+         g_hash_table_insert(s->progs, &pg->key, pg);
+         if (s->scene_max && pg->msl && s->scenes < s->scene_max && !s->scene_wait) {
+             s->scene_wait = 20;
+@@ -7981,7 +8083,12 @@ have_programs:
+         }
+     } else if (md.rt.fmt != EGM_NONE && !md.rt.samples) {
+         /* (no pending range for a multisampled target: its samples never reach VRAM) */
+-        eg_pend(s, md.rt.off, (uint64_t)md.rt.pitch * md.rt.h);
++        uint64_t lo = 0, hi = (uint64_t)md.rt.pitch * md.rt.h;
++        if (!eg_rect_bytes(s, &md, pg, prim, vr, bpp, &lo, &hi)) {
++            lo = 0;
++            hi = (uint64_t)md.rt.pitch * md.rt.h;
++        }
++        eg_pend(s, md.rt.off + lo, hi - lo);
+     }
+     {   /* the scanout rows this draw wrote, for the viewer's partial refresh */
+         uint64_t fb_end = s->fb_off + (uint64_t)s->fb_pitch * s->fb_h;
+-- 
+2.50.1 (Apple Git-155)
+

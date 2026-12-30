@@ -1,0 +1,243 @@
+From 5eaad716b2f6cf7476482b2e76d34f562c9219f2 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 19:23:33 -0500
+Subject: [PATCH] ati-evergreen: compile only the helpers a program reaches
+
+Every texture type a program's text names costs Metal's compiler about
+40 ms, used or not, and the translator's helpers name them all. Leave out
+the static functions and slot macros the program does not reach, and
+compile as Metal 3.1, which is faster than newer versions. A text that
+does not compile so is compiled whole.
+
+EG_MSL_CACHE=/path keeps compiled programs elsewhere, EG_MSL_FULL=1
+compiles the whole text.
+
+From VMvoodooW98 patch 0059.
+---
+ hw/display/ati-evergreen-metal.m | 193 ++++++++++++++++++++++++++++++-
+ 1 file changed, 190 insertions(+), 3 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 1edde2447..486d4edef 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -274,12 +274,13 @@ static NSUInteger bc_block_of(MTLPixelFormat pf)
+         m->libs = [[NSMutableDictionary alloc] init];
+         /* the program cache on disk, per GPU and OS build (an archive holds GPU code for both); EG_MSL_CACHE=0 off */
+         const char *dc = getenv("EG_MSL_CACHE");
+-        if (!dc || strcmp(dc, "0")) {
++        if (!dc || strcmp(dc, "0")) {       /* (a path: there, so that tests leave the user's alone) */
+             NSString *os = [[NSProcessInfo processInfo] operatingSystemVersionString];
+             NSString *tag = [[NSString stringWithFormat:@"%@-%@", m->dev.name, os]
+                              stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+             NSString *base = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject];
+-            NSString *dir = [[base stringByAppendingPathComponent:@"VMqemu3d/msl"] stringByAppendingPathComponent:tag];
++            NSString *dir = [dc && *dc == '/' ? @(dc) : [base stringByAppendingPathComponent:@"VMqemu3d/msl"]
++                             stringByAppendingPathComponent:tag];
+             if ([[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil
+                                                                 error:nil]) {
+                 m->dcache_dir = [dir retain];
+@@ -2559,13 +2560,199 @@ void eg_metal_compile_stats(EgMetal *m, uint64_t *libs, uint64_t *lib_us, uint64
+ 
+ /* A compile with the hooks around it: nothing of m but the device is touched in between (the device is thread
+  * safe), so whoever takes the device lock meanwhile finds m as a packet boundary leaves it */
++/*
++ * The program text without the helpers it does not reach: static functions, and the macros of texture and vertex slots
++ * (EG_<letters><digits>).  Every texture type a text names costs Metal's compiler ~40 ms, used or not (macOS 26, M4 Pro,
++ * eg/probe141.m), and the helpers name them all: 245 ms a program became 120.  Everything else is kept and starts the
++ * search; a name before "##" stands for every name that begins so.
++ */
++typedef struct { const char *name; int nlen; const char *a, *b, *body; bool keep; int next; } EgItem;
++
++static bool idc(char c)
++{
++    return g_ascii_isalnum(c) || c == '_';
++}
++
++/* mark what the text a..b names; newly kept items are pushed on the stack */
++static void prune_refs(const char *a, const char *b, GHashTable *by, GArray *it, GArray *stack)
++{
++    for (const char *p = a; p < b; ) {
++        if (p[0] == '/' && p + 1 < b && p[1] == '*') {
++            const char *e = g_strstr_len(p + 2, b - p - 2, "*/");
++            p = e ? e + 2 : b;
++            continue;
++        }
++        if (p[0] == '/' && p + 1 < b && p[1] == '/') {
++            while (p < b && *p != '\n') {
++                p++;
++            }
++            continue;
++        }
++        if (!idc(*p)) {
++            p++;
++            continue;
++        }
++        const char *q = p;
++        while (q < b && idc(*q)) {
++            q++;
++        }
++        char n[96];
++        int l = MIN((int)(q - p), (int)sizeof(n) - 1);
++        memcpy(n, p, l);
++        n[l] = 0;
++        gpointer v;
++        if (g_hash_table_lookup_extended(by, n, NULL, &v)) {
++            for (int i = GPOINTER_TO_INT(v); i >= 0; i = g_array_index(it, EgItem, i).next) {
++                EgItem *t = &g_array_index(it, EgItem, i);
++                if (!t->keep) {
++                    t->keep = true;
++                    g_array_append_val(stack, i);
++                }
++            }
++        }
++        const char *h = q;
++        while (h < b && *h == ' ') {
++            h++;
++        }
++        if (h + 1 < b && h[0] == '#' && h[1] == '#') {
++            for (int i = 0; i < (int)it->len; i++) {
++                EgItem *t = &g_array_index(it, EgItem, i);
++                if (!t->keep && t->nlen >= l && !memcmp(t->name, n, l)) {
++                    t->keep = true;
++                    g_array_append_val(stack, i);
++                }
++            }
++        }
++        p = q;
++    }
++}
++
++static char *eg_prune(const char *s)
++{
++    GArray *it = g_array_new(false, true, sizeof(EgItem)), *stack = g_array_new(false, false, sizeof(int));
++    GHashTable *by = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
++    GString *root = g_string_sized_new(32768);
++    const char *end = s + strlen(s);
++
++    for (const char *l = s; l < end; ) {
++        const char *e = memchr(l, '\n', end - l), *x;
++        e = e ? e : end;
++        EgItem t = { .a = l, .next = -1 };
++        if (!strncmp(l, "#define EG_", 11)) {
++            const char *p = l + 11;
++            while (g_ascii_isupper(*p)) {
++                p++;
++            }
++            if (p > l + 11 && g_ascii_isdigit(*p)) {
++                while (g_ascii_isdigit(*p)) {
++                    p++;
++                }
++                if (!idc(*p)) {
++                    t.name = l + 8;
++                    t.nlen = p - t.name;
++                    t.body = p;
++                    while (e > l && e < end && e[-1] == '\\') {      /* continued */
++                        x = memchr(e + 1, '\n', end - e - 1);
++                        e = x ? x : end;
++                    }
++                }
++            }
++        } else if (!strncmp(l, "static ", 7) || (!strncmp(l, "template", 8) && g_strstr_len(l, e - l, " static "))) {
++            const char *p = memchr(l, '(', e - l), *q = memchr(l, '=', e - l);
++            if (p && !(q && q < p)) {
++                const char *n = p;
++                while (n > l && idc(n[-1])) {
++                    n--;
++                }
++                /* to the end of the line that closes its body, or that ends the declaration */
++                int d = 0;
++                for (x = p; n < p && x < end; x++) {
++                    if (x[0] == '/' && x[1] == '*') {
++                        x = g_strstr_len(x + 2, end - x - 2, "*/");
++                        if (!x) {
++                            break;
++                        }
++                        x++;
++                    } else if (*x == '{') {
++                        d++;
++                    } else if ((*x == '}' && !--d) || (*x == ';' && !d)) {
++                        const char *f = memchr(x, '\n', end - x);
++                        t.name = n;
++                        t.nlen = p - n;
++                        t.body = p;
++                        e = f ? f : end;
++                        break;
++                    }
++                }
++            }
++        }
++        if (t.name) {
++            char *k = g_strndup(t.name, t.nlen);
++            gpointer v;
++            t.b = MIN(e + 1, end);
++            if (g_hash_table_lookup_extended(by, k, NULL, &v)) {
++                t.next = GPOINTER_TO_INT(v);
++            }
++            g_hash_table_insert(by, k, GINT_TO_POINTER((int)it->len));
++            g_array_append_val(it, t);
++        } else if (strncmp(l, "#ifndef", 7)) {
++            g_string_append_len(root, l, MIN(e + 1, end) - l);
++        }
++        l = MIN(e + 1, end);
++    }
++    prune_refs(root->str, root->str + root->len, by, it, stack);
++    while (stack->len) {
++        int i = g_array_index(stack, int, stack->len - 1);
++        g_array_set_size(stack, stack->len - 1);
++        prune_refs(g_array_index(it, EgItem, i).body, g_array_index(it, EgItem, i).b, by, it, stack);
++    }
++    GString *o = g_string_sized_new(end - s);
++    const char *at = s;
++    for (int i = 0; i < (int)it->len; i++) {
++        EgItem *t = &g_array_index(it, EgItem, i);
++        if (!t->keep) {
++            g_string_append_len(o, at, t->a - at);
++            at = t->b;
++        }
++    }
++    g_string_append_len(o, at, end - at);
++    g_array_free(it, true);
++    g_array_free(stack, true);
++    g_hash_table_destroy(by);
++    g_string_free(root, true);
++    return g_string_free(o, false);
++}
++
+ static id<MTLLibrary> compile_lib(EgMetal *m, NSString *src, NSError **err)
+ {
+     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+     if (m->cleave) {
+         m->cleave(m->copaque);
+     }
+-    id<MTLLibrary> lib = [m->dev newLibraryWithSource:src options:nil error:err];
++    /* the text it needs, as Metal 3.1: newer versions take twice as long over the same text; the fp pragmas do the
++     * same in all of them (eg/probe142.m).  What does not compile so is compiled as it is */
++    static int full = -1;
++    if (full < 0) {
++        full = getenv("EG_MSL_FULL") != NULL;       /* (to compare) */
++    }
++    id<MTLLibrary> lib = nil;
++    if (!full) {
++        g_autofree char *cut = eg_prune([src UTF8String]);
++        MTLCompileOptions *o = [[MTLCompileOptions new] autorelease];
++        o.languageVersion = MTLLanguageVersion3_1;
++        NSError *e = nil;
++        lib = [m->dev newLibraryWithSource:@(cut) options:o error:&e];
++        if (!lib) {
++            static int told;
++            if (told++ < 8) {
++                fprintf(stderr, "ati-evergreen: a shortened program did not compile, the whole is used: %.600s\n",
++                        [[e localizedDescription] UTF8String]);
++            }
++        }
++    }
++    if (!lib) {
++        lib = [m->dev newLibraryWithSource:src options:nil error:err];
++    }
+     if (m->center) {
+         m->center(m->copaque);
+     }
+-- 
+2.50.1 (Apple Git-155)
+

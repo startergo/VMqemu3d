@@ -1,0 +1,71 @@
+From 03f14dbe273b6dffc58a379439fda83661aea854 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 19:23:34 -0500
+Subject: [PATCH] ati-evergreen: texture cache limit by the Mac's memory
+
+2.5 GiB of kept textures are too much on a Mac with 8 GB. Keep an eighth
+of its memory, at least 1 and at most 2.5 GiB.
+---
+ hw/display/ati-evergreen-metal.m | 18 ++++++++++++------
+ 1 file changed, 12 insertions(+), 6 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 85031a9cd..4ce34fa56 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -38,8 +38,13 @@ - (void)dealloc
+     [super dealloc];
+ }
+ @end
+-/* (above what the stub's 1 GiB of kept blocks makes: the textures of a frame never push each other out) */
+-#define EG_HOSTTEX_BYTES (2560ull << 20)
++/* An eighth of the Mac's memory, 1 to 2.5 GiB (8 GB: 1, 16 GB: 2, from 20 GB: 2.5).  2.5 is above what the stub's 1 GiB of
++ * kept blocks makes: there the textures of a frame never push each other out */
++static uint64_t eg_hosttex_limit(void)
++{
++    uint64_t b = [[NSProcessInfo processInfo] physicalMemory] / 8;
++    return MIN(MAX(b, 1024ull << 20), 2560ull << 20);
++}
+ 
+ struct EgMetal {
+     id<MTLDevice> dev;
+@@ -82,11 +87,11 @@ - (void)dealloc
+                                              extract as FMT_24_8) */
+     NSMutableDictionary *miptex;    /* "off/mip/w/h/fmt/nlev" -> private mipmapped texture (mip_view) */
+     NSMutableDictionary *hosttex;   /* host_key -> EgHostTex, the textures made from those immutable host bytes.  The least
+-                                     * recently used go beyond EG_HOSTTEX_BYTES, and a key's when the stub drops the bytes.
++                                     * recently used go beyond hosttex_max, and a key's when the stub drops the bytes.
+                                      * (An NSCache keeps to its limit only while the Mac is short of memory, and then
+                                      * dropped every texture of a frame that needed more than 1 GiB: all copied again for
+                                      * each frame, 3DMark06's Firefly Forest at 1-3 frames a second) */
+-    uint64_t hosttex_bytes, hosttex_tick;
++    uint64_t hosttex_bytes, hosttex_max, hosttex_tick;
+     uint64_t st_host_tex_made, st_host_tex_reuse, st_zplane_bind;
+     uint64_t st_mip_blits, st_mip_reuse;   /* mip_view fills, and uses without one */
+     NSMutableDictionary *mstex;     /* multisampled colour targets: "off/pitch/w/h/fmt/samples" -> 2DMultisample */
+@@ -337,6 +342,7 @@ static NSUInteger bc_block_of(MTLPixelFormat pf)
+         m->sclear = [[NSMutableDictionary alloc] init];
+         m->miptex = [[NSMutableDictionary alloc] init];
+         m->hosttex = [[NSMutableDictionary alloc] init];
++        m->hosttex_max = eg_hosttex_limit();
+         m->mstex = [[NSMutableDictionary alloc] init];
+         m->rpipe = [[NSMutableDictionary alloc] init];
+         m->vram_size = vram_size;
+@@ -1065,12 +1071,12 @@ static void host_tex_keep(EgMetal *m, const EgMetalSurface *s, int kind, uint32_
+     [e->tex setObject:t forKey:host_key_of(s, kind, nlev)];
+     e->bytes += cost;
+     m->hosttex_bytes += cost;
+-    if (m->hosttex_bytes > EG_HOSTTEX_BYTES) {      /* the oldest go, down to 7/8, never this one */
++    if (m->hosttex_bytes > m->hosttex_max) {      /* the oldest go, down to 7/8, never this one */
+         NSArray *o = [m->hosttex keysSortedByValueUsingComparator:^NSComparisonResult(EgHostTex *a, EgHostTex *b) {
+             return a->used < b->used ? NSOrderedAscending : a->used > b->used ? NSOrderedDescending : NSOrderedSame;
+         }];
+         for (NSNumber *q in o) {
+-            if (m->hosttex_bytes <= EG_HOSTTEX_BYTES / 8 * 7 || [q isEqual:hk]) {
++            if (m->hosttex_bytes <= m->hosttex_max / 8 * 7 || [q isEqual:hk]) {
+                 break;
+             }
+             host_tex_drop(m, q);
+-- 
+2.50.1 (Apple Git-155)
+

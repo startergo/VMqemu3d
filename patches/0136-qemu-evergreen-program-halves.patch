@@ -1,0 +1,474 @@
+From f2c2f9759074ec05d2b482655f5ab55b08138194 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 19:23:33 -0500
+Subject: [PATCH] ati-evergreen: compile vertex and pixel programs apart
+
+A new pair compiles only its new half, both at once if both are new. The
+vertex half of an indexed draw has only that entry, and the numbers of
+the constants it reads are data, so programs that differ in them alone
+are one. The cache on disk finds a pair's halves in other pairs' files,
+and a pipeline names its file as a binary archive: without that Metal
+compiled the kept GPU code again.
+
+Mac OS X 10.6.8 from power-on to its first window with empty caches,
+with the commit before this: 2.3 s of shader work before, 0.62 s now.
+3DMark Vantage's first run on 10.9.5: 39 s in stops before, 26 s now.
+
+From VMvoodooW98 patch 0061.
+---
+ hw/display/ati-evergreen-metal.m | 319 ++++++++++++++++++++++++++++---
+ 1 file changed, 296 insertions(+), 23 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 486d4edef..845b1b922 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -2723,12 +2723,9 @@ static void prune_refs(const char *a, const char *b, GHashTable *by, GArray *it,
+     return g_string_free(o, false);
+ }
+ 
+-static id<MTLLibrary> compile_lib(EgMetal *m, NSString *src, NSError **err)
++/* (any thread) */
++static id<MTLLibrary> compile_src(EgMetal *m, NSString *src, NSError **err)
+ {
+-    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+-    if (m->cleave) {
+-        m->cleave(m->copaque);
+-    }
+     /* the text it needs, as Metal 3.1: newer versions take twice as long over the same text; the fp pragmas do the
+      * same in all of them (eg/probe142.m).  What does not compile so is compiled as it is */
+     static int full = -1;
+@@ -2753,6 +2750,138 @@ static void prune_refs(const char *a, const char *b, GHashTable *by, GArray *it,
+     if (!lib) {
+         lib = [m->dev newLibraryWithSource:src options:nil error:err];
+     }
++    return lib;
++}
++
++/* A program's two halves, compiled apart: a scene has many vertex programs over few pixel programs (3DMark2001's car
++ * chase in high detail: 379 pairs, 360 vertex and 95 pixel programs), and one compile took ~69 ms for a pair, ~24 ms
++ * for its vertex half and ~33 ms for its pixel half. Stands in for the library of the pair. */
++@interface EgHalves : NSObject {
++@public
++    id<MTLLibrary> v, p;
++    uint8_t ki[48];             /* the constants the vertex half reads through va (see half_vs), and how many */
++    int nki;
++    NSString *vk, *pk;          /* the halves' keys */
++}
++- (id<MTLFunction>)newFunctionWithName:(NSString *)n;
++- (id<MTLFunction>)newFunctionWithName:(NSString *)n constantValues:(MTLFunctionConstantValues *)c error:(NSError **)e;
++- (NSArray<NSString *> *)functionNames;
++@end
++@implementation EgHalves
++- (void)dealloc
++{
++    [v release];
++    [p release];
++    [vk release];
++    [pk release];
++    [super dealloc];
++}
++- (id<MTLFunction>)newFunctionWithName:(NSString *)n
++{
++    return [([n hasPrefix:@"vmain"] ? v : p) newFunctionWithName:n];
++}
++- (id<MTLFunction>)newFunctionWithName:(NSString *)n constantValues:(MTLFunctionConstantValues *)c error:(NSError **)e
++{
++    return [([n hasPrefix:@"vmain"] ? v : p) newFunctionWithName:n constantValues:c error:e];
++}
++- (NSArray<NSString *> *)functionNames
++{
++    return [[v functionNames] arrayByAddingObject:@"fmain"];
++}
++@end
++
++/* The vertex half of a pair's text: without the pixel program; for an indexed draw (ix) only vmain_ix, without the
++ * line stipple it does not have. The numbers of the constants it reads, in the order they are first read, become data
++ * (the vertex stage's unused words of va: pmap, pos): Direct3D's fixed-function programs exist once for every choice
++ * of light slots, the same but for those numbers, and each new choice was a compile. Returns NULL if the text is not
++ * as expected. */
++static char *half_vs(const char *s, bool ix, uint8_t *ki, int *nki)
++{
++    const char *f = strstr(s, "\nfragment "), *e = NULL, *a = strstr(s, "\nstatic VO egvs("), *q;
++    if (!f || !a || a > f || strstr(f + 1, "\nfragment ")) {
++        return NULL;
++    }
++    for (q = s; (q = strstr(q, "\n#pragma METAL fp math_mode(fast)")) && q < f; q++) {
++        e = q;
++    }
++    if (!e || e < a || g_strstr_len(a, e - a, "va.pmap") || g_strstr_len(a, e - a, "va.pos")) {
++        return NULL;
++    }
++    GString *o = g_string_new_len(s, a - s);
++    const char *v0 = strstr(a, "\nvertex VOC vmain("), *vi = strstr(a, "\nvertex VOC vmain_ix(");
++    const char *ls = "\n  if (va.lstip.x != 0u && va.prim.w >= 3u) {", *cd = "\n  for (uint i = 0u; i < 6u; i++) r.cd[i]";
++    const char *end = e, *p = a;
++    *nki = 0;
++    if (!v0 || v0 > e || (ix && (!vi || vi > e))) {
++        g_string_free(o, true);
++        return NULL;
++    }
++    while (p < end) {
++        if (ix && p == v0) {
++            p = vi;
++        }
++        if (ix && p > vi && *p == '\n' && g_str_has_prefix(p, ls) && (q = strstr(p, cd)) && q < end) {
++            p = q;
++        }
++        if (p[0] == 'k' && p[1] == 'c' && p[2] == '[' && g_ascii_isdigit(p[3]) &&
++            !g_ascii_isalnum(p[-1]) && p[-1] != '_') {
++            char *z;
++            unsigned long n = strtoul(p + 3, &z, 10);
++            int i;
++            for (i = 0; i < *nki && ki[i] != n; i++) {
++            }
++            if (*z == ']' && n < 256 && i < 48) {
++                if (i == *nki) {
++                    ki[(*nki)++] = n;
++                }
++                if (i < 32) {
++                    g_string_append_printf(o, "kc[(va.pmap[%d] >> %du) & 255u]", i >> 2, (i & 3) * 8);
++                } else {
++                    g_string_append_printf(o, "kc[(va.pos[%d] >> %du) & 255u]", (i - 32) >> 2, (i & 3) * 8);
++                }
++                p = z + 1;
++                continue;
++            }
++        }
++        if (p[0] == '/' && p[1] == '/') {       /* the translation's notes say where the program's bytes were */
++            while (p < end && *p != '\n') {
++                p++;
++            }
++            continue;
++        }
++        g_string_append_c(o, *p++);
++    }
++    g_string_append_c(o, '\n');
++    return g_string_free(o, false);
++}
++
++/* the pixel half: without the vertex program */
++static char *half_ps(const char *s)
++{
++    const char *f = strstr(s, "\nfragment "), *e = NULL, *a = strstr(s, "\nstatic VO egvs("), *q;
++    for (q = s; (q = strstr(q, "\n#pragma METAL fp math_mode(fast)")) && q < f; q++) {
++        e = q;
++    }
++    GString *o = g_string_new_len(s, a - s);
++    for (q = e; *q; q++) {
++        if (q[0] == '/' && q[1] == '/') {
++            while (q[1] && q[1] != '\n') {
++                q++;
++            }
++            continue;
++        }
++        g_string_append_c(o, *q);
++    }
++    return g_string_free(o, false);
++}
++
++static id<MTLLibrary> compile_lib(EgMetal *m, NSString *src, NSError **err)
++{
++    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    if (m->cleave) {
++        m->cleave(m->copaque);
++    }
++    id<MTLLibrary> lib = compile_src(m, src, err);
+     if (m->center) {
+         m->center(m->copaque);
+     }
+@@ -2794,8 +2923,10 @@ static void dcache_prune(NSString *dir, uint64_t limit)
+                 continue;
+             }
+             NSDictionary *a = [fm attributesOfItemAtPath:p error:nil];
+-            total += [a fileSize];
+-            [files addObject:@[ [a fileModificationDate] ?: [NSDate distantPast], p, @([a fileSize]) ]];
++            /* one file under up to three names (dcache_put): its size shared among them, and they go together */
++            uint64_t sz = [a fileSize] / MAX([a[NSFileReferenceCount] unsignedIntValue], 1u);
++            total += sz;
++            [files addObject:@[ [a fileModificationDate] ?: [NSDate distantPast], p, @(sz) ]];
+         }
+         if (total <= limit) {
+             return;
+@@ -2831,19 +2962,45 @@ static void dcache_prune(NSString *dir, uint64_t limit)
+     return k;
+ }
+ 
+-static id<MTLLibrary> dcache_load(EgMetal *m, NSString *key)
++static char lib_archive_key;    /* a library from the disk: the archive it is in */
++
++/* the archives of a pair's library or halves, for its pipeline */
++static NSArray *lib_archives(id lib)
++{
++    NSMutableArray *a = [NSMutableArray array];
++    EgHalves *h = [lib isKindOfClass:[EgHalves class]] ? lib : nil;
++    id x = objc_getAssociatedObject(h ? (id)h->v : lib, &lib_archive_key);
++    id y = h && h->p != h->v ? objc_getAssociatedObject(h->p, &lib_archive_key) : nil;
++    if (x) {
++        [a addObject:x];
++    }
++    if (y) {
++        [a addObject:y];
++    }
++    return a.count ? a : nil;
++}
++
++/* fn: the function it must have; NULL: a pair's, the pixel function and the vertex function of indexed draws or both */
++static id<MTLLibrary> dcache_load(EgMetal *m, NSString *key, NSString *fn, bool count)
+ {
+     NSString *p = [m->dcache_dir stringByAppendingPathComponent:[key stringByAppendingString:@".metallib"]];
+     if (![[NSFileManager defaultManager] fileExistsAtPath:p]) {
+-        m->st_dmiss++;
++        m->st_dmiss += count;
+         return nil;
+     }
+     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+     NSError *err = nil;
+     id<MTLLibrary> lib = [m->dev newLibraryWithURL:[NSURL fileURLWithPath:p] error:&err];
+     m->st_dload_us += (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000;
+-    if (lib && [[lib functionNames] containsObject:@"fmain"] && [[lib functionNames] containsObject:@"vmain"]) {
+-        m->st_dhit++;
++    if (lib && (fn ? [[lib functionNames] containsObject:fn] :
++                [[lib functionNames] containsObject:@"fmain"] && ([[lib functionNames] containsObject:@"vmain"] ||
++                                                                  [[lib functionNames] containsObject:@"vmain_ix"]))) {
++        m->st_dhit += count;
++        /* the GPU code in the file is used only by a pipeline that names the archive (23 ms without, 0.1 with) */
++        MTLBinaryArchiveDescriptor *bd = [[MTLBinaryArchiveDescriptor new] autorelease];
++        bd.url = [NSURL fileURLWithPath:p];
++        id<MTLBinaryArchive> ar = [[m->dev newBinaryArchiveWithDescriptor:bd error:NULL] autorelease];
++        objc_setAssociatedObject(lib, &lib_archive_key, ar, OBJC_ASSOCIATION_RETAIN);
+         NSString *keep = [p retain];
+         dispatch_async(m->dcq, ^{      /* used: last to go when the cache is pruned */
+             utimes([keep fileSystemRepresentation], NULL);
+@@ -2852,14 +3009,85 @@ static void dcache_prune(NSString *dir, uint64_t limit)
+         return lib;
+     }
+     [lib release];
+-    m->st_dmiss++;
++    m->st_dmiss += count;
+     return nil;
+ }
+ 
++/* The halves of the pair whose text is src, from memory, from the disk (an archive of another pair with that half) or
++ * compiled, the two at once if both are new. nil: not for this text, the pair is compiled as one */
++static EgHalves *halves(EgMetal *m, NSString *src, NSString *hk, bool ix, uint32_t posaddr, uint32_t ffw)
++{
++    EgHalves *h = [[EgHalves new] autorelease];
++    const char *s = [src UTF8String];
++    g_autofree char *vt = half_vs(s, ix, h->ki, &h->nki);
++    if (!vt) {
++        return nil;
++    }
++    NSString *vf = ix ? @"vmain_ix" : @"vmain";
++    id<MTLLibrary> both = dcache_load(m, hk, vf, false);
++    if (both && [[both functionNames] containsObject:@"fmain"]) {
++        m->st_dhit++;
++        m->st_dmiss--;          /* (the pair's own key was counted as one) */
++        h->v = both;
++        h->p = [both retain];
++        return h;
++    }
++    [both release];
++    g_autofree char *pt = half_ps(s);
++    g_autofree char *vc = eg_prune(vt), *pc = eg_prune(pt);
++    NSString *vs = @(vc), *ps = @(pc);
++    h->vk = [[@"v" stringByAppendingString:dcache_key(vs, ix, 0)] retain];
++    h->pk = [[@"p" stringByAppendingString:dcache_key(ps, posaddr, ffw)] retain];
++    h->v = [[m->libs objectForKey:h->vk] retain];
++    h->p = [[m->libs objectForKey:h->pk] retain];
++    if (!h->v && m->dcache_dir) {
++        h->v = dcache_load(m, h->vk, vf, false);
++    }
++    if (!h->p && m->dcache_dir) {
++        h->p = dcache_load(m, h->pk, @"fmain", false);
++    }
++    if (!h->v || !h->p) {
++        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        dispatch_group_t g = NULL;
++        m->st_libs += !h->v + !h->p;
++        if (m->cleave) {
++            m->cleave(m->copaque);
++        }
++        if (!h->v && !h->p) {
++            g = dispatch_group_create();
++            dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
++                @autoreleasepool {
++                    h->p = compile_src(m, ps, NULL);
++                }
++            });
++        } else if (!h->p) {
++            h->p = compile_src(m, ps, NULL);
++        }
++        if (!h->v) {
++            h->v = compile_src(m, vs, NULL);
++        }
++        if (g) {
++            dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
++            dispatch_release(g);
++        }
++        if (m->center) {
++            m->center(m->copaque);
++        }
++        m->st_lib_us += (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000;
++    }
++    if (!h->v || !h->p) {
++        return nil;
++    }
++    [m->libs setObject:h->v forKey:h->vk];
++    [m->libs setObject:h->p forKey:h->pk];
++    return h;
++}
++
+ /* The draw's pipeline functions (fmain specialized as this draw has it, vmain and vmain_ix when the library has it)
+  * into an archive written as KEY.metallib, on dcq: renamed into place when complete, so a reader sees all or nothing */
+ static void dcache_put(EgMetal *m, NSString *key, MTLRenderPipelineDescriptor *pd, id<MTLLibrary> lib)
+ {
++    EgHalves *h = [(id)lib isKindOfClass:[EgHalves class]] ? (EgHalves *)lib : nil;
+     MTLRenderPipelineDescriptor *c = [pd copy];
+     [lib retain];
+     NSString *dir = m->dcache_dir;
+@@ -2871,18 +3099,25 @@ static void dcache_put(EgMetal *m, NSString *key, MTLRenderPipelineDescriptor *p
+             id<MTLBinaryArchive> ar = [[dev newBinaryArchiveWithDescriptor:[[MTLBinaryArchiveDescriptor new] autorelease]
+                                                                      error:&err] autorelease];
+             bool ok = ar != nil;
+-            if (ok) {
++            bool ix = [[lib functionNames] containsObject:@"vmain_ix"], v0 = [[lib functionNames] containsObject:@"vmain"];
++            if (ok && (v0 || !ix)) {
+                 c.vertexFunction = [[lib newFunctionWithName:@"vmain"] autorelease];
+                 ok = c.vertexFunction && [ar addRenderPipelineFunctionsWithDescriptor:c error:&err];
+             }
+-            if (ok && [[lib functionNames] containsObject:@"vmain_ix"]) {
++            if (ok && ix) {
+                 c.vertexFunction = [[lib newFunctionWithName:@"vmain_ix"] autorelease];
+-                [ar addRenderPipelineFunctionsWithDescriptor:c error:&err];   /* optional: a miss falls back to vmain */
++                ok = [ar addRenderPipelineFunctionsWithDescriptor:c error:&err] || v0;
+             }
+             NSString *f = [dir stringByAppendingPathComponent:[key stringByAppendingString:@".metallib"]];
+             NSString *t = [f stringByAppendingFormat:@".%d.tmp", getpid()];
+             if (ok && [ar serializeToURL:[NSURL fileURLWithPath:t] error:&err]) {
+                 rename([t fileSystemRepresentation], [f fileSystemRepresentation]);
++                if (h) {        /* under its halves' keys as well, the same file, for the next pair with one of them */
++                    for (NSString *k in @[h->vk, h->pk]) {
++                        link([f fileSystemRepresentation],
++                             [[dir stringByAppendingPathComponent:[k stringByAppendingString:@".metallib"]] fileSystemRepresentation]);
++                    }
++                }
+             } else {
+                 unlink([t fileSystemRepresentation]);
+             }
+@@ -2996,6 +3231,11 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                                                                        (unsigned long long)vkk, nobc, rt_int,
+                                                                        vkk2 ? [NSString stringWithFormat:@"/v%llx",
+                                                                                (unsigned long long)vkk2] : @""]; });
++        const bool ixw = (d->va.idx[0] == 1 || d->va.idx[0] == 2) && d->va.prim[0] == 3 && d->va.prim[1] == 0 &&
++                   d->va.prim[2] == 3 && d->va.prim[3] == 0 && d->va.map[0] == 0 && d->va.map[1] == 1 &&
++                   d->va.map[2] == 2 && !d->va.lstip[0] && !d->lines && !d->plines && !d->gs && !d->ts &&
++                   !d->xshift && (d->ix_buf || d->ix_vram || d->ix_len) && (d->va.idx[2] & 3) == 0;
++        bool whole = false;     /* compile the pair as one: a draw needs the vertex function that its library lacks */
+         id<MTLLibrary> lib = d->key ? [m->libs objectForKey:lk] : nil;
+         /* the function constants (eg_posaddr, eg_ffinfo in the translation), here for the disk key too */
+         uint32_t posaddr = d->pva.pos[0] ? (d->pva.pos[1] & 127u) : 128u;
+@@ -3007,7 +3247,8 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         if (!lib && lk2) {
+             lib = [m->libs objectForKey:lk2];
+         }
+-        if (!lib) {
++    again:
++        if (!lib || whole) {
+             NSMutableString *src = [NSMutableString string];
+             vtex_defs(src, d);
+             for (int i = 0; i < d->ntex; i++) {
+@@ -3085,9 +3326,20 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             }
+             [src appendString:@(d->msl)];
+             NSString *dk = lk2 ? dcache_key(src, posaddr, ffw) : nil;
+-            if (dk && (lib = dcache_load(m, dk))) {
++            EgHalves *hv = nil;
++            if (whole) {
++                lib = nil;
++            }
++            if (dk && !whole && (lib = dcache_load(m, dk, nil, true))) {
+                 [m->libs setObject:lib forKey:lk2];     /* specialized: only under its constants' key */
+                 [lib autorelease];
++            } else if (dk && !whole && (hv = halves(m, src, [@"h" stringByAppendingString:dk], ixw && [src containsString:@"vertex VOC vmain_ix("], posaddr, ffw))) {
++                lib = (id<MTLLibrary>)hv;
++                [m->libs setObject:lib forKey:lk2];
++                if (hv->vk) {                   /* not from this pair's own file */
++                    *compiled = 1;
++                    dkey = [@"h" stringByAppendingString:dk];
++                }
+             } else {
+                 lib = compile_lib(m, src, &err);
+                 if (!lib) {
+@@ -3122,10 +3374,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         if (d->zkey && d->z16) {
+             mfold ^= 0x5a31360000000000ull;
+         }
+-        bool ixf = (d->va.idx[0] == 1 || d->va.idx[0] == 2) && d->va.prim[0] == 3 && d->va.prim[1] == 0 &&
+-                   d->va.prim[2] == 3 && d->va.prim[3] == 0 && d->va.map[0] == 0 && d->va.map[1] == 1 &&
+-                   d->va.map[2] == 2 && !d->va.lstip[0] && !d->lines && !d->plines && !d->gs && !d->ts &&
+-                   !d->xshift && (d->ix_buf || d->ix_vram || d->ix_len) && (d->va.idx[2] & 3) == 0;
++        bool ixf = ixw;
+         if (ixf) {
+             static char has_ix_key;
+             NSNumber *h = objc_getAssociatedObject(lib, &has_ix_key);
+@@ -3135,6 +3384,18 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             }
+             ixf = h.boolValue;
+         }
++        if (!ixf && !whole && !d->gs && !d->ts) {
++            static char has_v0_key;
++            NSNumber *h = objc_getAssociatedObject(lib, &has_v0_key);
++            if (!h) {
++                h = @([[lib functionNames] containsObject:@"vmain"]);
++                objc_setAssociatedObject(lib, &has_v0_key, h, OBJC_ASSOCIATION_RETAIN);
++            }
++            if (!h.boolValue) {
++                whole = true;
++                goto again;
++            }
++        }
+         const uint64_t pkb[6] = { 3 | volk << 8, d->key, (uint64_t)(uint32_t)d->rt.fmt << 32 | (uint32_t)d->blend |
+                                       (uint64_t)nobc << 40 |                   /* 40: the library's EG_BCn */
+                                       (uint64_t)(d->degamma != 0) << 60,       /* 60: DEGAMMA (encoded store) */
+@@ -3223,7 +3484,9 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                     return -1;
+                 }
+             }
++            pd.binaryArchives = lib_archives(lib);
+             pipe = build_pipe(m, pd, &err);
++            pd.binaryArchives = nil;
+             if (!pipe) {
+                 snprintf(why, why_len, "pipeline: %s", [[err localizedDescription] UTF8String]);
+                 return -1;
+@@ -3600,7 +3863,17 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         } else {
+             [enc setVertexBytes:d->vb_len ? d->vb : zero length:d->vb_len ? d->vb_len : 16 atIndex:2];
+         }
+-        [enc setVertexBytes:&d->va length:sizeof(d->va) atIndex:3];
++        /* the numbers of the constants that the vertex half reads (half_vs) */
++        EgxVArgs vav = d->va;
++        if (object_getClass(lib) == [EgHalves class]) {
++            const EgHalves *h = (const EgHalves *)lib;
++            memset(vav.pmap, 0, sizeof(vav.pmap));
++            memset(vav.pos, 0, sizeof(vav.pos));
++            for (int i = 0; i < h->nki; i++) {
++                (i < 32 ? vav.pmap : vav.pos)[(i & 31) >> 2] |= (uint32_t)h->ki[i] << ((i & 3) * 8);
++            }
++        }
++        [enc setVertexBytes:&vav length:sizeof(vav) atIndex:3];
+         id<MTLBuffer> ixmb = nil;      /* the index buffer as a Metal buffer (vmain_ix's indexed draw) */
+         NSUInteger ixo = 0;             /* its offset in that buffer (the staging ring) */
+         if (d->ix_len && (d->ix_len > 4096 || ixf) && !d->ix_buf && !d->ix_vram &&
+@@ -3709,7 +3982,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         } else {
+             /* a linear target starting xshift pixels into its first row (EgMetalDraw.xshift): the draw moved right
+              * by that much, then what passed the row's end moved to the start of the next row */
+-            EgxVArgs va = d->va;
++            EgxVArgs va = vav;
+             uint32_t x0 = sr.x + d->xshift, x1 = sr.x + sr.width + d->xshift;   /* shifted, exclusive */
+             va.voff[0] += (float)d->xshift;
+             if (x0 < rs.w) {
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,42 @@
+From 034f6fa6d5c64cee8d64d31afcc3c510c8e0810d Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 19:23:34 -0500
+Subject: [PATCH] ati-evergreen: a program cache folder of its own
+
+VMvoodooW98 carries a copy of this device and kept its programs in the
+same folder, so each could push the other's out. Use VMqemu3d/shaders,
+and take the programs in VMqemu3d/msl along once.
+---
+ hw/display/ati-evergreen-metal.m | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index f441f03cb..85031a9cd 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -305,8 +305,20 @@ static NSUInteger bc_block_of(MTLPixelFormat pf)
+             NSString *tag = [[NSString stringWithFormat:@"%@-%@", m->dev.name, os]
+                              stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+             NSString *base = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject];
+-            NSString *dir = [dc && *dc == '/' ? @(dc) : [base stringByAppendingPathComponent:@"VMqemu3d/msl"]
+-                             stringByAppendingPathComponent:tag];
++            /* "shaders": other builds of this device (VMvoodooW98) keep theirs in "msl", where 0.1.10 and older did too.
++             * One folder for all let one program's games push the other's programs out.  What is there is taken along
++             * once (clones on APFS, no more room); the old folder stays as it is */
++            NSString *own = [base stringByAppendingPathComponent:@"VMqemu3d/shaders"];
++            NSString *old = [base stringByAppendingPathComponent:@"VMqemu3d/msl"];
++            NSFileManager *cfm = [NSFileManager defaultManager];
++            if (!(dc && *dc == '/') && ![cfm fileExistsAtPath:own] && [cfm fileExistsAtPath:old]) {
++                NSString *tmp = [own stringByAppendingFormat:@".%d.tmp", getpid()];
++                if (![cfm copyItemAtPath:old toPath:tmp error:nil] ||
++                    rename([tmp fileSystemRepresentation], [own fileSystemRepresentation])) {
++                    [cfm removeItemAtPath:tmp error:nil];
++                }
++            }
++            NSString *dir = [dc && *dc == '/' ? @(dc) : own stringByAppendingPathComponent:tag];
+             if ([[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil
+                                                                 error:nil]) {
+                 m->dcache_dir = [dir retain];
+-- 
+2.50.1 (Apple Git-155)
+

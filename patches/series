@@ -247,3 +247,15 @@
 0133-qemu-evergreen-idle-fence-commit.patch
 # 0134 2026-12-26: QEMU b0ff560a6: the ring's read position is reported every 64 dwords — applies after 0133
 0134-qemu-evergreen-ring-read-position.patch
+# 0135 2026-12-29: QEMU 5eaad716b: only the helpers a program reaches are compiled (VMvoodooW98 0059) — applies after 0134
+0135-qemu-evergreen-compile-reached-helpers.patch
+# 0136 2026-12-29: QEMU f2c2f9759: vertex and pixel programs compiled apart (VMvoodooW98 0061) — applies after 0135
+0136-qemu-evergreen-program-halves.patch
+# 0137 2026-12-29: QEMU d905373a0: textures kept over a small fill, 4096 of them (VMvoodooW98 0047) — applies after 0136
+0137-qemu-evergreen-kept-textures.patch
+# 0138 2026-12-29: QEMU 54838ed49: a texture cache of its own instead of NSCache (VMvoodooW98 0068) — applies after 0137
+0138-qemu-evergreen-texture-cache.patch
+# 0139 2026-12-29: QEMU 034f6fa6d: a program cache folder of its own — applies after 0138
+0139-qemu-evergreen-program-cache-folder.patch
+# 0140 2026-12-29: QEMU 03f14dbe2: texture cache limit by the Mac's memory — applies after 0139
+0140-qemu-evergreen-texture-limit.patch
