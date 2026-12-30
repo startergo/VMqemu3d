@@ -271,3 +271,5 @@
 0145-qemu-evergreen-copy-dw-wait.patch
 # 0146 2026-12-30: QEMU 28446a4e1: the tessellator kernels license — applies after 0145
 0146-qemu-evergreen-tess-license.patch
+# 0147 2026-12-30: QEMU f5bf46673: stencil read-back and depth textures after 0142 — applies after 0146
+0147-qemu-evergreen-ds-readback.patch

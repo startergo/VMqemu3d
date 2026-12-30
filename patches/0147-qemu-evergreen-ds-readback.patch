@@ -1,0 +1,69 @@
+From f5bf466737e06fcd71d280987abf5a913fcf05e9 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 09:04:24 -0500
+Subject: [PATCH] ati-evergreen: stencil read-back and depth textures after
+ 0142
+
+The depth/stencil read-back samples the stencil as an integer texture, which is one since 0142; the packing still took
+the exported value for a fraction of 255 and stored 0. Take both.
+
+Colour targets forget the depth and stencil surfaces in their memory since 0142. Apple's copies into buffers declare the
+largest slice (4 GiB at 16 bytes a texel), so one copy forgot nearly every depth surface in VRAM and later reads of them
+saw old bytes. Such a target declares no extent: forget nothing for it.
+
+piglit gl-3.2 clear-no-buffers and depth-tex-sampling pass again.
+---
+ hw/display/ati-evergreen-stub.c | 16 +++++++++++++---
+ 1 file changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 8c277c785..5627a88c4 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -4650,6 +4650,14 @@ static void eg_set_rtdump(Object *obj, const char *value, Error **errp)
+     }
+ }
+ 
++/* the stencil the D/S readback extract exports: the integer it sampled, or a fraction of 255 (no fraction k / 255 has
++ * the bits of a number below 256) */
++static uint32_t eg_extract_s8(const float *f)
++{
++    uint32_t b = ldl_le_p(f);
++    return b < 256 ? b : (uint32_t)(*f * 255.0f + 0.5f) & 0xff;
++}
++
+ /* The address of a 2D-tiled surface carries a pipe and bank swizzle in the bits below its alignment (the macro tile:
+  * pipes x banks x 256 bytes at least); the chip exclusive-ors them into the pipe and bank of each tile.  Surfaces here
+  * are plain rows, so a swizzle is no part of the address: added to it, the rows ran past the surface's end into the
+@@ -4722,7 +4730,9 @@ static void eg_draw_layers(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+     }
+     for (int i = 0; i < 8; i++) {
+         uint32_t inf = REG(0x28c70 + 0x3c * i), bpp = eg_cb_bpp((inf >> 2) & 0x3f);
+-        uint64_t len = ((uint64_t)(REG(0x28c68 + 0x3c * i) & 0x3fffff) + 1) * 64 * bpp;
++        uint32_t slice = REG(0x28c68 + 0x3c * i) & 0x3fffff;
++        /* (the largest slice there is, Apple's copies into buffers: no surface, and the draw writes a part nobody declares) */
++        uint64_t len = slice == 0x3fffff ? 0 : ((uint64_t)slice + 1) * 64 * bpp;
+         if (((REG(0x28238) & REG(0x2823c)) >> (4 * i)) & 0xf && len && !(inf & (1u << 26)) && ((REG(0x28808) >> 4) & 7) == 1) {
+             uint64_t at = ((uint64_t)cb[i] << 8) + ((inf >> 8) & 0xf ? (sv[i] & 0x7ff) * len : 0);
+             if (!(REG(0x28040) & 3) || at != (uint64_t)bases[2] << 8) {
+@@ -9752,7 +9762,7 @@ have_programs:
+                     float z = MAX(0.0f, MIN(p[0], 1.0f));
+                     uint32_t zf;
+                     memcpy(&zf, &z, 4);
+-                    uint32_t s8 = (uint32_t)(p[1] * 255.0f + 0.5f) & 0xff;
++                    uint32_t s8 = eg_extract_s8(p + 1);
+                     uint32_t *w2 = (uint32_t *)(void *)(rt_pk + (size_t)y * md.rt.pitch + x * 8);
+                     w2[0] = zf;
+                     w2[1] = s8;
+@@ -9774,7 +9784,7 @@ have_programs:
+                 for (uint32_t x = 0; x < md.rt.w && x < rw; x++) {
+                     const float *p = f + ((size_t)y * md.rt.w + x) * 4;
+                     uint32_t z24 = MIN((uint32_t)(MAX(*p, 0.0f) * 16777215.0 + 0.5), 0xffffffu);
+-                    uint32_t s8 = (uint32_t)(p[1] * 255.0f + 0.5f) & 0xff;
++                    uint32_t s8 = eg_extract_s8(p + 1);
+                     if (md.rt.fmt == EGM_RGBA32UI) {
+                         z24 = ldl_le_p(p) & 0xffffff;
+                         s8 = ldl_le_p(p + 1) & 0xff;
+-- 
+2.50.1 (Apple Git-155)
+
