@@ -269,3 +269,5 @@
 0144-qemu-evergreen-conditional-draws.patch
 # 0145 2026-12-30: QEMU 783c84c65: COPY_DW waits only for the word it reads — applies after 0144
 0145-qemu-evergreen-copy-dw-wait.patch
+# 0146 2026-12-30: QEMU 28446a4e1: the tessellator kernels license — applies after 0145
+0146-qemu-evergreen-tess-license.patch

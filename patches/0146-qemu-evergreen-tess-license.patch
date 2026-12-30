@@ -1,0 +1,52 @@
+From 28446a4e1d4821dd214014e1bafb775b2f788272 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 06:24:32 -0500
+Subject: [PATCH] ati-evergreen: the tessellator kernels' license
+
+Their author puts them under the license of the device; the notice of the MIT text they follow is kept in full. No code changes.
+---
+ hw/display/ati-evergreen-tess.h | 29 +++++++++++++++++++++++++----
+ 1 file changed, 25 insertions(+), 4 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-tess.h b/hw/display/ati-evergreen-tess.h
+index 2917d1bde..5a899f3f9 100644
+--- a/hw/display/ati-evergreen-tess.h
++++ b/hw/display/ati-evergreen-tess.h
+@@ -1,9 +1,30 @@
+ /*
+  * The tessellator as compute kernels, for what Metal's own cannot do: isolines, point output, and tessellated geometry
+- * another stage reads (a geometry shader, streamout).  From the MGL project (MGLTessKernels.h, Apache License 2.0),
+- * whose text is the D3D11 fixed-function reference algorithm as ported by Mesa's "poly" library (tessellator.h;
+- * Copyright (c) Microsoft Corporation, Copyright 2023-2024 Valve Corporation, MIT license).  Changed here: the factors
+- * are the half records of the TF ring (ati-evergreen-shader.c egx_tfw).
++ * another stage reads (a geometry shader, streamout).
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later AND MIT
++ *
++ * The kernels are those that startergo wrote for his MGL fork (MGLTessKernels.h), here under this device's license by
++ * their author.  Their text follows the D3D11 fixed-function reference algorithm as ported by Mesa's "poly" library
++ * (tessellator.h), which has this license:
++ *
++ *   Copyright (c) Microsoft Corporation
++ *   Copyright 2023-2024 Valve Corporation
++ *
++ *   Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
++ *   documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
++ *   rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
++ *   persons to whom the Software is furnished to do so, subject to the following conditions:
++ *
++ *   The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
++ *   Software.
++ *
++ *   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
++ *   WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
++ *   COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
++ *   OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
++ *
++ * Changed here: the factors are the half records of the TF ring (ati-evergreen-shader.c egx_tfw).
+  *
+  * count (per patch) -> scan (one thread) -> emit: coordinates (u, v, w, patch) and an index list over them.
+  */
+-- 
+2.50.1 (Apple Git-155)
+
