@@ -1,0 +1,477 @@
+From a59bd6ce3d58b27834cae41edded4067ed40f183 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 12:54:28 -0500
+Subject: [PATCH] ati-evergreen: stencil in fast clears, layers of depth
+ textures, layer views
+
+VMvoodooW98's 0070. Mesa clears the depth with DEPTH_CLEAR_ENABLE and writes the stencil with the same draw; without a
+colour target that draw ended after the depth, and the stencil kept its old bytes.
+
+Layered depth surfaces: one without stencil has the depth's base as the stencil's for every layer; the two were moved
+apart and a stencil image was written over the layers. The stencil and mip levels of every layer are written to memory
+when they are sampled, a new surface drops what is left of older ones in its memory, and the part of a cleared surface
+that an older, smaller one did not have is the clear's.
+
+A layer's rows are padded to whole macro tiles in 2D tiled textures, and an upload's are not padded. Views of some layers
+of an array begin at their first. Arrays taller than 16384 rows in all are bound as arrays, and cube maps compared with a
+reference read their face. Colour targets whose sizes differ only by the padding of their formats are drawn into together.
+
+With Apple's driver on 10.9.5 the 1646 passing rows of the piglit main list still pass, and 294 depth, stencil, clear and
+cube rows are the same but for hiz-depth-read-window-stencil0 and 1, which swap a pass and a crash.
+---
+ hw/display/ati-evergreen-metal.h |   2 +-
+ hw/display/ati-evergreen-metal.m |  28 ++++-
+ hw/display/ati-evergreen-stub.c  | 171 ++++++++++++++++++++++++++-----
+ 3 files changed, 170 insertions(+), 31 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index 8c3629448..565d22555 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -281,7 +281,7 @@ typedef struct EgMetalDraw {
+     uint32_t nverts;                /* Metal vertices */
+     uint32_t gath, cwrap;           /* pixel slots a GATHER4 reads; those filtered across cube edges */
+     uint16_t cubl[EGX_MAX_TEX];     /* a cube-map array's layers */
+-    uint32_t cseam;                 /* single-level cubes bound as a texturecube (seamless filtering) */
++    uint32_t cseam;                 /* single-level cubes bound as a texturecube (seamless filtering), arrays as a texture2d_array */
+     uint32_t npmask;                /* interface slots interpolated without perspective (EG_NPn defines) */
+     uint32_t ninst;                 /* NUM_INSTANCES (0 / 1: one); vmain's [[instance_id]] is R0.w */
+     /* a geometry-shader draw (VGT_GS_MODE, EgxGsIn): the ES pass over gs_count draw vertices and the GS pass over
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 241dedad3..d47d53dab 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -79,6 +79,7 @@ static uint64_t eg_hosttex_limit(void)
+     bool snap_wanted;
+     NSMutableDictionary *zstate;    /* test/write/func -> MTLDepthStencilState */
+     NSMutableDictionary *zclear;    /* DB_Z_WRITE_BASE -> last clear value */
++    NSMutableDictionary *zclsize;   /* and the size of the surface that clear was of (width << 32 | height) */
+     NSMutableDictionary *sclear;    /* DB_Z_WRITE_BASE -> last stencil clear value (the zclear twin: the plane
+                                        * re-created on a size change is filled with it, not 0) */
+     id<MTLTexture> dummy;           /* the colour attachment of depth-only draws (EGM_NONE) */
+@@ -362,6 +363,7 @@ static NSUInteger bc_block_of(MTLPixelFormat pf)
+         m->rttex = [[NSMutableDictionary alloc] init];
+         m->zstate = [[NSMutableDictionary alloc] init];
+         m->zclear = [[NSMutableDictionary alloc] init];
++        m->zclsize = [[NSMutableDictionary alloc] init];
+         m->sclear = [[NSMutableDictionary alloc] init];
+         m->miptex = [[NSMutableDictionary alloc] init];
+         m->hosttex = [[NSMutableDictionary alloc] init];
+@@ -476,6 +478,7 @@ void eg_metal_destroy(EgMetal *m)
+     [m->rttex release];
+     [m->zstate release];
+     [m->zclear release];
++    [m->zclsize release];
+     [m->sclear release];
+     [m->miptex release];
+     [m->hosttex release];
+@@ -1894,10 +1897,25 @@ static void ds_planes(EgMetal *m, uint64_t key, uint32_t w, uint32_t h, uint32_t
+     return [m->ztex objectForKey:[NSString stringWithFormat:@"%07llx/1", (unsigned long long)key]];
+ }
+ 
++/* A clear leaves planes of an older, smaller surface at its base as they are (ds_ensure), and draws give them their size.
++ * Read with no draw in between, or one of the part that exists, the rest of the surface is the clear's: the planes grow */
++static void ds_whole(EgMetal *m, uint64_t zkey, uint32_t w, uint32_t h)
++{
++    id<MTLTexture> t = depth_tex_single(m, zkey);
++    uint64_t c = [[m->zclsize objectForKey:@(zkey)] unsignedLongLongValue];
++
++    w = MIN(w, (uint32_t)(c >> 32));
++    h = MIN(h, (uint32_t)c);
++    if (t && w <= 16384 && h <= 16384 && (w > t.width + 64 || h > t.height + 7)) {     /* (more than a padded pitch) */
++        ds_planes(m, zkey, MAX(w, (uint32_t)t.width), MAX(h, (uint32_t)t.height), 1, t.pixelFormat == MTLPixelFormatDepth16Unorm, 0);
++    }
++}
++
+ int eg_metal_depth_to_vram(EgMetal *m, uint64_t zkey, int f32, uint64_t off, uint32_t pitch, uint32_t w, uint32_t h,
+                            uint32_t *tw, uint32_t *th, uint32_t *pw, uint32_t *ph)
+ {
+     @autoreleasepool {
++        ds_whole(m, zkey, w, h);
+         id<MTLTexture> t = depth_tex_single(m, zkey);
+         if (!t) {
+             return -1;
+@@ -2042,6 +2060,7 @@ int eg_metal_stencil_to_vram(EgMetal *m, uint64_t key, uint8_t *buf, uint32_t pi
+                              uint32_t *tw, uint32_t *th, uint32_t *pw, uint32_t *ph)
+ {
+     @autoreleasepool {
++        ds_whole(m, key, w, h);
+         id<MTLTexture> st = [m->stex objectForKey:[NSString stringWithFormat:@"%07llx/1", (unsigned long long)key]];
+         if (!st) {
+             return -1;
+@@ -2092,6 +2111,7 @@ int eg_metal_clear_depth(EgMetal *m, uint64_t zkey, uint32_t zw, uint32_t zh, in
+         if (what & 2) {
+             [m->sclear setObject:@(sval & 0xff) forKey:@(zkey)];
+         }
++        [m->zclsize setObject:@((uint64_t)zw << 32 | zh) forKey:@(zkey)];
+         /* planes Metal cannot make (it aborts the process in newTextureWithDescriptor): a size outside 1..16384
+          * or a sample count the host lacks (8 on Apple GPUs; the draw path refuses those draws the same way) */
+         if (!zw || !zh || zw > 16384 || zh > 16384 || (samples > 1 && ![m->dev supportsTextureSampleCount:ms_host(samples)])) {
+@@ -3634,7 +3654,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                      : d->cube[i] && (d->tex[i].nlev > 1 || ((d->cseam >> i) & 1)) ? SF_CUBEMIP
+                      : d->cube[i] ? SF_CUBE
+                      : d->vol[i] ? SF_VOL
+-                     : d->tarr[i] && d->tex[i].nlev > 1 ? SF_ARRMIP
++                     : d->tarr[i] && (d->tex[i].nlev > 1 || ((d->cseam >> i) & 1)) ? SF_ARRMIP
+                      : d->tarr[i] ? SF_ARR
+                      : d->tcmp[i] ? SF_CMP
+                      : d->tex[i].nlev < 2 ? SF_NOMIP : SF_PLAIN;
+@@ -3842,12 +3862,14 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                                       i, i, i, 2 * i + 1, i];
+                 } else if (sform[i] == SF_CUBE && d->cubl[i] > 1) {
+                     [src appendFormat:@"#define EG_TEX%d texture2d<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_cuba##m(t, s, c, d, v, f, %uu)\n"
++                                      "#define EG_SMC%d(t, s, c, d, m, v, f, r) egt_cmp(egt_cuba##m(t, s, c, d, v, f, %uu).x, r, tx[%d])\n"
+                                       "#define EG_SMG%d(t, s, c, d, f, h, v) egt_cuba0(t, s, c, d, 0.0f, f, %uu)\n",
+-                                      i, i, d->cubl[i], i, d->cubl[i]];
++                                      i, i, d->cubl[i], i, d->cubl[i], 2 * i + 1, i, d->cubl[i]];
+                 } else if (sform[i] == SF_CUBE) {
+                     [src appendFormat:@"#define EG_TEX%d texture2d<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_cube##m(t, s, c, d, v, f)\n"
++                                      "#define EG_SMC%d(t, s, c, d, m, v, f, r) egt_cmp(egt_cube##m(t, s, c, d, v, f).x, r, tx[%d])\n"
+                                       "#define EG_SMG%d(t, s, c, d, f, h, v) egt_cube0(t, s, c, d, 0.0f, f)\n",
+-                                      i, i, i];
++                                      i, i, i, 2 * i + 1, i];
+                 } else if (sform[i] == SF_VOL) {
+                     [src appendFormat:@"#define EG_TEX%d texture2d<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_vol##m(t, s, c, d, v, f, %uu)\n"
+                                       "#define EG_SMG%d(t, s, c, d, f, h, v) egt_vol0(t, s, c, d, 0.0f, f, %uu)\n",
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index d4dbb7f33..25015e1a1 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -4700,6 +4700,8 @@ static uint32_t eg_cb_bpp(uint32_t fmt)
+ }
+ 
+ static void eg_ds_forget(AtiEgStub *s, uint64_t at, uint64_t len);
++static void eg_z_mark(AtiEgStub *s, uint64_t zb, uint64_t sb, uint32_t zinfo, uint32_t zsize);
++static void eg_s_mark(AtiEgStub *s, uint64_t sb, uint64_t zb, uint32_t zsize);
+ 
+ static void eg_draw_layers(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+ {
+@@ -4786,9 +4788,10 @@ static void eg_draw_layers(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+             uint64_t off = ms ? 0 : (uint64_t)(z0 + l) * zs * 64;
+             s->ms_zlay = ms ? z0 + l : 0;
+             REG(0x28048) = bases[0] + (uint32_t)(off * zb >> 8);
+-            REG(0x2804c) = bases[1] + (uint32_t)(off >> 8);
+             REG(0x28050) = bases[2] + (uint32_t)(off * zb >> 8);
+-            REG(0x28054) = bases[3] + (uint32_t)(off >> 8);
++            /* (a depth surface without stencil has the depth's base in the stencil's registers, for every layer) */
++            REG(0x2804c) = bases[1] + (uint32_t)(off * (bases[1] == bases[0] ? zb : 1) >> 8);
++            REG(0x28054) = bases[3] + (uint32_t)(off * (bases[3] == bases[2] ? zb : 1) >> 8);
+             REG(0x28008) = zv & ~0xffe7ffu;
+             REG(0x28b94) = first ? so : 0;      /* (transform feedback once) */
+             s->lay_sel = (nl > 1 ? l + 1 : 0) | (nv > 1 ? (v + 1) << 16 : 0);
+@@ -4907,12 +4910,48 @@ static uint32_t eg_cube_rows(AtiEgStub *s, const uint32_t *w, uint32_t h)
+     if (s->lvl_rows) {
+         return s->lvl_rows;     /* (eg_level_view) */
+     }
+-    if ((w[1] >> 28) >= 2) {
++    if ((w[1] >> 28) >= 4) {
++        /* 2D_TILED: whole macro tiles, NUM_BANKS [17:16] x BANK_HEIGHT [11:10] x 8 rows / MACRO_TILE_ASPECT [7:6] (WORD7), as
++         * CB_COLORn_SLICE and DB_DEPTH_SLICE have it: 160 rows are 192 with 4 banks of height 2 */
++        h = ROUND_UP(h, MAX((16u << ((w[7] >> 16) & 3) << ((w[7] >> 10) & 3)) >> ((w[7] >> 6) & 3), 8));
++    } else if ((w[1] >> 28) >= 2) {
+         h = ROUND_UP(h, 8);
+     }
+     return h;
+ }
+ 
++/* WORD5 BASE_ARRAY / LAST_ARRAY: a view of some layers (faces) of a cube map or an array.  One level of them is a texture
++ * that starts at the first; a mip chain's levels hold all layers each, and stay as they are */
++static const uint32_t *eg_layer_view(AtiEgStub *s, const uint32_t *w, uint32_t *wl)
++{
++    const uint32_t dim = w[0] & 7, first = (w[5] >> 4) & 0x1fff, last = (w[5] >> 17) & 0x1fff;
++    const uint32_t all = ((w[1] >> 14) & 0x1fff) + 1;
++    uint32_t tb = 0;
++
++    if ((w[7] >> 30) != 2 || (dim != 3 && dim != 4 && dim != 5) || (w[5] & 0xf) || last < first ||
++        (!first && (dim == 3 || last == all - 1)) || ((w[7] & 0x3f) >= 0x31 && (w[7] & 0x3f) <= 0x35)) {
++        return w;
++    }
++    if ((w[7] & 0x3f) == 0x11 || (w[7] & 0x3f) == 0x13 || (w[7] & 0x3f) == 0x1c) {
++        tb = (w[7] & 0x3f) == 0x1c ? 8 : 4;
++    } else if (eg_tex_fmt(w[7] & 0x3f, w[4], &tb) < 0) {
++        return w;
++    }
++    const uint64_t skip = (uint64_t)first * (((w[0] >> 6) & 0xfff) + 1) * 8 * tb * eg_cube_rows(s, w, (w[1] & 0x3fff) + 1);
++    if (!tb || skip & 0xff) {
++        return w;
++    }
++    memcpy(wl, w, 32);
++    wl[2] = w[2] + (uint32_t)(skip >> 8);
++    wl[3] = wl[2];
++    wl[5] = w[5] & 0xf;
++    if (dim != 3) {
++        wl[1] = (w[1] & ~(0x1fffu << 14)) | (last - first) << 14;
++        wl[5] |= (last - first) << 17;
++    }
++    return wl;
++}
++
+ /* system-memory texture cache: a gathered texture (guest RAM contiguous through the GART) keyed by its address,
+  * pitch, size and format and checked by eg_h64 of the bytes there now (read in place, no copy); a match binds the
+  * texture the executor kept for the key (EgMetalSurface.host_key, view kind) — no copy, no upload.  Before it,
+@@ -5436,7 +5475,7 @@ static bool eg_vtex_setup(AtiEgStub *s, EgProg *pg, EgMetalDraw *md, uint8_t **v
+             }
+             if (tf >= 0 && (zf == 0x11 || zf == 0x0e || zf == 0x05)) {       /* what draws left in the depth buffer */
+                 uint32_t h = (w[1] & 0x3fff) + 1, n = vdim < 3 ? 1 : (((w[1] >> 14) & 0x1fff) + 1) * (vdim == 3 ? 6 : 1);
+-                uint64_t st = (uint64_t)(((w[0] >> 6) & 0xfff) + 1) * 8 * tb * ((w[1] >> 28) >= 2 ? ROUND_UP(h, 8) : h);
++                uint64_t st = (uint64_t)(((w[0] >> 6) & 0xfff) + 1) * 8 * tb * eg_cube_rows(s, w, h);
+                 for (uint32_t k = 0; k < n && g_hash_table_size(s->zdirty); k++) {
+                     uint64_t at = ((uint64_t)w[2] << 8) + k * st;
+                     gpointer zd;
+@@ -6186,6 +6225,46 @@ static void eg_ds_forget(AtiEgStub *s, uint64_t at, uint64_t len)
+     }
+ }
+ 
++/* A depth (stencil) plane written at `zb` (`sb`), not yet in VRAM.  The first mark there also drops what is left of older
++ * surfaces of the other kind in the same memory: a stencil plane of a surface that is gone, written to VRAM when the new
++ * surface is sampled, laid its bytes over the depth.  zsize: DB_DEPTH_SIZE */
++static void eg_ds_drop(GHashTable *a, GHashTable *b, uint64_t at, uint64_t len, uint64_t keep)
++{
++    EgRange r[2] = { { at, keep >= at && keep < at + len ? keep : at + len }, { MAX(keep + 1, at), at + len } };
++
++    for (int i = 0; i < 2; i++) {
++        if (r[i].at < r[i].end) {
++            g_hash_table_foreach_remove(a, eg_ds_in, &r[i]);
++            g_hash_table_foreach_remove(b, eg_ds_in, &r[i]);
++        }
++    }
++}
++
++static uint64_t eg_ds_texels(uint32_t zsize)
++{
++    return (uint64_t)((zsize & 0x7ff) + 1) * 8 * (((zsize >> 11) & 0x7ff) + 1) * 8;
++}
++
++static void eg_z_mark(AtiEgStub *s, uint64_t zb, uint64_t sb, uint32_t zinfo, uint32_t zsize)
++{
++    gpointer v = GSIZE_TO_POINTER((gsize)zinfo << 32 | zsize);
++
++    if (g_hash_table_lookup(s->zdirty, GSIZE_TO_POINTER((gsize)zb)) != v) {
++        eg_ds_drop(s->sdirty, s->sbases, zb, eg_ds_texels(zsize) * ((zinfo & 3) == 1 ? 2 : 4), sb);
++        g_hash_table_insert(s->zdirty, GSIZE_TO_POINTER((gsize)zb), v);
++    }
++}
++
++static void eg_s_mark(AtiEgStub *s, uint64_t sb, uint64_t zb, uint32_t zsize)
++{
++    gpointer v = GSIZE_TO_POINTER((gsize)(zb << 32 | zsize));
++
++    if (g_hash_table_lookup(s->sdirty, GSIZE_TO_POINTER((gsize)sb)) != v) {
++        eg_ds_drop(s->zdirty, s->zbases, sb, eg_ds_texels(zsize), zb);
++        g_hash_table_insert(s->sdirty, GSIZE_TO_POINTER((gsize)sb), v);
++    }
++}
++
+ /*
+  * A copy the command stream asks for, made by the CPU in its order: draws queued before it must read the old bytes.
+  * They took their own copy of what the CPU wrote (eg_cpuw: vertex, index and texture data; constants always), so pages
+@@ -6942,19 +7021,18 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+                 g_hash_table_insert(s->sbases, GSIZE_TO_POINTER((gsize)sbase), GSIZE_TO_POINTER((gsize)zbase));
+             }
+             if (s->depth && !ms && (CTX(0x28000) & 1)) {
+-                g_hash_table_insert(s->zdirty, GSIZE_TO_POINTER((gsize)zbase),
+-                                    GSIZE_TO_POINTER((gsize)zinfo << 32 | zsz));
++                eg_z_mark(s, zbase, sbase, zinfo, zsz);
+             }
+             if (s->depth && !ms && (CTX(0x28000) & 2) && sbase && sbase != zbase) {
+                 g_hash_table_insert(s->sbases, GSIZE_TO_POINTER((gsize)sbase), GSIZE_TO_POINTER((gsize)zbase));
+-                g_hash_table_insert(s->sdirty, GSIZE_TO_POINTER((gsize)sbase),
+-                                    GSIZE_TO_POINTER((gsize)(zbase << 32 | zsz)));
++                eg_s_mark(s, sbase, zbase, zsz);
+             }
+         }
+         /* Mesa clears colour with the same draw (r600_clear with HTILE: the blitter's rectangle, a colour program and
+-         * DEPTH_CLEAR_ENABLE): that half is a draw like any other */
+-        if (!(((CTX(0x28808) >> 4) & 7) == 1 && (CTX(0x28238) & CTX(0x2823c)) && CTX(0x28c60) && CTX(0x28840) &&
+-              CTX(0x2885c))) {
++         * DEPTH_CLEAR_ENABLE), and stencil with the draw's stencil operations: those halves are a draw like any other */
++        if (!(CTX(0x28840) && CTX(0x2885c) &&
++              ((((CTX(0x28808) >> 4) & 7) == 1 && (CTX(0x28238) & CTX(0x2823c)) && CTX(0x28c60)) ||
++               (!(CTX(0x28000) & 2) && (CTX(0x28800) & 1) && (CTX(0x28044) & 1))))) {
+             s->draws_done++;
+             return;
+         }
+@@ -7441,11 +7519,10 @@ have_programs:
+     if (CTX(0x28048)) {
+         g_hash_table_add(s->zbases, GSIZE_TO_POINTER((gsize)CTX(0x28048) << 8));
+     }
++    uint64_t sbase = (uint64_t)(CTX(0x28054) ? CTX(0x28054) : CTX(0x2804c)) << 8;
+     if (md.zkey && md.zwrite && CTX(0x28050) && !(CTX(0x28c04) & 3)) {
+-        g_hash_table_insert(s->zdirty, GSIZE_TO_POINTER((gsize)CTX(0x28050) << 8),
+-                            GSIZE_TO_POINTER((gsize)zinfo << 32 | zsize));
++        eg_z_mark(s, (uint64_t)CTX(0x28050) << 8, sbase, zinfo, zsize);
+     }
+-    uint64_t sbase = (uint64_t)(CTX(0x28054) ? CTX(0x28054) : CTX(0x2804c)) << 8;
+     /* a stencil-only pass writes the stencil plane with no depth write at all: STENCIL_ENABLE [0] of
+      * DB_DEPTH_CONTROL with a stencil write mask (DB_STENCILREFMASK[31:16] nonzero) and Z_ENABLE clear —
+      * the driver leaves Z_WRITE_ENABLE set but Z_ENABLE disables the write (2026-11-26 boots 2/3: piglit
+@@ -7467,8 +7544,7 @@ have_programs:
+          * image and handled by the zdirty write's z24 mode, so it needs no sdirty entry either. */
+         g_hash_table_insert(s->sbases, GSIZE_TO_POINTER((gsize)sbase), GSIZE_TO_POINTER((gsize)md.zkey));
+         if (!(CTX(0x28c04) & 3)) {
+-            g_hash_table_insert(s->sdirty, GSIZE_TO_POINTER((gsize)sbase),
+-                                GSIZE_TO_POINTER((gsize)(md.zkey << 32 | zsize)));
++            eg_s_mark(s, sbase, md.zkey, zsize);
+         }
+     }
+     int depth_only = 0;
+@@ -7909,7 +7985,10 @@ have_programs:
+             w2 = pitch2 / bpp2;
+             h2 = (uint32_t)(((uint64_t)(CTX(0x28c68 + r) & 0x3fffff) + 1) * 64 / w2);
+         }
+-        if (w2 != rt_w0 || h2 != rt_h0) {  /* Metal render targets in one pass: equal sizes */
++        /* (a size taken from PITCH and SLICE is the allocation's, padded by the texel size: any does that holds what the
++         * scissor lets through) */
++        if ((w2 != rt_w0 || h2 != rt_h0) && (dim2 || md.rt.samples || w2 < md.scissor[0] + md.scissor[2] ||
++                                             h2 < md.scissor[1] + md.scissor[3] || w2 > 16384 || h2 > 16384)) {
+             snprintf(why, sizeof(why), "colour target %d: DIM %08x %ux%u unlike target 0's %ux%u", n, dim2, w2, h2,
+                      rt_w0, rt_h0);
+             eg_refuse(s, why);
+@@ -7919,11 +7998,11 @@ have_programs:
+         md.mrt[n].off = o2;
+         md.mrt[n].pitch = pitch2;
+         md.mrt[n].ms_layer = s->ms_lay[n];
+-        md.mrt[n].w = md.rt.w;      /* target 0's geometry as cut for the scissor / VRAM end below */
++        md.mrt[n].w = MIN(md.rt.w, w2);     /* target 0's geometry as cut for the scissor / VRAM end below */
+         /* DEGAMMA_ENABLE is global in CB_COLOR_CONTROL, NUMBER_SRGB each target's */
+         md.mrt[n].srgb = !!(CTX(0x28808) & 8) || ((f2 == EGM_BGRA8 || f2 == EGM_RGBA8 || f2 == EGM_R8 || f2 == EGM_RG8) &&
+                                                   ((CTX(0x28c70 + r) >> 12) & 7) == 6);
+-        md.mrt[n].h = md.rt.h;
++        md.mrt[n].h = MIN(md.rt.h, h2);
+         if ((uint64_t)o2 + (uint64_t)pitch2 * md.mrt[n].h > (uint64_t)s->vram_mb * MiB) {
+             md.mrt[n].h = (uint32_t)(((uint64_t)s->vram_mb * MiB - o2) / pitch2);
+         }
+@@ -8526,7 +8605,7 @@ have_programs:
+     md.ntex = pg->psb.ntex;
+     md.gath = pg->psb.tex_ga;
+     for (int i = 0; i < pg->psb.ntex; i++) {
+-        uint32_t wv[8], wz[8];
++        uint32_t wv[8], wz[8], wl[8];
+         const uint32_t *w = &s->st[4][pg->psb.tex_res[i] * 8];
+         md.tdim[EGX_MAX_TEX + i][0] = ((w[0] >> 18) & 0x3fff) + 1;
+         md.tdim[EGX_MAX_TEX + i][1] = (w[1] & 0x3fff) + 1;
+@@ -8545,6 +8624,7 @@ have_programs:
+             continue;
+         }
+         w = eg_level_view(s, w, s->st[5][pg->psb.tex_samp[i] * 3], wv);
++        w = eg_layer_view(s, w, wl);
+         uint32_t tb;
+         bool z248 = (w[7] & 0x3f) == 0x13 && (w[7] >> 30) == 2;
+         if (z248) {
+@@ -8767,7 +8847,7 @@ have_programs:
+          * depth draw at DB_Z_WRITE_BASE base + l * (pitch * layer rows) (measured 2026-11-29, capture da1:
+          * slices 0xb840, 0xb850, ..., pitch 128 B x 32 rows = 0x1000 apart), so the array's VRAM only ever
+          * gets slice 0's plane flushed here — layers 1..5 sampled 0 and the row failed every solo run. */
+-        uint32_t frows = ((w[1] >> 28) >= 2) ? ROUND_UP(md.tex[i].h, 8) : md.tex[i].h;
++        uint32_t frows = eg_cube_rows(s, w, md.tex[i].h);
+         uint64_t zstride = (uint64_t)md.tex[i].pitch * frows;
+         int zfaces = cube ? 6 * (int)(((w[1] >> 14) & 0x1fff) + 1) : (arr && layers > 1) ? (int)layers : 1;
+         for (int zf = 0; zf < zfaces; zf++) {
+@@ -8809,29 +8889,48 @@ have_programs:
+                 }
+             }
+         }
++        /* and the levels of a cube map or an array: each holds all its faces or layers (mip_levels' layout) */
++        if ((cube || (arr && layers > 1)) && !vol && ((w[5] & 0xf) + 1) > 1 && ((w[7] >> 30) == 2)) {
++            int64_t mo = eg_vram_off(s, (uint64_t)w[3] << 8);
++            uint32_t w0 = ((w[0] >> 18) & 0x3fff) + 1, h0 = (w[1] & 0x3fff) + 1;
++            for (uint32_t l = 1; mo >= 0 && l <= (w[5] & 0xf) && l < 15; l++) {
++                uint64_t st = cube ? egm_cube_mip_stride(w0, h0, l, tb)
++                                   : (uint64_t)egm_pow2_at_least(MAX(w0 >> l, 1u), 8) * egm_pow2_at_least(MAX(h0 >> l, 1u), 8) * tb;
++                for (int zf = 0; zf < zfaces; zf++) {
++                    uint64_t zbase = (uint64_t)mo + zf * st;
++                    if (g_hash_table_lookup_extended(s->zdirty, GSIZE_TO_POINTER((gsize)zbase), NULL, &zd)) {
++                        eg_zdirty_flush(s, zbase, zd, bcf0, MAX(h0 >> l, 1u));
++                    }
++                }
++                mo += cube ? egm_cube_mip_block(w0, h0, l, tb) : st * egm_pow2_at_least(layers, 1);
++            }
++        }
+         gpointer sd;
+-        if (g_hash_table_lookup_extended(s->sdirty, GSIZE_TO_POINTER((gsize)w[2] << 8), NULL, &sd)) {
++        for (int zf = 0; zf < zfaces; zf++) {
++        const uint64_t sb0 = ((uint64_t)w[2] << 8) + zf * zstride;
++        if (g_hash_table_lookup_extended(s->sdirty, GSIZE_TO_POINTER((gsize)sb0), NULL, &sd)) {
+             /* a stencil surface a draw wrote, sampled as FMT_8 (the D/S readback extract's res 1 at
+              * DB_STENCIL_BASE): the plane's bytes go to VRAM, linear, at the ENTRY's pitch for this resource's
+              * rows — the resource's pitch is the driver's view of the surface, which for a level's base in a
+              * mip chain is the parent's (dsfamily boot 11); the write is bounded by the plane's extent and
+              * the entry's rows (eg_metal_stencil_to_vram), and a colour view or a stale entry retires it
+              * (below — the extent test is on ROWS like the depth one: a window DB's padded pitch is live). */
+-            g_hash_table_remove(s->sdirty, GSIZE_TO_POINTER((gsize)w[2] << 8));
++            g_hash_table_remove(s->sdirty, GSIZE_TO_POINTER((gsize)sb0));
+             uint32_t spw = 0, sph = 0;
+             uint32_t spitch = (((uint32_t)(gsize)sd & 0x7ff) + 1) * 8, srows = (((uint32_t)(gsize)sd >> 11) & 0x7ff) + 1;
+             if ((bcf0 != 0x11 && bcf0 != 0x0e && bcf0 != 0x05 && bcf0 != 0x01) ||
+                 (s->mtl && eg_metal_ds_plane_get(s->mtl, (uint32_t)((gsize)sd >> 32), 1, &spw, &sph) == 0 &&
+                  srows * 8 > sph + 32)) {
+                 snprintf(why, sizeof(why), "sdirty entry at %010" PRIx64 " retired: the surface there was"
+-                         " re-created (view fmt %#x, entry %ux%u, plane %ux%u)", (uint64_t)w[2] << 8, bcf0,
++                         " re-created (view fmt %#x, entry %ux%u, plane %ux%u)", sb0, bcf0,
+                          spitch, srows * 8, spw, sph);
+                 eg_note(s, why);
+             } else {
+-                eg_stencil_to_vram(s, (uint64_t)w[2] << 8, (uint32_t)((gsize)sd >> 32), (uint32_t)(gsize)sd,
++                eg_stencil_to_vram(s, sb0, (uint32_t)((gsize)sd >> 32), (uint32_t)(gsize)sd,
+                                    md.tex[i].h);
+             }
+         }
++        }
+         if (g_hash_table_contains(s->zbases, GSIZE_TO_POINTER((gsize)w[2] << 8))) {
+             char note[200];
+             snprintf(note, sizeof(note), "depth buffer %010" PRIx64 " sampled as texture res %d: words %08x %08x %08x"
+@@ -9093,6 +9192,9 @@ have_programs:
+             md.tex[i].host = texbuf[i];
+             md.tdim[i][2] = md.tex[i].w;
+             md.tdim[i][3] = md.tex[i].h;
++            if (md.tarr[i]) {       /* the layers' distance in rows (egt_sr): a linear upload's are not padded to 8 */
++                md.tdim[i][2] |= eg_cube_rows(s, w, md.tdim[i][1]) << 16;
++            }
+             eg_grade_in(s, 't', (uint64_t)w[2] << 8, len);
+             md.samp[i] = s->st[5][pg->psb.tex_samp[i] * 3];
+             md.samp1[i] = s->st[5][pg->psb.tex_samp[i] * 3 + 1];
+@@ -9180,6 +9282,12 @@ have_programs:
+             md.tex[i].host = texbuf[i];
+             md.tdim[i][2] = md.tex[i].w;
+             md.tdim[i][3] = md.tex[i].h;
++            if (md.tarr[i]) {       /* the layers' distance in rows (egt_sr): a linear upload's are not padded to 8 */
++                md.tdim[i][2] |= eg_cube_rows(s, w, md.tdim[i][1]) << 16;
++            }
++            if (md.tarr[i]) {       /* the layers' distance in rows (egt_sr): a linear upload's are not padded to 8 */
++                md.tdim[i][2] |= eg_cube_rows(s, w, md.tdim[i][1]) << 16;
++            }
+             eg_grade_in(s, 't', (uint64_t)w[2] << 8, len);
+             md.samp[i] = s->st[5][pg->psb.tex_samp[i] * 3];
+             md.samp1[i] = s->st[5][pg->psb.tex_samp[i] * 3 + 1];
+@@ -9430,6 +9538,15 @@ have_programs:
+             md.tex[i].mip_fresh = 0;
+             md.cseam |= 1u << i;
+         }
++        /* an array's layers likewise: a texture2d_array of one level */
++        if (md.tarr[i] > 1 && md.tex[i].tarr > 1 && md.tex[i].nlev < 2 && md.tex[i].h > 16384 && !md.tcmp[i] && !md.tex[i].host &&
++            !md.tex[i].gram && !md.tex[i].hostbuf && !egm_is_int(md.tex[i].fmt) && !egm_is_sint(md.tex[i].fmt)) {
++            md.tex[i].nlev = 1;
++            md.tex[i].lw = md.tdim[i][0];
++            md.tex[i].lh = md.tdim[i][1];
++            md.tex[i].mip_fresh = 0;
++            md.cseam |= 1u << i;
++        }
+         if (eg_on(s, EGD_TEX)) {
+             const uint32_t *sw = &s->st[5][pg->psb.tex_samp[i] * 3];
+             uint32_t h = 2166136261u;
+@@ -9475,10 +9592,10 @@ have_programs:
+     /* a draw that samples the depth buffer it writes (Mesa copying within one texture): binding it wrote the image to VRAM as
+      * it was before this draw and dropped the marks set above */
+     if (md.zkey && md.zwrite && CTX(0x28050) && !(CTX(0x28c04) & 3)) {
+-        g_hash_table_insert(s->zdirty, GSIZE_TO_POINTER((gsize)CTX(0x28050) << 8), GSIZE_TO_POINTER((gsize)zinfo << 32 | zsize));
++        eg_z_mark(s, (uint64_t)CTX(0x28050) << 8, sbase, zinfo, zsize);
+     }
+     if (md.zkey && (md.zwrite || st_write) && sbase && sbase != md.zkey && !(CTX(0x28c04) & 3)) {
+-        g_hash_table_insert(s->sdirty, GSIZE_TO_POINTER((gsize)sbase), GSIZE_TO_POINTER((gsize)(md.zkey << 32 | zsize)));
++        eg_s_mark(s, sbase, md.zkey, zsize);
+     }
+     if (!eg_vtex_setup(s, pg, &md, vtexbuf)) {
+         goto out;
+-- 
+2.50.1 (Apple Git-155)
+
