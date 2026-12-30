@@ -1,0 +1,58 @@
+From 1eee07cf70da987214a37e027869b84f22f51577 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 09:54:52 -0500
+Subject: [PATCH] ati-evergreen: cube maps of 4096 texels and more
+
+A cube map of one level without seamless filtering is viewed as one 2D texture, face under face: 24576 rows at 4096
+texels a face. Metal allows 16384 and aborts the process on more. Such a cube map is bound as a Metal cube texture, as
+the seamless ones are; any other view larger than a Metal texture is refused.
+
+The cube-map part and the check in view() are from VMvoodooW98.
+---
+ hw/display/ati-evergreen-metal.m | 8 ++++++++
+ hw/display/ati-evergreen-stub.c  | 3 ++-
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index b59aabc2b..241dedad3 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -729,6 +729,10 @@ static NSUInteger bpp_of_pf(MTLPixelFormat pf)
+ 
+ static id<MTLTexture> view(EgMetal *m, const EgMetalSurface *s, MTLTextureUsage usage, char *why, size_t n)
+ {
++    if (!s->w || !s->h || s->w > 16384 || s->h > 16384) {      /* Metal aborts the process on these */
++        snprintf(why, n, "%ux%u: larger than a Metal texture", s->w, s->h);
++        return nil;
++    }
+     MTLPixelFormat pf = fmt_of_surf(s);
+     /* (a compressed format has no linear texture: the alignment query is not made for it) */
+     NSUInteger al = bc_block_of(pf) ? 16 : [m->dev minimumLinearTextureAlignmentForPixelFormat:pf];
+@@ -828,6 +832,10 @@ static NSUInteger bpp_of_pf(MTLPixelFormat pf)
+  * eg_texc's hostbuf and gram / host surfaces are CPU bytes already. */
+ static id<MTLTexture> depth_view(EgMetal *m, const EgMetalSurface *s, char *why, size_t n)
+ {
++    if (!s->w || !s->h || s->w > 16384 || s->h > 16384) {      /* Metal aborts the process on these */
++        snprintf(why, n, "%ux%u: larger than a Metal texture", s->w, s->h);
++        return nil;
++    }
+     /* zplane: the depth plane the VRAM image was converted from, bound as it is (the stub checked it with
+      * eg_metal_zplane_ok on this thread just before; the fences order it after the pass that wrote it) */
+     if (s->zplane_on) {
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 5627a88c4..d4dbb7f33 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -9421,7 +9421,8 @@ have_programs:
+             md.cwrap |= 1u << i;
+         }
+         if (cube && md.cubl[i] < 2 && md.tex[i].nlev < 2 && !md.tcmp[i] && !md.tex[i].host && !md.tex[i].gram && !md.tex[i].hostbuf &&
+-            !((s->st[5][pg->psb.tex_samp[i] * 3 + 2] >> 29) & 1)) {
++            (!((s->st[5][pg->psb.tex_samp[i] * 3 + 2] >> 29) & 1) ||
++             md.tex[i].h > 16384)) {    /* (six faces of 4096 rows in one 2D view: taller than a Metal texture) */
+             md.tex[i].nlev = 1;
+             md.tex[i].lw = md.tdim[i][0];
+             md.tex[i].lh = md.tdim[i][1];
+-- 
+2.50.1 (Apple Git-155)
+
