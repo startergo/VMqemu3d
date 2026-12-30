@@ -1,0 +1,387 @@
+From 800fbf89ec58f79a22c562320e85956388cfe4cc Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 00:51:37 -0500
+Subject: [PATCH] ati-evergreen: conditional draws, draw counts from memory
+
+SET_PREDICATION and the packets' predicate bit, COND_WRITE and COND_EXEC; the execute mask changes at the end of an ALU
+clause; an indirect draw's first vertex; draws to nowhere whose vertex program counts; MIN_DX10 and MAX_DX10 with a
+NaN under the pixel stage's fast math.
+
+From VMvoodooW98 patch 0067.
+---
+ hw/display/ati-evergreen-shader.c | 99 ++++++++++++++++++++++++++++++-
+ hw/display/ati-evergreen-shader.h |  5 +-
+ hw/display/ati-evergreen-stub.c   | 72 +++++++++++++++++++++-
+ 3 files changed, 170 insertions(+), 6 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 8497f825d..2d3d1fc3a 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -363,6 +363,12 @@ static void op_expr(Ctx *c, char *out, size_t n, const Op *op, const char *a, co
+     }
+     if (!strcmp(m, "ADD")) E("(%s + %s)", a, b);
+     else if (!strcmp(m, "MUL") || !strcmp(m, "MUL_IEEE")) E("(%s * %s)", a, b);
++    /* the _DX10 forms return the other operand for a NaN.  The pixel stage's fast math leaves NaNs out of account where it can
++     * draw a conclusion: a minimum with 1 joins a maximum with 0 as one clamp (0, not 1), a maximum with |x| is not negative */
++    else if (c->stage == 2 && !strcmp(m, "MIN_DX10") && !strcmp(b, "1.0f")) E("egt_mn(%s, %s)", a, b);
++    else if (c->stage == 2 && !strcmp(m, "MIN_DX10") && !strcmp(a, "1.0f")) E("egt_mn(%s, %s)", b, a);
++    else if (c->stage == 2 && !strcmp(m, "MAX_DX10") && !strncmp(a, "fabs(", 5)) E("egt_mx(%s, %s)", a, b);
++    else if (c->stage == 2 && !strcmp(m, "MAX_DX10") && !strncmp(b, "fabs(", 5)) E("egt_mx(%s, %s)", b, a);
+     else if (!strcmp(m, "MAX") || !strcmp(m, "MAX_DX10")) E("fmax(%s, %s)", a, b);
+     else if (!strcmp(m, "MIN") || !strcmp(m, "MIN_DX10")) E("fmin(%s, %s)", a, b);
+     else if (!strcmp(m, "SETE")) E("((%s == %s) ? 1.0f : 0.0f)", a, b);
+@@ -529,6 +535,9 @@ static void alu_clause(Ctx *c, uint32_t addr, uint32_t count, const int kb[4], c
+      * so the guard is reopened only after such a group.  Per-group guards (1502 in GpuTest PixMark Piano's PS,
+      * 14 groups that can change st) kept the Metal compiler from scheduling across groups */
+     int open = 0;
++    const size_t at0 = c->o->n;     /* the clause's text starts here */
++    const int seg0 = c->nseg;
++    int late = 0;                   /* a test before the clause's last group */
+ 
+     while (p < end && !c->err) {
+         uint32_t w0 = w32(c, p), w1 = w32(c, p + 4);
+@@ -1008,13 +1017,18 @@ static void alu_clause(Ctx *c, uint32_t addr, uint32_t count, const int kb[4], c
+                 bp(c->o, "      ar = as_type<int>(r[%d]);\n", slot_of[i]);
+             }
+         }
+-        /* predicate / exec-mask updates take effect after the group (the next groups and CF instructions) */
++        /* predicate updates take effect after the group; the execute mask after the clause: Mesa 26 schedules the test before
++         * instructions of the clause that every thread needs (piglit vs-output-array-float-index-wr-before-gs) */
+         for (int i = 0; i < ng; i++) {
+             int upd = ops[i]->op3 ? 0 : (g1[i] >> 2) & 3;
+             if (upd & 2) {
+                 bp(c->o, "      pred = r[%d] != 0.0f;\n", slot_of[i]);
+             }
+-            if (upd & 1) {
++            if ((upd & 1) && p < end) {
++                bp(c->o, "      if (r[%d] == 0.0f) stl_ = true;\n", slot_of[i]);
++                c->vary |= c->nest <= 0;
++                late = 1;
++            } else if (upd & 1) {
+                 bp(c->o, "      if (r[%d] == 0.0f) st = 1u;\n", slot_of[i]);
+                 c->vary |= c->nest <= 0;    /* no level to restore it: the rest of the program is conditional */
+                 stw = 1;
+@@ -1030,6 +1044,17 @@ static void alu_clause(Ctx *c, uint32_t addr, uint32_t count, const int kb[4], c
+     if (open) {
+         bp(c->o, "    }\n");
+     }
++    if (late) {
++        static const char decl[] = "    { bool stl_ = false;\n";
++        const size_t l = sizeof(decl) - 1;
++        if (c->nseg != seg0) {
++            fail(c, "GROUP_BARRIER in a clause with a test before its end");
++            return;
++        }
++        bp(c->o, "    if (stl_) st = 1u; }\n%*s", (int)l, "");       /* (and room for the declaration) */
++        memmove(c->o->s + at0 + l, c->o->s + at0, c->o->n - at0 - l);
++        memcpy(c->o->s + at0, decl, l);
++    }
+ }
+ 
+ /* ---- fetch ---------------------------------------------------------------------------------------------------- */
+@@ -1186,6 +1211,9 @@ static void vfetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         bp(c->o, "    }\n");
+         return;
+     }
++    if (c->stage == 0 && (buf == 16 || buf == 17 || buf == 144 || buf == 145) && c->vbind) {
++        c->vbind->drawp = 1;
++    }
+     if (c->ring == 2 && !c->vbind) {
+         fail(c, "GS vertex fetch from buffer %d", buf);
+         return;
+@@ -2138,6 +2166,61 @@ static void gds_op(Ctx *c, const uint32_t m[3])
+     bp(c->o, " (void)gv_; }\n");
+ }
+ 
++/* does a GDS clause return a value to a register? */
++static int gds_returns(Ctx *c, uint32_t addr, uint32_t cnt)
++{
++    for (uint32_t k = 0; k < cnt; k++) {
++        uint32_t d = w32(c, (size_t)(addr + 2 * k) * 8 + 8);
++        for (int i = 0; i < 4; i++) {
++            if (((d >> (3 * i)) & 7) < 4) {
++                return 1;
++            }
++        }
++    }
++    return 0;
++}
++
++/* is there a GROUP_BARRIER from CF instruction pc on, with nothing before it that branches? */
++static int barrier_follows(Ctx *c, uint32_t pc)
++{
++    for (; (size_t)pc * 8 + 8 <= c->len; pc++) {
++        uint32_t w0 = w32(c, pc * 8), w1 = w32(c, pc * 8 + 4), a = (w1 >> 26) & 0xf;
++        if ((w1 >> 29) & 1) {                   /* an ALU clause: 8 ALU, 9 ALU_PUSH_BEFORE */
++            uint32_t at = w0 & 0x3fffff, end = at + ((w1 >> 18) & 0x7f) + 1;
++            int lit = 0;
++            for (; at < end; at++) {
++                uint32_t x = w32(c, (size_t)at * 8), y = w32(c, (size_t)at * 8 + 4);
++                const int op3 = ((y >> 15) & 7) != 0;
++                if (!op3 && ((y >> 7) & 0x7ff) == 0x54) {
++                    return 1;
++                }
++                if ((x & 0x1ff) == 253) {
++                    lit = egx_max(lit, (int)((x >> 10) & 3) / 2 + 1);
++                }
++                if (((x >> 13) & 0x1ff) == 253) {
++                    lit = egx_max(lit, (int)((x >> 23) & 3) / 2 + 1);
++                }
++                if (op3 && (y & 0x1ff) == 253) {
++                    lit = egx_max(lit, (int)((y >> 10) & 3) / 2 + 1);
++                }
++                if (x >> 31) {                  /* the group's last: its literals */
++                    at += lit;
++                    lit = 0;
++                }
++            }
++            if (a != 8) {
++                return 0;
++            }
++            continue;
++        }
++        uint32_t inst = (w1 >> 22) & 0xff;
++        if ((inst > 0x03 && inst != 0x1a) || ((w1 >> 21) & 1)) {        /* NOP, TEX, VTX, GDS, WAIT_ACK */
++            return 0;
++        }
++    }
++    return 0;
++}
++
+ /* MEM_STREAM0..3_BUF0..3 (CF 0x40..0x4f, Mesa r600_isa.c:446-461): a captured varying written into a
+  * streamout buffer.  Word0/1 share the export encoding (eg_sq.h: ARRAY_BASE [12:0], TYPE [14:13], RW_GPR
+  * [21:15], RW_REL [22], INDEX_GPR [29:23]; BUF_ARRAY_SIZE [11:0], BUF_COMP_MASK [15:12], BURST_COUNT
+@@ -2321,6 +2404,12 @@ static void program(Ctx *c, const uint8_t *fs, size_t fs_len, EgxBind *fsb)
+              * (r600_isa.c 0x020502), src.x the factor's byte address in the TF ring, src.y its value (capture
+              * 2026-12-09 artifacts/tess2: six per quad patch).  egx_tfw files it in the Metal factor buffer */
+             uint32_t addr = w0 & 0xffffff, cnt = ((w1 >> 10) & 0x3f) + 1;
++            if (c->ring == 7 && gds_returns(c, addr, cnt) && barrier_follows(c, pc + 1)) {
++                /* a counter read just before a GROUP_BARRIER that nothing can leave out: the invocations meet here too,
++                 * so it has the group's additions before it.  Mesa's scheduler moves an atomicCounter() that follows
++                 * barrier() to in front of it; the card's wavefronts are as a rule through with them by then */
++                bp(c->o, "    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device | mem_flags::mem_texture);\n");
++            }
+             if (c->ring != 5) {
+                 for (uint32_t k = 0; k < cnt && !c->err; k++) {
+                     size_t q = (size_t)(addr + 2 * k) * 8;
+@@ -2410,6 +2499,9 @@ static void program(Ctx *c, const uint8_t *fs, size_t fs_len, EgxBind *fsb)
+                 bp(c->o, "    // fetch shader\n");
+                 program(&f, NULL, 0, NULL);
+                 c->err |= f.err;
++                if (!(c->wr[0] & 1) && !(f.wr[0] & 1)) {
++                    bp(c->o, "    R[0].x = as_type<float>(as_type<uint>(R[0].x) - va.lstip.w);\n");     /* an indirect draw's first vertex */
++                }
+             }
+             break;
+         case 0x0a:                                                  /* JUMP: per thread, not needed */
+@@ -2564,6 +2656,8 @@ static const char PRELUDE2[] =
+     "static float4 vb_f2(constant uchar *b, uint o) { return float4(*(constant packed_float2 *)(b + o), 0.0f, 1.0f); }\n"
+     "static float4 vb_f1(constant uchar *b, uint o) { return float4(*(constant float *)(b + o), 0.0f, 0.0f, 1.0f); }\n"
+     "static float tsel(float4 v, uint s) { return s < 4 ? v[s] : (s == 5 ? 1.0f : s == 6 ? as_type<float>(1u) : 0.0f); }\n"
++    "static float egt_mn(float y, float k) { return (as_type<uint>(y) & 0x7fffffffu) > 0x7f800000u ? k : fmin(y, k); }\n"
++    "static float egt_mx(float y, float k) { return (as_type<uint>(y) & 0x7fffffffu) > 0x7f800000u ? k : fmax(y, k); }\n"
+     "static float4 tsw4(float4 v, uint4 s) { return float4(tsel(v, s.x), tsel(v, s.y), tsel(v, s.z), tsel(v, s.w)); }\n"
+     /* SX_ALPHA_TEST_CONTROL (at.x: FUNC [2:0] never less equal lequal greater notequal gequal always, ENABLE [3])
+      * against SX_ALPHA_REF (at.y, float bits), on colour 0's alpha before the component swap (Mesa evergreend.h) */
+@@ -3786,6 +3880,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     vsb->nvb = fsb.nvb;
+     memcpy(vsb->vb_id, fsb.vb_id, sizeof(fsb.vb_id));
+     memcpy(vsb->vb_ix, fsb.vb_ix, sizeof(fsb.vb_ix));
++    vsb->drawp = fsb.drawp;
+     vsb->vb_inst = fsb.vb_inst;
+     memcpy(vsb->vb_end, fsb.vb_end, sizeof(fsb.vb_end));
+     int ccd = c.ccd;                   /* survives the PS stage's memset below */
+diff --git a/hw/display/ati-evergreen-shader.h b/hw/display/ati-evergreen-shader.h
+index 3aa2854e1..9f4747dc9 100644
+--- a/hw/display/ati-evergreen-shader.h
++++ b/hw/display/ati-evergreen-shader.h
+@@ -52,6 +52,8 @@ typedef struct EgxBind {
+     uint32_t tex_hs;                /* VS only, tessellation draws: the slots the HS samples (HS resources 496 + n, samplers
+                                      * 54 + n); tex_es then is the LS's (656 + n, 72 + n), the others the DS's */
+     uint32_t tex_ga;                /* slots a GATHER4 reads */
++    int drawp;                      /* a vertex-type program reads the draw's parameters from Mesa's own buffer (R600_LDS_INFO_CONST_BUFFER,
++                                     * where gl_VertexID's base is for an indirect draw since Mesa 25.1 or later) */
+     int nan;                        /* PS: the program asks whether a value is a NaN */
+     int tofs;                       /* a SAMPLE with texel offsets (egt_co, OFS_PRELUDE) */
+     int tex_cmp[EGX_MAX_TEX];       /* the slot is sampled by SAMPLE_C (a depth compare; PS only: one Metal
+@@ -217,7 +219,8 @@ typedef struct EgxVArgs {
+     float ucp[6][4];                /* VS only: user clip planes PA_CL_UCP_n_{X,Y,Z,W} (clip space) */
+     uint32_t ucpena[4];             /* VS only: [0] PA_CL_CLIP_CNTL UCP_ENA_0..5 [5:0] */
+     float psize[4];                 /* VS only: [0] point size in pixels (PA_SU_POINT_SIZE.WIDTH / 8) */
+-    uint32_t lstip[4];              /* line stipple (both stages): [0] on, [1] LINE_PATTERN, [2] REPEAT_COUNT + 1 */
++    uint32_t lstip[4];              /* line stipple (both stages): [0] on, [1] LINE_PATTERN, [2] REPEAT_COUNT + 1; VS: [3] the part of idx[1]
++                                     * that the index in R0.x does not have after the fetch shader (indirect draws) */
+     uint32_t pvfirst;               /* VS only: the flat source is the FIRST vertex (PA_SU_SC_MODE_CNTL
+                                      * PROVOKING_VTX_LAST clear, or a POLYGON whose provoking vertex is its
+                                      * base): the flat rotation then keeps corner 0 of each triangle first */
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 325125a56..d3445d73c 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -259,6 +259,9 @@ struct AtiEgStub {
+     uint32_t lay_sel;           /* eg_draw_layers: layer + 1 | (viewport + 1) << 16 of this pass */
+     uint32_t lvl_rows;          /* eg_level_view: the rows a slice of the level takes, 0 for a whole texture */
+     uint64_t indirect_base;     /* SET_BASE 1 */
++    uint32_t vtx_base;          /* an indirect draw's first vertex: moves the fetches, not the index in R0.x */
++    bool pred_pass, pred_skip;  /* SET_PREDICATION: what the results say; packets with the predicate bit are left out */
++    uint32_t cond_skip;         /* COND_EXEC: dwords to leave out after the packet */
+     uint64_t index_base;        /* INDEX_BASE (0x26): the index buffer DRAW_INDEX_OFFSET_2 offsets into */
+     uint32_t num_instances;     /* NUM_INSTANCES (0x2f): instances of the following draws (state, 0 / 1 = one) */
+     /* VRAM ranges written by draws that are queued on Metal and not yet waited for (eg_sync) */
+@@ -1282,6 +1285,8 @@ static const char *eg_pm4_name(unsigned op)
+     case 0x42: return "PFP_SYNC_ME";
+     case 0x43: return "SURFACE_SYNC";
+     case 0x44: return "ME_INITIALIZE";
++    case 0x20: return "SET_PREDICATION";
++    case 0x22: return "COND_EXEC";
+     case 0x45: return "COND_WRITE";
+     case 0x46: return "EVENT_WRITE";
+     case 0x47: return "EVENT_WRITE_EOP";
+@@ -6358,6 +6363,7 @@ static void eg_tess_exec(AtiEgStub *s, EgProg *pg, EgMetalDraw *md, uint32_t cou
+     md->vgds = pg->vsb.gds_used != 0;
+     md->ts_nseg = pg->vsb.hs_nseg;
+     md->ts_hsw = 148u + (uint32_t)pg->vsb.hs_scr;
++    md->va.lstip[3] = pg->vsb.drawp ? s->vtx_base : 0;      /* (an older Mesa leaves the base out: gl_VertexID as GL has it) */
+     md->va.istep[0] = CTX(0x28aa0);
+     md->va.istep[1] = CTX(0x28aa4);
+     md->va.idx[1] = CTX(0x28408);
+@@ -6595,6 +6601,7 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+     EgMetalDraw md;
+     EgProg *pg;
+     bool gs_so_only = false;    /* a rasterizer-discard GS draw: only its streamout records run */
++    bool vs_only = false;
+ 
+     if (!s->mtl) {
+         return;
+@@ -7336,6 +7343,8 @@ have_programs:
+         if (((cfg & 0xf) && (rs > 3 || !(cfg & (1u << rs)))) || ((CTX(0x28810) >> 22) & 1)) {
+             if (md.gs && ((pg->vsb.nso && (cfg & 0xf)) || s->pst_gs)) {
+                 gs_so_only = true;      /* the GS's records still run: once the draw is set up (eg_so_exec_gs) */
++            } else if (pg->vsb.gds_used && !md.gs && !md.ts && !pg->psb.gds_used && !pg->psb.rat_used && !(pg->vsb.nso && (cfg & 0xf))) {
++                vs_only = true;         /* the vertex program counts (GL's atomic counters): drawn to nowhere */
+             } else {
+                 s->draws_culled++;
+                 return;
+@@ -7453,9 +7462,15 @@ have_programs:
+         }
+     }
+     int depth_only = 0;
++    if (vs_only) {
++        md.zkey = 0;
++        md.zwrite = 0;
++        md.zcount = 0;
++    }
+     /* a pixel shader that writes to memory, and no colour target (slot 0 empty, or itself a writable resource) */
+     const bool fx = pg->psb.rat_used || pg->psb.gds_used;
+     const bool nocb = (fx && ((info & (1u << 26)) || !((info >> 2) & 0x3f) || !(CTX(0x28238) & 0xf))) ||
++                      vs_only || ((fx || pg->vsb.gds_used) && ((ctl >> 4) & 7) == 0) ||        /* (a counter in the vertex program too) */
+                       (md.zcount && !md.zkey && ((ctl >> 4) & 7) == 0);      /* (only counted) */
+     if (nocb) {
+         depth_only = 1;
+@@ -8329,6 +8344,7 @@ have_programs:
+         }
+         md.npmask = npm;
+     }
++    md.va.lstip[3] = pg->vsb.drawp ? s->vtx_base : 0;
+     md.va.istep[0] = CTX(0x28aa0);      /* VGT_INSTANCE_STEP_RATE_0 / _1 (Mesa evergreend.h) */
+     md.va.istep[1] = CTX(0x28aa4);
+     if (md.ninst > 1 && (md.gs || (pg->vsb.nso && (CTX(0x28b94) & 0xf)) ||
+@@ -10126,6 +10142,50 @@ static void eg_cp_type3(AtiEgStub *s, const uint32_t *d, uint32_t cnt, int depth
+             }
+         }
+         break;
++    case 0x20:  /* SET_PREDICATION: addr lo, hi [7:0] | draw if it passed [8] | 0 off, 1 samples, 2 primitives [18:16] | go on from
++                 * the packet before [31] (Mesa r600_query.c): the results of a query, written by now (ZPASS_DONE and
++                 * SAMPLE_STREAMOUTSTATS above) */
++        if (cnt >= 2) {
++            uint64_t a = (uint64_t)(b[1] & 0xff) << 32 | (b[0] & ~7u), v[16];
++            uint32_t op = (b[1] >> 16) & 7;
++            const bool more = b[1] >> 31;
++            if (op == 1 && eg_mem_rw(s, a, v, 128, false)) {            /* begin and end for each of 8 backends */
++                bool some = false;
++                for (int i = 0; i < 8; i++) {
++                    uint64_t v0 = le64_to_cpu(v[2 * i]), v1 = le64_to_cpu(v[2 * i + 1]);
++                    some |= (v0 & v1) >> 63 && v0 != v1;
++                }
++                s->pred_pass = (more && s->pred_pass) || some;
++            } else if (op == 2 && eg_mem_rw(s, a, v, 32, false)) {      /* needed, written at the begin and at the end: no overflow */
++                const bool fits = le64_to_cpu(v[2]) - le64_to_cpu(v[0]) == le64_to_cpu(v[3]) - le64_to_cpu(v[1]);
++                s->pred_pass = (!more || s->pred_pass) && fits;
++            } else {
++                op = 0;
++            }
++            s->pred_skip = op && s->pred_pass != ((b[1] >> 8) & 1);
++        }
++        break;
++    case 0x45:  /* COND_WRITE: function [2:0] (as WAIT_REG_MEM) | poll memory [4] | write memory [8], poll addr lo, hi, reference,
++                 * mask, write addr lo, hi, data (Mesa: glMultiDraw*IndirectCount) */
++        if (cnt >= 8 && (b[0] & 0x110) == 0x110) {
++            uint32_t v = 0, f = b[0] & 7, y = b[3];
++            if (eg_mem_rw(s, (uint64_t)(b[2] & 0xff) << 32 | (b[1] & ~3u), &v, 4, false)) {
++                v = le32_to_cpu(v) & b[4];
++                if (f == 0 || (f == 1 && v < y) || (f == 2 && v <= y) || (f == 3 && v == y) || (f == 4 && v != y) ||
++                    (f == 5 && v >= y) || (f == 6 && v > y)) {
++                    eg_mem_w32(s, (uint64_t)(b[6] & 0xff) << 32 | (b[5] & ~3u), b[7]);
++                }
++            }
++        }
++        break;
++    case 0x22:  /* COND_EXEC: addr lo, hi, dwords that are left out if the dword there is 0 */
++        if (cnt >= 3) {
++            uint32_t v = 1;
++            if (eg_mem_rw(s, (uint64_t)(b[1] & 0xff) << 32 | (b[0] & ~3u), &v, 4, false) && !v) {
++                s->cond_skip = b[2] & 0x3fff;
++            }
++        }
++        break;
+     case 0x41:  /* CP_DMA */
+         if (cnt >= 5) {
+             eg_cp_dma(s, b);
+@@ -10421,13 +10481,14 @@ static void eg_cp_type3(AtiEgStub *s, const uint32_t *d, uint32_t cnt, int depth
+             uint32_t op = (d[0] >> 8) & 0xff, a[5];
+             if ((op == 0x24 || op == 0x25) && cnt >= 2) {
+                 /* DRAW_INDIRECT / DRAW_INDEX_INDIRECT: count, instances, first (+ base vertex), base instance from memory, run
+-                 * as the packets that carry them; the last two into VGT_INDX_OFFSET and SQ_VTX_START_INST_LOC */
++                 * as the packets that carry them; the last two into VGT_INDX_OFFSET and SQ_VTX_START_INST_LOC.  The first
++                 * vertex is the card's SQ_VTX_BASE_VTX_LOC: R0.x does not have it (Mesa r600_draw_parameters adds it) */
+                 int ix = op == 0x25;
+                 if (eg_mem_rw(s, s->indirect_base + b[0], a, ix ? 20 : 16, false) && le32_to_cpu(a[0]) && le32_to_cpu(a[1])) {
+                     uint32_t p[5] = { 0xc0000000u | (ix ? 0x35u : 0x2du) << 8 }, ni = s->num_instances;
+                     uint32_t *io = &s->st[0][(0x28408 - 0x28000) / 4], *si = &s->st[6][1], io0 = *io, si0 = *si;
+                     s->num_instances = le32_to_cpu(a[1]);
+-                    *io = le32_to_cpu(a[ix ? 3 : 2]);
++                    *io = s->vtx_base = le32_to_cpu(a[ix ? 3 : 2]);
+                     *si = le32_to_cpu(a[ix ? 4 : 3]);
+                     if (ix) {
+                         p[1] = 0xffffffff;
+@@ -10440,6 +10501,7 @@ static void eg_cp_type3(AtiEgStub *s, const uint32_t *d, uint32_t cnt, int depth
+                     }
+                     eg_draw_exec(s, p, ix ? 5 : 3);
+                     s->num_instances = ni;
++                    s->vtx_base = 0;
+                     *io = io0;
+                     *si = si0;
+                 }
+@@ -10561,13 +10623,17 @@ static uint32_t eg_cp_buffer(AtiEgStub *s, const uint32_t *d, uint32_t n, uint64
+             for (uint32_t k = 1; k < len; k++) {
+                 eg_cp_reg(s, (h & 0xffff) * 4 + (k - 1) * 4, d[i + k]);
+             }
+-        } else if (t == 3) {
++        } else if (t == 3 && !((h & 1) && s->pred_skip)) {
+             eg_cp_type3(s, d + i, len - 1, depth);
+         }
+         if (t0) {
+             s->op_ns[t == 3 ? (h >> 8) & 0xff : 256] += get_clock_realtime() - t0;
+         }
+         i += len;
++        if (s->cond_skip) {
++            i = MIN(n, i + s->cond_skip);
++            s->cond_skip = 0;
++        }
+ #ifdef CONFIG_DARWIN
+         if (!depth && s->eop_open && s->mtl && eg_metal_idle(s->mtl)) {
+             /* a fence waits in the open batch and the GPU has nothing to do: a long run held both back to its end */
+-- 
+2.50.1 (Apple Git-155)
+

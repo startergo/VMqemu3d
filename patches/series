@@ -259,3 +259,13 @@
 0139-qemu-evergreen-program-cache-folder.patch
 # 0140 2026-12-29: QEMU 03f14dbe2: texture cache limit by the Mac's memory — applies after 0139
 0140-qemu-evergreen-texture-limit.patch
+# 0141 2026-12-30: QEMU d69b88e8e: what AMD's Direct3D drivers ask of the card (VMvoodooW98 0041-0046, 0055) — applies after 0140
+0141-qemu-evergreen-direct3d-drivers.patch
+# 0142 2026-12-30: QEMU 5382e6b8e: what OpenGL 4.5 needs of the card (VMvoodooW98 0056) — applies after 0141
+0142-qemu-evergreen-opengl-4.5.patch
+# 0143 2026-12-30: QEMU 04ad50d19: texture queries and LOD, complete pipeline keys (VMvoodooW98 0066) — applies after 0142
+0143-qemu-evergreen-texture-queries.patch
+# 0144 2026-12-30: QEMU 800fbf89e: conditional draws, draw counts from memory (VMvoodooW98 0067) — applies after 0143
+0144-qemu-evergreen-conditional-draws.patch
+# 0145 2026-12-30: QEMU 783c84c65: COPY_DW waits only for the word it reads — applies after 0144
+0145-qemu-evergreen-copy-dw-wait.patch

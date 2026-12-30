@@ -1,0 +1,797 @@
+From d69b88e8eeb6b4465ae9bb54b6953480a3dda2e6 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 00:51:30 -0500
+Subject: [PATCH] ati-evergreen: what AMD's Direct3D drivers ask of the card
+
+- vertex fetches by semantic; an element that the program does not read writes nothing; DRAW_INDEX_IMMD;
+- colour targets with FAST_CLEAR and the eliminate-fast-clear draw;
+- transformed vertices (PA_CL_VTE_CNTL) are not divided by W again;
+- page flips in the command stream change the front there;
+- pipe and bank swizzle bits of tiled surfaces, SET_ALU_CONST's constant blocks, VS_PER_COMPONENT;
+- COLOR_32_32 as integers, FLT_TO_INT_RPI, PA_SU_VTX_CNTL's pixel centres;
+- draw-capture=0 records nothing.
+
+From VMvoodooW98 patches 0041 to 0046 and 0055, without its parts for the Windows pointer and the VGA core. The next
+commits need them.
+---
+ hw/display/ati-evergreen-metal.h  |  11 +-
+ hw/display/ati-evergreen-metal.m  |  69 ++++++-
+ hw/display/ati-evergreen-shader.c |  12 +-
+ hw/display/ati-evergreen-stub.c   | 320 ++++++++++++++++++++++++++++--
+ 4 files changed, 391 insertions(+), 21 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index 155b66b37..9069f6f8d 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -26,7 +26,8 @@ enum { EGM_BGRA8, EGM_RGBA8, EGM_R16, EGM_R8, EGM_RG8, EGM_B5G6R5, EGM_R32F, EGM
+         * (eg_metal_bc_native): host bytes are block rows, pitch = blocks per row x block bytes */
+        EGM_BC1, EGM_BC2, EGM_BC3, EGM_BC4, EGM_BC4S, EGM_BC5, EGM_BC5S,
+        /* signed normalised (CB_COLORn_INFO NUMBER_TYPE 1, SQ_TEX_RESOURCE WORD4 FORMAT_COMP_* 1) */
+-       EGM_RGBA8S, EGM_RG8S, EGM_R8S, EGM_RGBA16S, EGM_RG16S, EGM_R16S };
++       EGM_RGBA8S, EGM_RG8S, EGM_R8S, EGM_RGBA16S, EGM_RG16S, EGM_R16S,
++       EGM_RG32UI };
+ 
+ /* EGM_RGB10A2_UNP: the CPU-unpacked view of a FMT_10_10_10_2 (GL_RGB10 / GL_RGB10_A2) word image: an RGBA16
+  * unorm buffer whose Metal r, g, b, a hold the hardware components W, Z, Y, X (r = bits [31:22], g = [21:12],
+@@ -41,7 +42,9 @@ static inline int egm_snorm(int f)
+ }
+ 
+ /* integer formats: read and written as raw bits (no conversion, no blending) */
+-static inline int egm_is_int(int f) { return f == EGM_R32UI || f == EGM_RGBA32UI || f == EGM_R8UI || f == EGM_R16UI; }
++static inline int egm_is_int(int f) {
++    return f == EGM_R32UI || f == EGM_RG32UI || f == EGM_RGBA32UI || f == EGM_R8UI || f == EGM_R16UI;
++}
+ 
+ typedef struct EgMetalSurface {
+     uint64_t off;                   /* VRAM byte offset */
+@@ -385,6 +388,10 @@ int eg_metal_ds_plane_get(EgMetal *m, uint64_t key, int stencil, uint32_t *w, ui
+ /* fill depth buffer `zkey` (created at zw x zh when new, with `samples` when multisampled) with `value` */
+ int eg_metal_clear_depth(EgMetal *m, uint64_t zkey, uint32_t zw, uint32_t zh, int z16, int what, float value, uint32_t sval,
+                          uint32_t samples);
++/* a colour target's fast clear: when the first word of its CMASK (VRAM offset cmask) is 0, every tile cleared, the target
++ * at off gets the clear words and the CMASK word stops saying so; on the GPU, in the order of the draws */
++int eg_metal_fast_clear(EgMetal *m, uint64_t off, uint32_t pitch, uint32_t h, uint32_t bpp, uint64_t cmask,
++                        const uint32_t word[4]);
+ /* CB_COLOR_CONTROL MODE 3: average the samples of the multisampled surface `src` (samples from PA_SC_AA_CONFIG)
+  * into the single-sample target `dst`; < 0 fills why */
+ int eg_metal_resolve(EgMetal *m, const EgMetalSurface *src, uint32_t samples, const EgMetalSurface *dst,
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 4ce34fa56..8a2dbe02c 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -82,6 +82,7 @@ static uint64_t eg_hosttex_limit(void)
+     id<MTLTexture> dummy;           /* the colour attachment of depth-only draws (EGM_NONE) */
+     id<MTLTexture> dummy_ms;        /* the same, multisampled: the depth attachment's sample count (Metal: equal) */
+     id<MTLCommandBuffer> last;      /* the last committed draw, not yet waited for (see eg_metal_sync) */
++    id<MTLComputePipelineState> fclear[2];     /* eg_metal_fast_clear: the fill, the CMASK word */
+     id<MTLComputePipelineState> zcopy[3];  /* depth -> VRAM: [0] 16-bit unorm, [1] 32-bit float, [2] z24/2^24
+                                              (DB_Z_INFO FORMAT 2 — a D24S8 surface sampled by the D/S readback
+                                              extract as FMT_24_8) */
+@@ -216,6 +217,7 @@ static MTLPixelFormat fmt_of(int f)
+     case EGM_RGBA32F: return MTLPixelFormatRGBA32Float;
+     case EGM_R32UI: return MTLPixelFormatR32Uint;
+     case EGM_RGBA32UI: return MTLPixelFormatRGBA32Uint;
++    case EGM_RG32UI: return MTLPixelFormatRG32Uint;
+     case EGM_R8UI: return MTLPixelFormatR8Uint;
+     case EGM_R16UI: return MTLPixelFormatR16Uint;
+     case EGM_RGBA16F: return MTLPixelFormatRGBA16Float;
+@@ -684,7 +686,7 @@ static NSUInteger bpp_of_pf(MTLPixelFormat pf)
+     case MTLPixelFormatRG16Unorm: return 4;
+     case MTLPixelFormatR16Float: return 2;
+     case MTLPixelFormatRG16Float: return 4;
+-    case MTLPixelFormatRG32Float: return 8;
++    case MTLPixelFormatRG32Float: case MTLPixelFormatRG32Uint: return 8;
+     case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatRG11B10Float: case MTLPixelFormatRGB9E5Float: return 4;
+     case MTLPixelFormatRGBA16Snorm: return 8;
+     case MTLPixelFormatRGBA8Snorm: case MTLPixelFormatRG16Snorm: return 4;
+@@ -1539,7 +1541,13 @@ void eg_metal_flush(EgMetal *m)
+         cap_service(m);
+     }
+     if (m->pres_dirty && m->cur) {
+-        pres_snap_cp(m);
++        /* the open pass is closed before the snapshot takes its lock: closing one that fills the batch flushes, and
++         * that flush takes the snapshot itself (with the lock held here, it was locked twice and QEMU aborted:
++         * AquaMark3's scenes) */
++        enc_close(m);
++        if (m->pres_dirty && m->cur) {
++            pres_snap_cp(m);
++        }
+     }
+     flush_body(m);
+     if (req == 2) {
+@@ -2154,6 +2162,55 @@ int eg_metal_resolve(EgMetal *m, const EgMetalSurface *src, uint32_t samples, co
+     }
+ }
+ 
++static const char FCLEAR_MSL[] =
++    "#include <metal_stdlib>\n"
++    "using namespace metal;\n"
++    "struct P { uint off, pitch, cmask, bpp; uint4 w; };\n"
++    "kernel void fill(device uchar *v [[buffer(0)]], constant P &p [[buffer(1)]], uint2 g [[thread_position_in_grid]]) {\n"
++    "  if (*(device uint *)(v + p.cmask) != 0u) return;\n"
++    "  uint w = p.bpp == 1u ? (p.w.x & 255u) * 0x01010101u : p.bpp == 2u ? (p.w.x & 0xffffu) * 0x00010001u :\n"
++    "           p.bpp == 4u ? p.w.x : p.bpp == 8u ? p.w[g.x & 1u] : p.w[g.x & 3u];\n"
++    "  *(device uint *)(v + p.off + g.y * p.pitch + g.x * 4u) = w;\n"
++    "}\n"
++    "kernel void done(device uchar *v [[buffer(0)]], constant P &p [[buffer(1)]]) {\n"
++    "  if (*(device uint *)(v + p.cmask) == 0u) *(device uint *)(v + p.cmask) = 0xccccccccu;\n"
++    "}\n";
++
++int eg_metal_fast_clear(EgMetal *m, uint64_t off, uint32_t pitch, uint32_t h, uint32_t bpp, uint64_t cmask,
++                        const uint32_t word[4])
++{
++    @autoreleasepool {
++        if (!m->fclear[1]) {
++            NSError *err = nil;
++            id<MTLLibrary> lib = [[m->dev newLibraryWithSource:@(FCLEAR_MSL) options:nil error:&err] autorelease];
++            for (int i = 0; i < 2; i++) {
++                id<MTLFunction> fn = [[lib newFunctionWithName:i ? @"done" : @"fill"] autorelease];
++                m->fclear[i] = fn ? [m->dev newComputePipelineStateWithFunction:fn error:&err] : nil;
++            }
++            if (!m->fclear[0] || !m->fclear[1]) {
++                return -1;
++            }
++        }
++        struct { uint32_t off, pitch, cmask, bpp, w[4]; } p = {
++            (uint32_t)off, pitch, (uint32_t)cmask, bpp, { word[0], word[1], word[2], word[3] }
++        };
++        id<MTLCommandBuffer> cb = cb_begin(m);
++        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
++        if (!atomic_load(&m->no_fence)) [ce waitForFence:m->fence[m->nenc & 1]];
++        [ce setBuffer:m->vram offset:0 atIndex:0];
++        [ce setBytes:&p length:sizeof(p) atIndex:1];
++        [ce setComputePipelineState:m->fclear[0]];
++        [ce dispatchThreads:MTLSizeMake(pitch / 4, h, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
++        [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
++        [ce setComputePipelineState:m->fclear[1]];
++        [ce dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
++        if (!atomic_load(&m->no_fence)) [ce updateFence:m->fence[~m->nenc & 1]];
++        [ce endEncoding];
++        cb_end(m, cb);
++    }
++    return 0;
++}
++
+ /* wait for every committed draw */
+ void eg_metal_sync(EgMetal *m)
+ {
+@@ -4418,8 +4475,12 @@ static void cap_service(EgMetal *m)
+ void eg_metal_present_cfg(EgMetal *m, uint64_t off, uint32_t pitch, uint32_t w, uint32_t h)
+ {
+     os_unfair_lock_lock(&m->pres_lk);
+-    if (off != m->pres_off || pitch != m->pres_pitch || w != m->pres_w || h != m->pres_h) {
+-        m->pres_off = off; m->pres_pitch = pitch; m->pres_w = w; m->pres_h = h;
++    /* a page flip alone keeps the finished snapshots: they are earlier frames, and the newest one is the picture until
++     * the new front's is ready.  Dropped at each flip, a program flipping every 6 ms (DxDiag's Direct3D tests) left
++     * most refreshes with none: a slow or a black window */
++    m->pres_off = off;
++    if (pitch != m->pres_pitch || w != m->pres_w || h != m->pres_h) {
++        m->pres_pitch = pitch; m->pres_w = w; m->pres_h = h;
+         for (int k = 0; k < PRES_N; k++) {
+             m->psnap_seq[k] = 0;
+             m->psnap_serial[k] = 0;     /* (a pinned one is released by its compose; textures are resized when free) */
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 6e4753b88..ac46a9670 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -157,7 +157,8 @@ static const Op OPS[] = {
+     { "SIN", 0, 0x8d, 1, K_S }, { "COS", 0, 0x8e, 1, K_S }, { "MULLO_INT", 0, 0x8f, 2, K_S },
+     { "MULLO_UINT", 0, 0x91, 2, K_S }, { "MULHI_UINT", 0, 0x92, 2, K_S }, { "RECIP_UINT", 0, 0x94, 1, K_S },
+     { "FLT_TO_UINT", 0, 0x9a, 1, K_S }, { "INT_TO_FLT", 0, 0x9b, 1, K_S },
+-    { "UINT_TO_FLT", 0, 0x9c, 1, K_S }, { "FLT_TO_INT_FLOOR", 0, 0xb1, 1, K_V }, { "MOVA_INT", 0, 0xcc, 1, K_V },
++    { "UINT_TO_FLT", 0, 0x9c, 1, K_S }, { "FLT_TO_INT_FLOOR", 0, 0xb1, 1, K_V },
++    { "FLT_TO_INT_RPI", 0, 0xb0, 1, K_V }, { "MOVA_INT", 0, 0xcc, 1, K_V },
+     { "DOT4", 0, 0xbe, 2, K_4V },
+     { "DOT4_IEEE", 0, 0xbf, 2, K_4V }, { "CUBE", 0, 0xc0, 2, K_4V }, { "INTERP_XY", 0, 0xd6, 2, K_4V }, { "INTERP_ZW", 0, 0xd7, 2, K_4V }, { "INTERP_LOAD_P0", 0, 0xe0, 1, K_4V },
+     { "MULADD", 1, 0x14, 3, K_VS }, { "MULADD_M2", 1, 0x15, 3, K_VS }, { "MULADD_M4", 1, 0x16, 3, K_VS },
+@@ -342,6 +343,7 @@ static void op_expr(Ctx *c, char *out, size_t n, const Op *op, const char *a, co
+     else if (!strcmp(m, "SETGE_UINT")) E("as_type<float>((" FU("%s") " >= " FU("%s") ") ? -1 : 0)", a, b);
+     else if (!strcmp(m, "FLT_TO_INT")) E("as_type<float>((int)trunc(%s))", a);
+     else if (!strcmp(m, "FLT_TO_INT_FLOOR")) E("as_type<float>((int)floor(%s))", a);
++    else if (!strcmp(m, "FLT_TO_INT_RPI")) E("as_type<float>((int)floor(%s + 0.5f))", a);   /* nearest, .5 up */
+     else if (!strcmp(m, "FLT_TO_UINT")) E("as_type<float>((uint)trunc(%s))", a);
+     else if (!strcmp(m, "INT_TO_FLT")) E("((float)" FI("%s") ")", a);
+     else if (!strcmp(m, "UINT_TO_FLT")) E("((float)" FU("%s") ")", a);
+@@ -1014,7 +1016,7 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         ofs[0] = ofs[1] = 0;
+     }
+     if (c->stage == 1) {
+-        fail(c, "texture fetch in a fetch shader");
++        fail(c, "fetch instruction %08x %08x %08x in a fetch shader", w0, w1, w2);
+         return;
+     }
+     /* the vertex shader's textures are vt<k> / vsm<k> with vtsw / vtdim (float formats only: see the host) */
+@@ -3233,6 +3235,12 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+            "  /* homogeneous, without dividing by w: dividing and multiplying again moved vertices on the near plane\n"
+            "   * (z = -w) to either side of it, where they were clipped or failed GEQUAL 0, and w = 0 gave NaN.  The\n"
+            "   * usual viewport leaves x and y as they are, and z = -w gives exactly 0 (0.5 z + 0.5 w). */\n"
++           "  uint vf = uint(va.vscale.w);\n"
++           "  if (vf != 0u) {   /* the export is already divided by W (PA_CL_VTE_CNTL VTX_XY_FMT, VTX_Z_FMT), and its w\n"
++           "                     * is 1/W with VTX_W0_FMT clear: back to homogeneous */\n"
++           "    float iw = o.pos.w, W = (vf & 4u) == 0u ? iw : iw != 0.0f ? 1.0f / iw : 1.0f;\n"
++           "    o.pos = float4((vf & 1u) != 0u ? o.pos.xy * W : o.pos.xy, (vf & 2u) != 0u ? o.pos.z * W : o.pos.z, W);\n"
++           "  }\n"
+            "  float w = o.pos.w;\n"
+            "  float4 vk = float4(va.vscale.xy, va.voff.xy - va.vprect.xy) * 2.0f / va.vprect.zwzw;\n"
+            "  o.pos = float4(o.pos.x * vk.x + w * (vk.z - 1.0f), w * (1.0f - vk.w) - o.pos.y * vk.y,"
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 8e31fbc49..1225222c0 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -219,6 +219,7 @@ struct AtiEgStub {
+     /* PM4 state blocks kept for the draw capture: SET_CONTEXT_REG .. SET_CTL_CONST (opcodes 0x69..0x6f), indexed by
+      * the packet's dword offset */
+     uint32_t *st[7];
++    uint64_t alu_base;          /* the block SET_ALU_CONST's constants live in (LOAD_ALU_CONST of one word); 0: none */
+     uint32_t alu_pgm[2];        /* SQ_PGM_START_{PS,VS} when SET_ALU_CONST last wrote that stage's constants */
+     bool alu_vs_new;            /* SET_ALU_CONST wrote vertex constants since the last draw */
+     FILE *drw;                  /* <log>.draws: state + shaders + vertex buffers per draw (tools/eg-draws) */
+@@ -271,6 +272,9 @@ struct AtiEgStub {
+     /* deferred scratch write latency (perf line): queue -> apply, and Metal completion callback -> apply */
+     uint64_t st_lat_n, st_lat_sum, st_lat_max, st_bh_sum, st_bh_max;
+     int64_t notify_ns;
++    /* the CMASKs of fast-cleared colour targets, and whether the GPU wrote one since its target was last filled */
++    struct { uint64_t at; bool written; } fc[32];
++    uint32_t fc_n, fc_next;
+     uint32_t idraw_logged;      /* indexed draw packet opcodes already written to the packet log */
+     /* surface dumps (dump=N): when a draw into the scanout samples a different VRAM surface than the previous
+      * one, that surface and the textures of the recent draws into it are written to <log>.dump<n>-*.raw */
+@@ -383,6 +387,7 @@ struct AtiEgStub {
+     RAMFBState *ramfb;
+     DisplaySurface *fb_ds;
+     uint64_t fb_off;
++    uint32_t fb_crtc;               /* register offset of the CRTC that shows fb_off */
+     uint32_t fb_pitch, fb_w, fb_h;
+     uint8_t *fb_copy;               /* the published frame: VRAM rows + the hardware-cursor overlay */
+     int32_t scan_dirty[4];          /* x0 y0 x1 y1 of the scanout written by draws since the last refresh (x1 <= x0:
+@@ -433,7 +438,7 @@ struct AtiEgStub {
+     struct { uint64_t mc, len; char kind; } gin[24];   /* the memory the draw reads (grade line "in") */
+     uint32_t ngin;
+     struct { uint64_t addr, hash; uint32_t rep; } rb_last[16];
+-    char tr_geo[512];                /* the trace category's geometry line for the draw (formatted only while it prints) */
++    char tr_geo[768];                /* the trace category's geometry line for the draw (formatted only while it prints) */
+     bool fb_inval;
+     int64_t t0;
+     Notifier exit_notifier;
+@@ -967,6 +972,9 @@ static void eg_vram_written(AtiEgStub *s, uint64_t off, uint64_t len)
+ 
+ static void eg_pend(AtiEgStub *s, uint64_t off, uint64_t len)
+ {
++    for (uint32_t i = 0; i < s->fc_n; i++) {
++        s->fc[i].written |= s->fc[i].at - off < len;
++    }
+     eg_vram_written(s, off, len);
+     eg_cpuw_set(off, len, false);       /* a GPU write: the pages it covers whole are GPU-sourced now */
+ #ifdef CONFIG_DARWIN
+@@ -1221,6 +1229,36 @@ static const char *eg_pm4_name(unsigned op)
+     }
+ }
+ 
++
++/* a page flip in the command stream (AMD's Windows driver writes GRPH_PRIMARY_SURFACE_ADDRESS_HIGH, then
++ * GRPH_PRIMARY_SURFACE_ADDRESS, with the CP): the front changes here, between the draws before and after it.  Left to
++ * the next refresh, the draws of the next frame, into the buffer that was the front, still counted as draws into the
++ * scanout, and the window got pictures of a frame being drawn: DxDiag's cube with faces missing, or black. */
++static void eg_cp_flip(AtiEgStub *s)
++{
++    uint32_t o = s->fb_crtc;
++    uint32_t ctl = ldl_le_p(&s->regs[0x6804 + o]);
++    uint64_t a, mc = ((uint64_t)(ldl_le_p(&s->regs[0x681c + o]) & 0xff) << 32) |
++                     (ldl_le_p(&s->regs[0x6810 + o]) & ~0xffu);
++
++    if (!s->fb_pitch || (ldl_le_p(&s->regs[0x6818 + o]) & 0x7fff) * 4 != s->fb_pitch || (ctl & 3) != 2 ||
++        (ldl_le_p(&s->regs[0x6834 + o]) & 0x7fff) != s->fb_w || (ldl_le_p(&s->regs[0x6838 + o]) & 0x7fff) != s->fb_h ||
++        eg_xlate(s, mc, &a) != EG_MEM_VRAM || a + (uint64_t)s->fb_pitch * s->fb_h > (uint64_t)s->vram_mb * MiB) {
++        return;             /* a mode change: the next refresh takes it whole */
++    }
++    s->fb_off = a;
++#ifdef CONFIG_DARWIN
++    if (s->mtl && qatomic_read(&s->present_metal) && s->pres_on_screen) {
++        s->scan_seq = eg_metal_seq(s->mtl);
++        eg_metal_present_cfg(s->mtl, a, s->fb_pitch, s->fb_w, s->fb_h);
++        eg_metal_present_mark(s->mtl);
++        s->pres_cpu_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);    /* (this snapshot is whole) */
++        return;
++    }
++#endif
++    s->scan_full = true;
++}
++
+ /* a scratch register value the guest may see now: the register and, when SCRATCH_UMSK enables it, its memory copy */
+ static void eg_scratch_apply(AtiEgStub *s, uint32_t reg, uint32_t v)
+ {
+@@ -1382,10 +1420,14 @@ static void eg_cp_reg(AtiEgStub *s, uint32_t reg, uint32_t v)
+             return;
+         }
+         eg_reg_write(s, reg, v, 4, " cp");
++        if (reg == 0x6810 + s->fb_crtc) {
++            eg_cp_flip(s);
++        }
+     }
+ }
+ 
+ static void eg_cp_buffer(AtiEgStub *s, const uint32_t *d, uint32_t n, uint64_t mc, int depth);
++static uint32_t eg_unswizzle(AtiEgStub *s, uint32_t base, uint32_t mode, uint32_t banks);
+ 
+ /* once a second of wall time: where the device spent it (all values for that interval) */
+ static void eg_perf(AtiEgStub *s)
+@@ -1887,7 +1929,7 @@ static uint32_t eg_grade_bpp(int f)
+ {
+     static const uint8_t b[] = { [EGM_BGRA8] = 4, [EGM_RGBA8] = 4, [EGM_R16] = 2, [EGM_R8] = 1, [EGM_RG8] = 2,
+                                  [EGM_B5G6R5] = 2, [EGM_R32F] = 4, [EGM_RGBA32F] = 16, [EGM_R32UI] = 4,
+-                                 [EGM_RGBA32UI] = 16, [EGM_R8UI] = 1, [EGM_RGBA16F] = 8, [EGM_BGR5A1] = 2,
++                                 [EGM_RGBA32UI] = 16, [EGM_RG32UI] = 8, [EGM_R8UI] = 1, [EGM_RGBA16F] = 8, [EGM_BGR5A1] = 2,
+                                  [EGM_ABGR4] = 2, [EGM_A1BGR5] = 2,
+                                  [EGM_RGBA16] = 8, [EGM_RGBA8S] = 4, [EGM_RG8S] = 2, [EGM_R8S] = 1,
+                                  [EGM_RGBA16S] = 8, [EGM_RG16S] = 4, [EGM_R16S] = 2 };
+@@ -2490,6 +2532,10 @@ static int eg_tex_fmt_u(uint32_t f, uint32_t num, uint32_t *bpp)
+         *bpp = 16;
+         return EGM_RGBA32UI;
+     }
++    if (f == 0x1d && num == 1) {
++        *bpp = 8;
++        return EGM_RG32UI;
++    }
+     if (f == 0x0d && num == 1) {
+         *bpp = 4;
+         return EGM_R32UI;
+@@ -2713,6 +2759,62 @@ static void eg_cbf_check(AtiEgStub *s)
+     s->cbf_seen = n;
+ }
+ 
++#ifdef CONFIG_DARWIN
++static int eg_cb_format(uint32_t info, uint32_t osw[4], uint32_t *bpp, char *why, size_t why_len);
++
++/* CB_COLOR0_INFO FAST_CLEAR [17] (evergreend.h): the driver clears such a target by writing 0, "tile cleared", over its
++ * CMASK (CB_COLOR0_CMASK) with a draw, the colour being in CB_COLOR0_CLEAR_WORD0..3; draws go over that, and one with
++ * CB_COLOR_CONTROL MODE 2, eliminate fast clear, puts the colour into the tiles nobody drew before the picture is shown
++ * or sampled (Catalyst 14.4 on Windows XP, every Direct3D frame). The targets here are plain pixels: the whole target is
++ * filled before the first draw after the CMASK was written, if it says cleared then. Which CMASK word belongs to which
++ * tile is not modelled: its first word stands for all, as the driver writes it whole. */
++static void eg_fast_clear(AtiEgStub *s, uint32_t info)
++{
++    uint64_t mc = (uint64_t)CTX(0x28c7c) << 8;
++    int64_t off = eg_vram_off(s, (uint64_t)CTX(0x28c60) << 8), cm = mc ? eg_vram_off(s, mc) : -1;
++    uint32_t osw[4], bpp = 0, i;
++    char why[256];
++
++    if (off < 0 || cm < 0 || (CTX(0x28c04) & 3) || eg_cb_format(info, osw, &bpp, why, sizeof(why)) < 0 || !bpp) {
++        snprintf(why, sizeof(why), "fast clear not done: target %08x00 CMASK %08x00 INFO %08x", CTX(0x28c60), CTX(0x28c7c),
++                 info);
++        eg_note(s, why);
++        return;
++    }
++    uint32_t pitch = ((CTX(0x28c64) & 0x7ff) + 1) * 8 * bpp;
++    uint64_t len = ((uint64_t)(CTX(0x28c68) & 0x3fffff) + 1) * 64 * bpp;
++    off += (int64_t)(CTX(0x28c6c) & 0x7ff) * len;
++    if (off + len > (uint64_t)s->vram_mb * MiB) {
++        return;
++    }
++    for (i = 0; i < s->fc_n && s->fc[i].at != (uint64_t)cm; i++) {
++    }
++    if (i == s->fc_n) {         /* a new one: what it says is not known here */
++        i = s->fc_n < ARRAY_SIZE(s->fc) ? s->fc_n++ : s->fc_next++ % ARRAY_SIZE(s->fc);
++        s->fc[i].at = cm;
++        s->fc[i].written = true;
++    }
++    if (!s->fc[i].written) {
++        return;
++    }
++    const uint32_t word[4] = { CTX(0x28c8c), CTX(0x28c90), CTX(0x28c94), CTX(0x28c98) };
++    if (eg_metal_fast_clear(s->mtl, off, pitch, len / pitch, bpp, cm, word)) {
++        eg_note(s, "fast clear not done: no Metal pipeline");
++        return;
++    }
++    eg_pend(s, off, len);
++    eg_pend(s, cm, 4);
++    s->fc[i].written = false;
++    if (s->fb_pitch && (uint64_t)off < s->fb_off + (uint64_t)s->fb_pitch * s->fb_h && s->fb_off < off + len) {
++        s->scan_seq = eg_metal_seq(s->mtl);
++        if (qatomic_read(&s->present_metal)) {
++            eg_metal_present_mark(s->mtl);
++        }
++        s->scan_full = true;
++    }
++}
++#endif
++
+ /*
+  * The Metal depth buffer for DB_Z_WRITE_BASE `zb` written to VRAM there, linear (this device's surface convention)
+  * with DB_DEPTH_SIZE's pitch: DB_Z_INFO FORMAT 1 Z_16 as 16-bit unorm, 3 Z_32_FLOAT as float; Z_24 is not written
+@@ -3887,6 +3989,11 @@ static int eg_cb_format(uint32_t info, uint32_t osw[4], uint32_t *bpp, char *why
+     } else if (fmt == 0x0d && swap == 0) {
+         f = num == 7 ? EGM_R32F : EGM_R32UI;   /* COLOR_32: NUMBER_FLOAT, or UINT / SINT bits */
+         *bpp = 4;
++    } else if (fmt == 0x1d && swap == 0 && (num == 4 || num == 5)) {
++        /* COLOR_32_32 UINT: Catalyst 14.4 uploads the 8-byte blocks of a compressed texture as these (AquaMark3's DXT1
++         * textures, CB_COLOR0_INFO 00504274 / 00504474: refused, they showed whatever was there before) */
++        f = EGM_RG32UI;
++        *bpp = 8;
+     } else if (fmt == 0x22 && swap == 0) {
+         f = num == 7 ? EGM_RGBA32F : EGM_RGBA32UI;   /* COLOR_32_32_32_32 */
+         *bpp = 16;
+@@ -3992,6 +4099,46 @@ static uint32_t eg_poly_gix(uint32_t j, uint32_t k, uint32_t prim, uint32_t coun
+            lduw_le_p((uint16_t *)(ixb + va_idx[2]) + c);
+ }
+ 
++/* Vertex fetches by semantic (SQ_VTX_WORD0 VTX_INST 1; Catalyst 14.4 on Windows XP): word 1 [7:0] is a SEMANTIC_ID, and
++ * the entry of SQ_VTX_SEMANTIC_0..31 (0x28380..) that holds it names the register, entry n being GPR n + 1 (GPR 0 holds
++ * the vertex and instance numbers). In a copy of the program each becomes the plain fetch (VTX_INST 0) into that
++ * register, so the program's key and its translation know one form. Clauses: CF words of 8 bytes, CF_INST [29:22] 1 TC
++ * or 2 VC, ADDR in 8 bytes, COUNT [15:10] + 1 instructions of 16 bytes; END_OF_PROGRAM [21], RETURN 0x14. */
++static void eg_sem_fetch(AtiEgStub *s, uint8_t *p, size_t len)
++{
++    for (size_t cf = 0; cf + 8 <= len; cf += 8) {
++        uint32_t w0 = ldl_le_p(p + cf), w1 = ldl_le_p(p + cf + 4), inst = (w1 >> 22) & 0xff;
++        if (inst == 1 || inst == 2) {
++            size_t at = (size_t)(w0 & 0xffffff) * 8, n = ((w1 >> 10) & 0x3f) + 1;
++            /* (three words of an instruction count: a kept program ends with the last one's third word.  With 16 bytes
++             * asked for, its last fetch stayed as it was, no comparison ever matched, and every draw read and hashed
++             * its programs again: 0.9 ms a draw, AquaMark3's loading screen at a few frames a second) */
++            for (; n && at + 12 <= len; n--, at += 16) {
++                uint32_t v0 = ldl_le_p(p + at), v1 = ldl_le_p(p + at + 4);
++                if ((v0 & 0x1f) != 1) {
++                    continue;
++                }
++                /* no entry: the program does not read that element (a normal without lighting), and the fetch writes
++                 * nothing (every DST_SEL [20:9] 7, masked).  Refused, AquaMark3 was a black screen */
++                uint32_t to = 7u << 9 | 7u << 12 | 7u << 15 | 7u << 18, keep = ~(0xffu | 0xfffu << 9);
++                for (uint32_t e = 0; e < 32; e++) {
++                    if ((CTX(0x28380 + 4 * e) & 0xff) == (v1 & 0xff)) {
++                        to = e + 1;
++                        keep = ~0xffu;
++                        break;
++                    }
++                }
++                stl_le_p(p + at, v0 & ~0x1fu);
++                stl_le_p(p + at + 4, (v1 & keep) | to);
++            }
++        }
++        if (inst == 0x14 || (!(w1 >> 29 & 1) && (w1 >> 21 & 1))) {      /* (bit 29: an ALU clause, no END_OF_PROGRAM) */
++            break;
++        }
++    }
++}
++
++
+ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw);
+ 
+ /* ---- render-target dump (permanent diagnostic, docs/diagnostics.md) -------------------------------------------
+@@ -4008,7 +4155,7 @@ static uint32_t eg_rtd_bpp(int fmt)
+     case EGM_R8: case EGM_R8UI: case EGM_R8S: return 1;
+     case EGM_R16S: case EGM_RG8S:
+     case EGM_R16: case EGM_RG8: case EGM_B5G6R5: case EGM_BGR5A1: case EGM_ABGR4: case EGM_A1BGR5: return 2;
+-    case EGM_RGBA16F: case EGM_RGBA16: case EGM_RGBA16S: return 8;
++    case EGM_RGBA16F: case EGM_RGBA16: case EGM_RGBA16S: case EGM_RG32UI: return 8;
+     case EGM_RGBA32F: case EGM_RGBA32UI: return 16;
+     default: return 4;
+     }
+@@ -4351,6 +4498,31 @@ static void eg_set_rtdump(Object *obj, const char *value, Error **errp)
+     }
+ }
+ 
++/* The address of a 2D-tiled surface carries a pipe and bank swizzle in the bits below its alignment (the macro tile:
++ * pipes x banks x 256 bytes at least); the chip exclusive-ors them into the pipe and bank of each tile.  Surfaces here
++ * are plain rows, so a swizzle is no part of the address: added to it, the rows ran past the surface's end into the
++ * next one.  Catalyst 14.4 gives textures bank swizzle 7 (3800): the top 28 rows of DxDiag's 256x256 logo landed on
++ * its mip levels, which overwrote its bottom ones.  The 10.6 driver's addresses have none. */
++static uint32_t eg_unswizzle(AtiEgStub *s, uint32_t base, uint32_t mode, uint32_t banks)
++{
++    /* base in units of 256 bytes; GB_ADDR_CONFIG [2:0] log2 of the pipes; banks: the surface's NUM_BANKS, 2 << n */
++    return mode == 4 || mode == 7 ? base & ~(((2u << (banks & 3)) << (ldl_le_p(&s->regs[0x98f8]) & 7)) - 1) : base;
++}
++
++/* the bound targets' addresses, before a draw: CB_COLORn BASE by INFO ARRAY_MODE [11:8] and ATTRIB NUM_BANKS [11:10];
++ * the depth and stencil bases by DB_Z_INFO ARRAY_MODE [7:4] and NUM_BANKS [13:12] */
++static void eg_unswizzle_targets(AtiEgStub *s)
++{
++    uint32_t z = CTX(0x28040);
++
++    for (uint32_t r = 0; r < 8 * 0x3c; r += 0x3c) {
++        CTX(0x28c60 + r) = eg_unswizzle(s, CTX(0x28c60 + r), (CTX(0x28c70 + r) >> 8) & 0xf, CTX(0x28c74 + r) >> 10);
++    }
++    for (uint32_t r = 0x28048; r <= 0x28054; r += 4) {
++        CTX(r) = eg_unswizzle(s, CTX(r), (z >> 4) & 0xf, z >> 12);
++    }
++}
++
+ /* every draw, one line in <log>.trace (first `trace` draws): what it targets, reads, runs, and what became of it */
+ static void eg_draw_exec(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+ {
+@@ -4359,6 +4531,7 @@ static void eg_draw_exec(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+     s->grade_snap = s->grade_done = false;
+     s->grade_why = "no colour target";
+     s->ngin = 0;
++    eg_unswizzle_targets(s);
+     eg_draw_exec1(s, d, ndw);
+     if (eg_on(s, EGD_GRADE) && !s->grade_done && s->grade_lines < 100000) {
+         s->grade_lines++;
+@@ -4637,8 +4810,12 @@ static uint32_t eg_ps_in_route(AtiEgStub *s, int i)
+     if (gen && i >= nint && i < nint + gen) {
+         return 0x2000 | (2u << 1) | (3u << 4) | (2u << 7) | (3u << 10);   /* (s, t, s, t) */
+     }
+-    for (int j = 0; j < EGX_MAX_PARAM && j < 40; j++) {
+-        if (((CTX(0x2861c + 4 * (j / 4)) >> (8 * (j % 4))) & 0xff) == sem) {
++    for (int j = 0; j < EGX_MAX_PARAM && j < (CTX(0x286c4) & 1 ? 10 : 40); j++) {
++        /* SPI_VS_OUT_CONFIG [0] VS_PER_COMPONENT: SPI_VS_OUT_ID_j names the four components of export j alone.
++         * Catalyst 14.4's copies set it: read as four exports, the second one (the text blend's place in the
++         * background) was not found, and every pixel took the corner texel: black boxes behind window titles */
++        uint32_t id = CTX(0x286c4) & 1 ? CTX(0x2861c + 4 * j) : CTX(0x2861c + 4 * (j / 4)) >> (8 * (j % 4));
++        if ((id & 0xff) == sem) {
+             return j;
+         }
+     }
+@@ -4949,6 +5126,10 @@ static void eg_so_exec(AtiEgStub *s, EgProg *pg, uint32_t count, uint64_t ixa, u
+     md.msl = pg->msl;
+     md.cf = s->st[1];
+     md.va.idx[1] = CTX(0x28408);        /* VGT_INDX_OFFSET */
++    if (op == 0x2e) {
++        eg_refuse(s, "streamout with the indices in the packet");
++        return;
++    }
+     if (op != 0x2d) {
+         uint32_t isz = (s->index_type & 3) == 1 ? 4 : 2;
+         size_t len = (size_t)count * isz;
+@@ -5308,6 +5489,7 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+      * relocates them; the count position is the PM4 layout, logged below for the first packets) */
+     uint32_t count;
+     uint64_t ixa = 0;
++    const uint32_t *imm = NULL;     /* the indices, when the packet holds them */
+     if (op == 0x2d && ndw >= 3) {
+         count = d[1];
+     } else if (op == 0x2b && ndw >= 5) {
+@@ -5322,6 +5504,10 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+          * the base vertex itself is VGT_INDX_OFFSET, as for DRAW_INDEX */
+         ixa = s->index_base + (uint64_t)d[2] * ((s->index_type & 3) == 1 ? 4 : 2);
+         count = d[3];
++    } else if (op == 0x2e && ndw >= 3 && ((uint64_t)d[1] * ((s->index_type & 3) == 1 ? 4 : 2) + 3) / 4 <= ndw - 3) {
++        /* DRAW_INDEX_IMMD: count, initiator, then the indices themselves (Catalyst 14.4 on Windows XP: DxDiag's cube) */
++        count = d[1];
++        imm = d + 3;
+     } else {
+         snprintf(why, sizeof(why), "draw packet %#x (%u dwords)", op, ndw);
+         eg_refuse(s, why);
+@@ -5712,6 +5898,9 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         for (int k = 0; k < 5 && same; k++) {
+             if (pa->n[k]) {
+                 eg_mem_rw(s, at[k], cur[k], pa->n[k], false);
++                if (k < 2) {
++                    eg_sem_fetch(s, cur[k], pa->n[k]);      /* as the kept copy; other semantics are other programs */
++                }
+                 same = !memcmp(cur[k], pa->b[k], pa->n[k]);
+             }
+         }
+@@ -5734,6 +5923,8 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+     if (fsa) {
+         eg_mem_rw(s, fsa, fs, sizeof(fs), false);
+     }
++    eg_sem_fetch(s, fs, sizeof(fs));
++    eg_sem_fetch(s, vs, sizeof(vs));
+     key = eg_fnv(fs, sizeof(fs), eg_fnv(ps, sizeof(ps), eg_fnv(vs, sizeof(vs), 0xcbf29ce484222325ull)));
+     key = eg_fnv((const uint8_t *)&lch, sizeof(lch), key);
+     if (md.rop) {   /* the translation depends on the logic-op code: same program bytes, distinct variants */
+@@ -5893,7 +6084,7 @@ have_programs:
+             }
+         }
+     }
+-    if (pg->ncap < 4 && s->draws >= s->draw_cap) {
++    if (s->draw_cap && pg->ncap < 4 && s->draws >= s->draw_cap) {      /* draw-capture=0: none (3DMark06 left 3.8 GB) */
+         pg->ncap++;
+         s->cap_force = true;
+         eg_cap_draw(s, d, ndw);
+@@ -6045,12 +6236,19 @@ have_programs:
+      * hardware writes CB_COLOR1).  Handled at the draw call below by a resolve pass of its own: the mode gate
+      * lets it by, and the target geometry comes from the CB_COLOR1 registers (CB_COLORn_* + 0x3c n). */
+     bool resolve = !depth_only && ((ctl >> 4) & 7) == 3;
++    if (!depth_only && (info & (1u << 17))) {
++        eg_fast_clear(s, info);
++    }
++    if (!depth_only && ((ctl >> 4) & 7) == 2) {     /* eliminate fast clear: that was all of it */
++        s->draws_done++;
++        return;
++    }
+     if (!resolve && !depth_only && (((ctl >> 4) & 7) != 1 || (md.rop == 0 && ((ctl >> 16) & 0xff) != 0xcc) ||
+         (((info >> 12) & 7) != 0 && !((fmt == 0x0d || fmt == 0x22) && (num == 4 || num == 5 || num == 7)) &&
+          !((fmt == 0x20 || fmt == 0x23 || fmt == 0x0e) && num == 7) &&
+          !((fmt == 0x06 || fmt == 0x10 || fmt == 0x1e || fmt == 0x16) && num == 7) &&
+          !(fmt == 0x1c && num == 7) &&
+-         !((fmt == 0x01 || fmt == 0x05) && (num == 4 || num == 5)) &&
++         !((fmt == 0x01 || fmt == 0x05 || fmt == 0x1d) && (num == 4 || num == 5)) &&
+          !((fmt == 0x1a || fmt == 0x07 || fmt == 0x01 || fmt == 0x05 || fmt == 0x0f || fmt == 0x1f) && num == 1)))) {
+         const char *clause = ((ctl >> 4) & 7) != 1 ? "mode" :
+                              (md.rop == 0 && ((ctl >> 16) & 0xff) != 0xcc) ? "rop3-pattern" : "number-type";
+@@ -6450,7 +6648,20 @@ have_programs:
+             md.va.vscale[k] = 1.0f;
+             md.va.voff[k] = 0.0f;
+         }
++        /* PA_SU_VTX_CNTL (0x28c08 on Evergreen) PIX_CENTER [0]: 1, the pixel centres are at halves (OpenGL, and Metal);
++         * 0, at whole numbers (Direct3D 9: Catalyst 14.4 on Windows XP sets 2c for every 3D draw).  Metal's stay at
++         * halves, so the positions move by half a pixel.  Without it a full-screen rectangle from -0.5 missed the last
++         * column and row, and 3DMark06's HDR tests blurred what was in them over the picture.  The position a pixel
++         * shader reads is at halves either way: the driver's vPos programs subtract 0.5 themselves */
++        if (k < 2 && !(CTX(0x28c08) & 1)) {
++            md.va.voff[k] += 0.5f;
++        }
+     }
++    /* VTX_XY_FMT [8], VTX_Z_FMT [9]: x, y and z come divided by W; VTX_W0_FMT [10] clear: w is 1/W.  Direct3D's
++     * transformed vertices (XYZRHW) reach the driver so (VTE 0x300; DxDiag's Direct3D 7 cube, w 0.167: divided by it
++     * once more the cube was far outside the target).  The other users of the bits export w = 1.  RECTLIST corners
++     * stay as they are */
++    md.va.vscale[3] = prim != 0x11 && (vte & 0x300) ? ((vte >> 8) & 3) | (vte & 0x400 ? 0 : 4) : 0;
+     /* the viewport rect in window coordinates: Metal's clip volume.  The guest PA clips x/y at NDC 1,
+      * i.e. at its viewport rect = voff +- |vscale| (RECTLIST excluded above: its corners are absolute
+      * window coords with vscale/voff forced to 1/0, so it keeps the full-target mapping) */
+@@ -6591,7 +6802,14 @@ have_programs:
+             vr[2] = io + count - 1;
+         } else {
+             uint32_t isz = (s->index_type & 3) == 1 ? 4 : 2, mn = UINT32_MAX, mx = 0;
+-            if (eg_ix_range(s, ixa, count, isz, CTX(0x28a94) & 1, CTX(0x2840c), &mn, &mx)) {
++            for (uint32_t i = 0; imm && i < count; i++) {
++                uint32_t v = isz == 4 ? imm[i] : lduw_le_p((const uint8_t *)imm + 2 * i);
++                if (!(CTX(0x28a94) & 1) || v != CTX(0x2840c)) {
++                    mn = MIN(mn, v);
++                    mx = MAX(mx, v);
++                }
++            }
++            if (imm || eg_ix_range(s, ixa, count, isz, CTX(0x28a94) & 1, CTX(0x2840c), &mn, &mx)) {
+                 if (mn <= mx && (uint64_t)mx + io <= UINT32_MAX) {
+                     vr[0] = 1;
+                     vr[1] = mn + io;
+@@ -6660,9 +6878,15 @@ have_programs:
+     if (op != 0x2d) {
+         uint32_t isz = (s->index_type & 3) == 1 ? 4 : 2;
+         size_t len = (size_t)count * isz;
+-        eg_cap_mem(s, "IBUF", ixa, len, false);
+-        eg_grade_in(s, 'i', ixa, len);
+-        int64_t io = eg_vram_flat(s, ixa, len);
++        int64_t io = -1;
++        if (imm) {
++            ixb = g_malloc(MAX(len, 16));
++            memcpy(ixb, imm, len);
++        } else {
++            eg_cap_mem(s, "IBUF", ixa, len, false);
++            eg_grade_in(s, 'i', ixa, len);
++            io = eg_vram_flat(s, ixa, len);
++        }
+         if (io >= 0 && qatomic_read(&s->vb_copy)) {
+             uint64_t a1 = ixa, o1 = io;
+             uint32_t l1 = len, lay1;
+@@ -6677,7 +6901,7 @@ have_programs:
+         } else if (io >= 0) {      /* read in place through the VRAM buffer at byte offset idx[2] */
+             md.ix_vram = 1;
+             md.va.idx[2] = io;
+-        } else if (len > 64 * MiB || !eg_mem_rw(s, ixa, (ixb = g_malloc(MAX(len, 16))), len, false)) {
++        } else if (!imm && (len > 64 * MiB || !eg_mem_rw(s, ixa, (ixb = g_malloc(MAX(len, 16))), len, false))) {
+             snprintf(why, sizeof(why), "index buffer %010" PRIx64 " x %u (%u bytes each) not readable", ixa, count,
+                      isz);
+             eg_refuse(s, why);
+@@ -7796,7 +8020,27 @@ have_programs:
+                           CTX(0x28030), CTX(0x28034), CTX(0x28240), CTX(0x28244), CTX(0x28204), CTX(0x28208),
+                           CTX(0x28200), CTX(0x28250), CTX(0x28254), CTX(0x2820c), CTX(0x28210), CTX(0x28214),
+                           CTX(0x28218), CTX(0x2821c), CTX(0x28220), CTX(0x28224), CTX(0x28228), CTX(0x2822c));
+-        } else if (md.vb && md.vb_len >= 16) {
++        } else if (prim == 0x11 && s->alu_base) {
++            /* AMD's Windows driver: its rectangles' corners and texture coordinates are the VS constants c0..c7 */
++            const float *vc = (const float *)md.cf + 1024;
++            o += snprintf(s->tr_geo + o, sizeof(s->tr_geo) - o, "  geo rect");
++            for (int k = 0; k < 8; k++) {
++                o += snprintf(s->tr_geo + o, sizeof(s->tr_geo) - o, " %g,%g", vc[4 * k], vc[4 * k + 1]);
++            }
++            if (md.ntex > 1) {      /* the second texture's coordinates, words and sampler */
++                const uint32_t *w1 = &s->st[4][pg->psb.tex_res[1] * 8], *s1 = &s->st[5][pg->psb.tex_samp[1] * 3];
++                const uint32_t *w0 = &s->st[4][pg->psb.tex_res[0] * 8], *s0 = &s->st[5][pg->psb.tex_samp[0] * 3];
++                o += snprintf(s->tr_geo + o, sizeof(s->tr_geo) - o, " 2nd %g,%g %g,%g slot0 r%d %08x %08x %08x %08x s %08x %08x"
++                              " slot1 r%d %08x %08x %08x %08x s %08x %08x", vc[32], vc[33], vc[40], vc[41],
++                              pg->psb.tex_res[0], w0[0], w0[1], w0[2], w0[4], s0[0], s0[1],
++                              pg->psb.tex_res[1], w1[0], w1[1], w1[2], w1[4], s1[0], s1[1]);
++            }
++            const float *pc = (const float *)md.cf;
++            o += snprintf(s->tr_geo + o, sizeof(s->tr_geo) - o, " | cc %08x blend %08x mask %x scr %08x %08x pc %g %g %g %g",
++                          CTX(0x28808), CTX(0x28780), CTX(0x28238), CTX(0x28250), CTX(0x28254), pc[0], pc[1], pc[2], pc[3]);
++        } else if (md.vb && md.vb_len >= 16 && md.va.vbo[0] <= md.vb_len - 16) {
++            /* (a window of the buffer, eg_vb_window, has its start below the copy: vbo then wraps, and the first
++             * vertices are not there) */
+             const float *vf = (const float *)((const uint8_t *)md.vb + md.va.vbo[0]);
+             uint32_t st = md.va.vbs[0] ? md.va.vbs[0] : 16, nv = MIN(8u, (uint32_t)((md.vb_len - md.va.vbo[0]) / st));
+             o += snprintf(s->tr_geo + o, sizeof(s->tr_geo) - o, "  geo vb stride %u", st);
+@@ -7804,6 +8048,13 @@ have_programs:
+                 const float *q = (const float *)((const uint8_t *)vf + k * st);
+                 o += snprintf(s->tr_geo + o, sizeof(s->tr_geo) - o, " %g,%g|%g,%g", q[0], q[1], q[2], q[3]);
+             }
++            if (o < (int)sizeof(s->tr_geo) - 130) {
++#define eg_ctxf(r) (((union { uint32_t u; float f; }){ .u = CTX(r) }).f)
++                /* PA_CL_VTE_CNTL, PA_CL_CLIP_CNTL, the viewport's x and y, and PA_SU_VTX_CNTL */
++                o += snprintf(s->tr_geo + o, sizeof(s->tr_geo) - o, " | vte %x clip %x vp %g %g %g %g vtx %x",
++                              CTX(0x28818), CTX(0x28810), eg_ctxf(0x2843c), eg_ctxf(0x28440),
++                              eg_ctxf(0x28444), eg_ctxf(0x28448), CTX(0x28c08));
++            }
+         }
+         if (o) {
+             snprintf(s->tr_geo + MIN(o, (int)sizeof(s->tr_geo) - 2), 2, "\n");
+@@ -8448,6 +8699,28 @@ static void eg_cp_type3(AtiEgStub *s, const uint32_t *d, uint32_t cnt, int depth
+         /* LOAD_{CONFIG,CONTEXT,ALU_CONST,BOOL_CONST,LOOP_CONST,RESOURCE,SAMPLER,CTL_CONST}: base lo, base hi[7:0],
+          * then (dword offset, dword count) pairs; the values are the memory image at base + offset * 4 (Apple's
+          * GL driver loads its shader and draw state this way) */
++        if (op == 0x62) {
++            s->alu_base = 0;
++            if (cnt == 1) {
++                /* LOAD_ALU_CONST with one word, an address in units of 256 bytes: the block of 512 constants that
++                 * SET_ALU_CONST writes and the programs read from here on.  Catalyst 14.4 gives the application one
++                 * and its own copies another, and sends only what changed: with one set for all, the corners of the
++                 * copy before each frame replaced c0..c7 of the application (DxDiag's Direct3D 8 and 9 cubes were lit
++                 * red: c1 is their emissive colour) */
++                uint32_t le[2048];
++
++                s->alu_base = (uint64_t)b[0] << 8;
++                if (eg_mem_rw(s, s->alu_base, le, sizeof(le), false)) {
++                    for (uint32_t i = 0; i < ARRAY_SIZE(le); i++) {
++                        s->st[1][i] = le32_to_cpu(le[i]);
++                    }
++                    s->alu_vs_new = true;
++                } else {
++                    s->alu_base = 0;
++                    eg_note(s, "LOAD_ALU_CONST: the block is not readable");
++                }
++            }
++        }
+         if (cnt >= 2) {
+             /* the base is also where SET_* of this type are shadowed (CONTEXT_CONTROL SHADOW_ENABLE): Apple's
+              * driver saves state with SETs and restores it with LOADs, so the CP must keep the shadow */
+@@ -8498,6 +8771,15 @@ static void eg_cp_type3(AtiEgStub *s, const uint32_t *d, uint32_t cnt, int depth
+                 s->st[op - 0x69][ix] = b[i];
+             }
+         }
++        if (op == 0x6d) {               /* textures (WORD7 TYPE 2): ARRAY_MODE is WORD1 [31:28], NUM_BANKS WORD7 [17:16] */
++            for (uint32_t r = ((b[0] & 0xffff) + 7) & ~7u; r + 8 <= (b[0] & 0xffff) + cnt - 1 && r + 8 <= EG_ST_N; r += 8) {
++                uint32_t *w = &s->st[4][r];
++                if (w[7] >> 30 == 2) {
++                    w[2] = eg_unswizzle(s, w[2], w[1] >> 28, w[7] >> 16);
++                    w[3] = eg_unswizzle(s, w[3], w[1] >> 28, w[7] >> 16);
++                }
++            }
++        }
+         if (op == 0x6a && cnt > 1) {    /* constants: 256 of the pixel stage, then 256 of the vertex stage */
+             uint32_t o = b[0] & 0xffff;
+             if (o < 1024) {
+@@ -8507,6 +8789,13 @@ static void eg_cp_type3(AtiEgStub *s, const uint32_t *d, uint32_t cnt, int depth
+                 s->alu_pgm[1] = s->st[0][(0x2885c - 0x28000) / 4];
+                 s->alu_vs_new = true;
+             }
++            if (s->alu_base && o + cnt - 1 <= 2048) {
++                g_autofree uint32_t *le = g_new(uint32_t, cnt - 1);
++                for (uint32_t i = 0; i < cnt - 1; i++) {
++                    le[i] = cpu_to_le32(b[i + 1]);
++                }
++                eg_mem_rw(s, s->alu_base + (uint64_t)o * 4, le, (cnt - 1) * 4, true);
++            }
+         }
+         eg_shadow(s, op - 0x68, b[0] & 0xffff, b + 1, cnt - 1);
+         break;
+@@ -8548,6 +8837,9 @@ static void eg_cp_type3(AtiEgStub *s, const uint32_t *d, uint32_t cnt, int depth
+             memcpy(s->csb, s->st[0], EG_ST_N * 4);
+         }
+         break;
++    case 0x44:  /* ME_INITIALIZE: a driver starts the CP; no constant block of the one before it */
++        s->alu_base = 0;
++        break;
+     case 0x12:  /* CLEAR_STATE: context back to the preamble's values */
+         memcpy(s->st[0], s->csb, EG_ST_N * 4);
+         break;
+@@ -9111,11 +9403,13 @@ static void eg_gfx_update1(AtiEgStub *s)
+              * it reallocated fb_copy and made cocoa's GL console create and upload a full-screen texture on every
+              * guest frame, on the main loop under the BQL (host sample 2026-12-11: 17 % of the main-loop thread) */
+             s->fb_off = a;
++            s->fb_crtc = o;
+             s->scan_full = true;
+         }
+         if (a != s->fb_off || pitch != s->fb_pitch || w != s->fb_w || h != s->fb_h || !qemu_console_surface(s->con) ||
+             qemu_console_surface(s->con) != s->fb_ds || surface_width(qemu_console_surface(s->con)) != (int)w) {
+             s->fb_off = a; s->fb_pitch = pitch; s->fb_w = w; s->fb_h = h;
++            s->fb_crtc = o;
+             g_free(s->fb_copy);
+             s->fb_copy = g_malloc_n((uint64_t)w * h, 4u);
+             DisplaySurface *ds = qemu_create_displaysurface_from(w, h, PIXMAN_x8r8g8b8, w * 4, s->fb_copy);
+-- 
+2.50.1 (Apple Git-155)
+

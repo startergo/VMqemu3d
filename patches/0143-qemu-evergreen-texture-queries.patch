@@ -1,0 +1,388 @@
+From 04ad50d19c93543fde60785d88e0f6943877f3b8 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 00:51:35 -0500
+Subject: [PATCH] ati-evergreen: texture queries and LOD, complete pipeline
+ keys
+
+GET_TEXTURE_RESINFO's mip levels, GET_LOD, the samplers' LOD bias and limits in vertex-type stages, comparisons clamped
+for fixed-point depth, integer attributes' missing w, MEM_SCRATCH of up to 1024 elements, isnan() in pixel programs.
+
+The key of the render pipelines lacked parts that the key of the libraries has, so that a program could get the
+pipeline of another one with the same code.
+
+From VMvoodooW98 patch 0066.
+---
+ hw/display/ati-evergreen-metal.h  |   3 +-
+ hw/display/ati-evergreen-metal.m  |  10 ++-
+ hw/display/ati-evergreen-shader.c | 102 ++++++++++++++++++++++++------
+ hw/display/ati-evergreen-shader.h |   1 +
+ hw/display/ati-evergreen-stub.c   |  15 ++++-
+ 5 files changed, 107 insertions(+), 24 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index 1301848e9..8c3629448 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -256,7 +256,8 @@ typedef struct EgMetalDraw {
+     uint32_t vsamp[EGX_MAX_TEX];
+     int vunnorm[EGX_MAX_TEX];
+     uint32_t vtsw[3 * EGX_MAX_TEX][4];  /* the selects; then for slot i, [EGX_MAX_TEX + 2 i] the border colour's bits and
+-                                     * [+ 1] egt_gt's k, the flags of eg_tex_extras, the depth comparison */
++                                     * [+ 1] egt_gt's k, the flags of eg_tex_extras with the LOD bias above them, the depth
++                                     * comparison, MIN_LOD | MAX_LOD << 12 | levels << 24 */
+     uint8_t vkind[EGX_MAX_TEX];     /* vertex / GS slot read only by LD: 1 integer words, 2 1D array, 4 2D array, 8 1D,
+                                      * 16 3D (EgMetalSurface.tarr = the depth);
+                                      * multisampled (EgMetalSurface.ms_src): 18 float, 19 unsigned, 20 depth, 24 signed —
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 3587808c6..b59aabc2b 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -3951,7 +3951,13 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                 goto again;
+             }
+         }
+-        const uint64_t pkb[6] = { 3 | volk << 8, d->key, (uint64_t)(uint32_t)d->rt.fmt << 32 | (uint32_t)d->blend |
++        /* the rest of the library's key: programs of the same code are other pipelines if they interpolate otherwise, read
++         * other kinds of vertex textures or write other parts of the depth export */
++        uint64_t lvar = d->npmask;
++        lvar = (lvar ^ vkk) * 0x9e3779b97f4a7c15ull;
++        lvar = ((lvar ^ lvar >> 29) ^ vkk2 << 8 ^ (uint32_t)(rt_int | xz << 4)) * 0x9e3779b97f4a7c15ull;
++        lvar ^= lvar >> 31;
++        const uint64_t pkb[6] = { 3 | (volk ^ lvar) << 8, d->key, (uint64_t)(uint32_t)d->rt.fmt << 32 | (uint32_t)d->blend |
+                                       (uint64_t)nobc << 40 |                   /* 40: the library's EG_BCn */
+                                       (uint64_t)(d->degamma != 0) << 60,       /* 60: DEGAMMA (encoded store) */
+                                   ((uint64_t)(uint32_t)(d->write_mask | d->mrt_mask) << 32 | (d->zkey != 0) |
+@@ -3974,7 +3980,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             if (d->zkey && d->z16) {
+                 [s appendString:@"/z16"];
+             }
+-            [s appendFormat:@"/bc%x", nobc];
++            [s appendFormat:@"/bc%x/l%llx", nobc, (unsigned long long)lvar];
+             return s;
+         });
+         id<MTLRenderPipelineState> pipe = [m->pipes objectForKey:pk];
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 2d692efb7..8497f825d 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -91,6 +91,7 @@ typedef struct Ctx {
+     int streams;                    /* the GS emits to a stream other than 0 */
+     int nest, vary, nemit;          /* the GS's EMITs: open predicate / loop levels; one was, or may be, skipped; count */
+     int ds;                         /* a domain shader in ring 0 / 1: it reads the LDS (EgxBind.ds) */
++    uint32_t tex_q;                 /* texture slots no sample has used yet (tex_slot, cmp -1) */
+     int tex0;                       /* the GS: its texture slots start here (the ES's come before) */
+     uint8_t wr[128];                /* the register channels written so far, in program order */
+     int tov[3];                     /* SET_TEXTURE_OFFSETS of the clause: register + 1, selects of x and y */
+@@ -356,6 +357,10 @@ static void op_expr(Ctx *c, char *out, size_t n, const Op *op, const char *a, co
+ {
+     const char *m = op->name;
+ #define E(...) snprintf(out, n, __VA_ARGS__)
++    if (c->stage == 2 && b && !strcmp(a, b) && (!strncmp(m, "SETE", 4) || !strncmp(m, "SETNE", 5) || !strncmp(m, "PRED_SETE", 9) ||
++                                                !strncmp(m, "PRED_SETNE", 10)) && !strstr(m, "INT")) {
++        c->bind->nan = 1;       /* a value compared with itself: isnan() */
++    }
+     if (!strcmp(m, "ADD")) E("(%s + %s)", a, b);
+     else if (!strcmp(m, "MUL") || !strcmp(m, "MUL_IEEE")) E("(%s * %s)", a, b);
+     else if (!strcmp(m, "MAX") || !strcmp(m, "MAX_DX10")) E("fmax(%s, %s)", a, b);
+@@ -1041,16 +1046,26 @@ static void dst_swizzle(Ctx *c, int gpr, const int sel[4], const char *v)
+             bp(c->o, "      R[%d].%c = %s.%c;\n", gpr, CH[k], v, CH[sel[k]]);
+         } else if (sel[k] == 4 || sel[k] == 5) {
+             bp(c->o, "      R[%d].%c = %s;\n", gpr, CH[k], sel[k] == 4 ? "0.0f" : "1.0f");
++        } else if (sel[k] == 8) {       /* (from an integer vertex fetch: the integer 1) */
++            bp(c->o, "      R[%d].%c = as_type<float>(1u);\n", gpr, CH[k]);
+         } else {
+             fail(c, "fetch destination selector %d", sel[k]);
+         }
+     }
+ }
+ 
++/* cmp: 1 a SAMPLE_C, 0 a plain sample or read, -1 only a question about the resource */
+ static int tex_slot(Ctx *c, int res, int samp, int unnorm, int cmp)
+ {
+     for (int i = c->tex0; i < c->bind->ntex; i++) {
+         if (c->bind->tex_res[i] == res && c->bind->tex_samp[i] == samp && c->bind->tex_unnorm[i] == unnorm) {
++            if (cmp < 0) {
++                return i;
++            }
++            if ((c->tex_q >> i) & 1) {      /* only asked for its size or level of detail so far */
++                c->tex_q &= ~(1u << i);
++                c->bind->tex_cmp[i] = cmp;
++            }
+             if (cmp != c->bind->tex_cmp[i]) {
+                 /* a comparison sampler cannot serve a plain sample and vice versa (one Metal slot = one
+                  * texture + one sampler); the draw is refused rather than approximated */
+@@ -1066,7 +1081,8 @@ static int tex_slot(Ctx *c, int res, int samp, int unnorm, int cmp)
+     c->bind->tex_res[c->bind->ntex] = res;
+     c->bind->tex_samp[c->bind->ntex] = samp;
+     c->bind->tex_unnorm[c->bind->ntex] = unnorm;
+-    c->bind->tex_cmp[c->bind->ntex] = cmp;
++    c->bind->tex_cmp[c->bind->ntex] = cmp > 0;
++    c->tex_q |= cmp < 0 ? 1u << c->bind->ntex : 0;
+     return c->bind->ntex++;
+ }
+ 
+@@ -1328,6 +1344,9 @@ static void vfetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+             fail(c, "vertex NUM_FORMAT_ALL %d fmt %#x", num, fmt);
+             return;
+         }
++        for (int q = 0; q < 4 && num == 1; q++) {
++            sel[q] = sel[q] == 5 ? 8 : sel[q];      /* a selected 1 is the integer 1 */
++        }
+         break;
+     default:
+         fail(c, "vertex format %#x num %d", fmt, num);
+@@ -1468,7 +1487,7 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         return;
+     }
+     if (op == 0x04) {   /* GET_TEXTURE_RESINFO: width, height, depth, levels as integers (Mesa TXQ) */
+-        k = tex_slot(c, res, samp, unnorm, 0);
++        k = tex_slot(c, res, samp, unnorm, -1);
+         /* the level is the selected X of the source (Mesa TXQ: the LOD in src.x): the size of that level,
+          * floored at 1 (piglit textureSize lod 0..5 in a GS: level 0's size at every level before) */
+         if (c->stage == 0) {
+@@ -1483,25 +1502,39 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+                    " uint dm_ = (d_.w & 0x80000000u) != 0u ? (d_.w & 7u) : 1u;\n"
+                    "      uint z_ = dm_ == 2u ? max(d_.z >> lq_, 1u) : (dm_ == 5u || dm_ == 7u) ? d_.z : 1u;\n"
+                    "      float4 t = as_type<float4>(uint4(max(d_.x >> lq_, 1u), dm_ == 4u ? d_.z : max(d_.y >> lq_, 1u),"
+-                   " z_, 1u));\n",
+-               lq, dp, k);
++                   " z_, %s[%d].w >> 24));\n",
++               lq, dp, k, wp, EGX_MAX_TEX + 2 * k + 1);
+         } else {
+             char lq[40];
+             snprintf(lq, sizeof(lq), ssel[0] < 4 ? "as_type<uint>(R[%d].%c)" : ssel[0] == 5 ? "1u" : "0u", src, CH[ssel[0] & 3]);
+-            bp(c->o, "    { uint lq_ = min(%s, 31u); uint4 d_ = tdim[%d]; uint dm_ = d_.w;\n"
++            bp(c->o, "    { uint lq_ = min(%s, 31u); uint4 d_ = tdim[%d]; uint dm_ = d_.w & 7u;\n"
+                    "      uint z_ = dm_ == 2u ? max(d_.z >> lq_, 1u) : (dm_ == 5u || dm_ == 7u) ? d_.z : 1u;\n"
+-                   "      float4 t = as_type<float4>(uint4(max(d_.x >> lq_, 1u), dm_ == 4u ? d_.z : max(d_.y >> lq_, 1u), z_, 1u));\n",
++                   "      float4 t = as_type<float4>(uint4(max(d_.x >> lq_, 1u), dm_ == 4u ? d_.z : max(d_.y >> lq_, 1u), z_, (d_.w >> 8) & 31u));\n",
+                lq, EGX_MAX_TEX + k);
+         }
+         dst_swizzle(c, dst, sel, "t");
+         bp(c->o, "    }\n");
+         return;
+     }
++    if (op == 0x06 && c->stage == 2) {  /* GET_LOD: x the computed level of detail, y the one a sample would use (Mesa emit_tex_lod: GL's .yx) */
++        char co[3][24];
++        for (int q = 0; q < 3; q++) {
++            snprintf(co[q], sizeof(co[q]), ssel[q] < 4 ? "R[%d].%c" : ssel[q] == 5 ? "1.0f" : "0.0f", src, CH[ssel[q] & 3]);
++        }
++        k = tex_slot(c, res, samp, unnorm, -1);
++        c->bind->tex_rd |= 1u << k;
++        c->bind->tex_sm |= 1u << k;
++        bp(c->o, "    { float4 t = egt_lod(float3(%s, %s, %s), tdim[%d], tx[%d], %s);\n", co[0], co[1], co[2], EGX_MAX_TEX + k, 2 * k + 1,
++           unnorm ? "true" : "false");
++        dst_swizzle(c, dst, sel, "t");
++        bp(c->o, "    }\n");
++        return;
++    }
+     if (op == 0x0e && c->stage == 0) {
+         /* GET_BUFFER_RESINFO (r600_isa.c 0x0e, FF_VTX: textureSize of a samplerBuffer, Mesa TXQ on a buffer) in a
+          * vertex / GS / DS slot: the element count in x.  The host derives it from the buffer resource's words
+          * into vtdim.x (the hardware's arithmetic, stub.c), the slot otherwise a RESINFO-only one */
+-        k = tex_slot(c, res, samp, unnorm, 0);
++        k = tex_slot(c, res, samp, unnorm, -1);
+         bp(c->o, "    { float4 t = as_type<float4>(uint4(%s[%d].x, 0u, 0u, 0u));\n", dp, k);
+         dst_swizzle(c, dst, sel, "t");
+         bp(c->o, "    }\n");
+@@ -1690,7 +1723,10 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         snprintf(fz, sizeof(fz), "%s", ssel[2] == 5 ? "1.0f" : "0.0f");
+     }
+     if (c->stage == 0) {
+-        /* the vertex stage has no tx flags (its samples are level-explicit, m 0 — fl unused) */
++        /* the vertex stage's samples are level-explicit: the sampler's bias and window and the base level join here */
++        char lvv[80];
++        snprintf(lvv, sizeof(lvv), op == 0x13 ? "float((%s%s[%d].y >> 12) & 15u)" : "egt_vl(%s, %s[%d])", op == 0x13 ? "" : lv, wp,
++                 EGX_MAX_TEX + 2 * k + 1);
+         bp(c->o, "    { float2 b_ = float2(R[%d].%c, R[%d].%c)", src, CH[ssel[0]], src, CH[ssel[1]]);
+         if (of) {
+             bp(c->o, " + float2(%d.0f, %d.0f) / ((%s[%d].y & 0x200u) != 0u ? float2(1.0f) : float2(%s[%d].xy))", ofs[0], ofs[1], wp,
+@@ -1698,7 +1734,7 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         }
+         bp(c->o, ";\n      float4 t = tsw4(egt_bc(egt_f0(%s%d, %s%d, %s%sfloat2(R[%d].%c, R[%d].%c)%s, %s[%d], %s, float4(0.0f)), b_, 0.0f,"
+            " %s[%d], as_type<float4>(%s[%d]), as_type<float4>(%s[%d])), %s[%d]);\n", tp, k,
+-           sp_, k, of ? ct : "", of ? "{ " : "", src, CH[ssel[0]], src, CH[ssel[1]], of ? " }" : "", dp, k, lv, dp, k, wp,
++           sp_, k, of ? ct : "", of ? "{ " : "", src, CH[ssel[0]], src, CH[ssel[1]], of ? " }" : "", dp, k, lvv, dp, k, wp,
+            EGX_MAX_TEX + 2 * k, wp, EGX_MAX_TEX + 2 * k + 1, wp, k);
+     } else {
+         /* the sampler's LOD bias (tx[2k + 1].x) joins an implicit level of detail (m 1); border colour: egt_bc */
+@@ -1739,8 +1775,8 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+                 } else {
+                     snprintf(rf, sizeof(rf), "%s", ssel[3] == 5 ? "1.0f" : "0.0f");
+                 }
+-                bp(c->o, "      float4 t = tsw4(%s(float4(EG_SMGC%d(t%d, s%d, tc, tdim[%d], %s, %s, %s, %s)), %s, %s,"
+-                   " tdim[%d], tx[%d], tx[%d]), tsw[%d]);\n", bcf, k, k, k, k, fz, rf, gh, gv, bt, fz, k, 2 * k, 2 * k + 1,
++                bp(c->o, "      float4 t = tsw4(%s(float4(EG_SMGC%d(t%d, s%d, tc, tdim[%d], %s, egt_rf(%s, tdim[%d].w), %s, %s)), %s, %s,"
++                   " tdim[%d], tx[%d], tx[%d]), tsw[%d]);\n", bcf, k, k, k, k, fz, rf, EGX_MAX_TEX + k, gh, gv, bt, fz, k, 2 * k, 2 * k + 1,
+                    k);
+             } else {
+                 bp(c->o, "      float4 t = tsw4(%s(EG_SMG%d(t%d, s%d, tc, tdim[%d], %s, %s, %s), %s, %s, tdim[%d],"
+@@ -1768,8 +1804,8 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+                 snprintf(rf, sizeof(rf), "%s", rs == 5 ? "1.0f" : "0.0f");
+             }
+             const char *zf = op == 0x1a || op == 0x19 ? "0.0f" : fz;
+-            bp(c->o, "      float4 t = tsw4(%s(float4(EG_SMC%d(t%d, s%d, tc, tdim[%d], %d, %s, %s, %s)), %s, %s,"
+-               " tdim[%d], tx[%d], tx[%d]), tsw[%d]);\n", bcf, k, k, k, k, m, lvb, zf, rf, bt, zf, k, 2 * k, 2 * k + 1, k);
++            bp(c->o, "      float4 t = tsw4(%s(float4(EG_SMC%d(t%d, s%d, tc, tdim[%d], %d, %s, %s, egt_rf(%s, tdim[%d].w))), %s, %s,"
++               " tdim[%d], tx[%d], tx[%d]), tsw[%d]);\n", bcf, k, k, k, k, m, lvb, zf, rf, EGX_MAX_TEX + k, bt, zf, k, 2 * k, 2 * k + 1, k);
+         } else {
+             bp(c->o, "      float4 t = tsw4(%s(EG_SMP%d(t%d, s%d, tc, tdim[%d], %d, %s, %s), %s, %s, tdim[%d], tx[%d], tx[%d]),"
+                " tsw[%d]);\n", bcf, k, k, k, k, m, lvb, fz, bt, fz, k, 2 * k, 2 * k + 1, k);
+@@ -1919,7 +1955,7 @@ static void export(Ctx *c, uint32_t w0, uint32_t w1)
+  * sfn_assembler.cpp:593-628: ELEM_SIZE 3 = one vec4 per element, types 0 / 2 at ARRAY_BASE, 1 / 3 at ARRAY_BASE +
+  * INDEX_GPR.x, BUF_ARRAY_SIZE = elements - 1, COMP_MASK per dword).  Here a thread array; READ_SCRATCH (fetch op 2,
+  * scratch_read) reads it back.  Writes and reads past the array are dropped / read 0. */
+-#define EGX_MAX_SCR 256
++#define EGX_MAX_SCR 1024        /* (Mesa: a 512-element array of the shader, one element each) */
+ static void scratch_write(Ctx *c, uint32_t w0, uint32_t w1)
+ {
+     int base = w0 & 0x1fff, type = (w0 >> 13) & 3, gpr = (w0 >> 15) & 0x7f, rw_rel = (w0 >> 22) & 1;
+@@ -2561,6 +2597,10 @@ static const char PRELUDE2[] =
+     "  }\n"
+     "  return v;\n"
+     "}\n"
++    "/* egt_vl: egt_lv for a vertex-type slot (EgMetalDraw.vtsw): y the bias [31:18] and base level [15:12], w MIN_LOD [11:0], MAX_LOD [23:12] */\n"
++    "static float egt_vl(float l, uint4 x) {\n"
++    "  return clamp(l + float(int(x.y) >> 18) / 256.0f, float(x.w & 0xfffu) / 256.0f, float((x.w >> 12) & 0xfffu) / 256.0f) + float((x.y >> 12) & 15u);\n"
++    "}\n"
+     "static float4 egt_f0(texture2d<float> t, sampler s, float2 c, uint4 d, float v, float4 fl) {\n"
+     "  (void)fl;\n"
+     "  return t.sample(s, c * float2(d.xy) / float2(d.zw), level(v));\n"
+@@ -2683,6 +2723,21 @@ static const char PRELUDE2[] =
+     "  float dt = gx.x * gy.y - gx.y * gy.x;\n"
+     "  return sqrt(0.5f * (tr + sqrt(max(tr * tr - 4.0f * dt * dt, 0.0f))));\n"
+     "}\n"
++    /* egt_lod: GET_LOD of coordinate c; d the resource's size and, in w, DIM [2:0], levels [12:8], the sampler's MIP_FILTER
++     * [14:13], BASE_LEVEL [19:16]; levels count from BASE_LEVEL.  A point mip filter rounds both values as the sample does */
++    "static float4 egt_lod(float3 c, uint4 d, float4 fl, bool un) {\n"
++    "  uint dm = d.w & 7u, mf = (d.w >> 13) & 3u; float base = float((d.w >> 16) & 15u);\n"
++    "  float3 z = un ? float3(1.0f) : float3(float(d.x), dm == 0u || dm == 4u ? 0.0f : float(d.y), dm == 2u ? float(d.z) : 0.0f);\n"
++    "  float3 gx = dfdx(c) * z, gy = dfdy(c) * z;\n"
++    "  float l = log2(max(dm == 2u ? max(length(gx), length(gy)) : egt_rho(gx.xy, gy.xy), 1e-9f)) - base + fl.x;\n"
++    "  float lo = 0.0f, hi = max(float((d.w >> 8) & 31u) - 1.0f, 0.0f);\n"
++    "  if (dm != 2u && (as_type<uint>(fl.y) & 0x10000u) != 0u) {\n"
++    "    float h = floor(fl.w / 4096.0f); lo = (fl.w - h * 4096.0f) / 256.0f - base; hi = h / 256.0f - base;\n"
++    "  }\n"
++    "  float m = mf == 0u ? 0.0f : clamp(l, lo, hi);\n"
++    "  if (mf == 1u) { m = ceil(m + 0.5f) - 1.0f; l = ceil(l + 0.5f) - 1.0f; }\n"
++    "  return float4(l, m, 0.0f, 0.0f);\n"
++    "}\n"
+     "static float egt_wc(float l, float4 fl) {\n"
+     "  if ((as_type<uint>(fl.y) & 0x10000u) == 0u) {\n"
+     "    return 0.0f;\n"
+@@ -2947,6 +3002,8 @@ static const char PRELUDE2[] =
+     "  return mix(v, bc, 1.0f - (1.0f - ws) * (1.0f - wt) * (1.0f - wz));\n"
+     "}\n"
+     "/* SQ_TEX_DEPTH_COMPARE_*: 0 never, 1 less, 2 equal, 3 lequal, 4 greater, 5 notequal, 6 gequal, 7 always (ref OP d) */\n"
++    "/* the reference of a comparison with a fixed-point depth texture (d: tdim[EGX_MAX_TEX + k].w) is clamped to 0..1 */\n"
++    "static float egt_rf(float r, uint d) { return (d & 0x100000u) != 0u ? saturate(r) : r; }\n"
+     "static float4 egt_cmp(float d, float r, float4 fl) {\n"
+     "  uint f = as_type<uint>(fl.z);\n"
+     "  if ((f & 8u) != 0u) {\n"
+@@ -3022,9 +3079,10 @@ static const char PRELUDE2[] =
+     "  } else {\n"
+     "    v = float4(u) / (w == 1u ? 255.0f : w == 2u ? 65535.0f : 4294967295.0f);\n"
+     "  }\n"
+-    "  if (n == 1u) { v = float4(v.x, 0.0f, 0.0f, 1.0f); }\n"
+-    "  else if (n == 2u) { v = float4(v.x, v.y, 0.0f, 1.0f); }\n"
+-    "  else if (n == 3u) { v = float4(v.x, v.y, v.z, 1.0f); }\n"
++    "  float i = nf == 1u ? as_type<float>(1u) : 1.0f;     /* (integers: the integer 1) */\n"
++    "  if (n == 1u) { v = float4(v.x, 0.0f, 0.0f, i); }\n"
++    "  else if (n == 2u) { v = float4(v.x, v.y, 0.0f, i); }\n"
++    "  else if (n == 3u) { v = float4(v.x, v.y, v.z, i); }\n"
+     "  return v;\n"
+     "}\n"
+     /* f: [5:0] DATA_FORMAT, [7:6] NUM_FORMAT_ALL, [19:8] DST_SEL_X..W (3 bits each), [20] FORMAT_COMP_ALL.
+@@ -3040,7 +3098,7 @@ static const char PRELUDE2[] =
+      * the hardware has them. */
+     "static float4 vb_any(constant uchar *b, uint o, uint f) {\n"
+     "  float4 v;\n"
+-    "  uint nf = (f >> 6) & 3u, sg = (f >> 20) & 1u;\n"
++    "  uint nf = (f >> 6) & 3u, sg = (f >> 20) & 1u, o1 = 5u;     /* o1: a selected 1, the integer 1 for integers */\n"
+     "  switch (f & 0x3fu) {\n"
+     "  case 0x23u: v = vb_f4(b, o); break;\n"
+     "  case 0x30u: v = vb_f3(b, o); break;\n"
+@@ -3064,7 +3122,10 @@ static const char PRELUDE2[] =
+     "  case 0x22u: v = vb_int(b, o, 4u, 4u, sg, nf); break;\n"
+     "  default: v = float4(0.0f, 0.0f, 0.0f, 1.0f);\n"
+     "  }\n"
+-    "  return tsw4(v, uint4((f >> 8) & 7u, (f >> 11) & 7u, (f >> 14) & 7u, (f >> 17) & 7u));\n"
++    "  uint d = f & 0x3fu;\n"
++    "  if (nf == 1u && d != 0x23u && d != 0x30u && d != 0x1eu && d != 0x0eu && d != 0x06u && d != 0x10u && d != 0x2eu && d != 0x20u) o1 = 6u;\n"
++    "  uint4 q = uint4((f >> 8) & 7u, (f >> 11) & 7u, (f >> 14) & 7u, (f >> 17) & 7u);\n"
++    "  return tsw4(v, select(q, uint4(o1), q == 5u));\n"
+     "}\n";
+ 
+ /* ---- GPRs as separate locals --------------------------------------------------------------------------------- */
+@@ -4481,6 +4542,9 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     }
+     free(vp.s); free(va_.s); free(ve.s);
+     bp(&o, "#pragma METAL fp math_mode(fast)\n#pragma METAL fp contract(fast)\n");     /* the pixel stage: Metal's default */
++    if (psb->nan) {     /* ... which takes it for granted that there are no NaNs (x != x is false; so it is under relaxed) */
++        bp(&o, "#pragma METAL fp math_mode(safe)\n");
++    }
+     if (fx) {
+         char *dev = vb_space(PRELUDE2, "device"), *thr = vb_space(PRELUDE2, "thread");
+         bp_vb(&o, dev);
+diff --git a/hw/display/ati-evergreen-shader.h b/hw/display/ati-evergreen-shader.h
+index 9227fc08f..3aa2854e1 100644
+--- a/hw/display/ati-evergreen-shader.h
++++ b/hw/display/ati-evergreen-shader.h
+@@ -52,6 +52,7 @@ typedef struct EgxBind {
+     uint32_t tex_hs;                /* VS only, tessellation draws: the slots the HS samples (HS resources 496 + n, samplers
+                                      * 54 + n); tex_es then is the LS's (656 + n, 72 + n), the others the DS's */
+     uint32_t tex_ga;                /* slots a GATHER4 reads */
++    int nan;                        /* PS: the program asks whether a value is a NaN */
+     int tofs;                       /* a SAMPLE with texel offsets (egt_co, OFS_PRELUDE) */
+     int tex_cmp[EGX_MAX_TEX];       /* the slot is sampled by SAMPLE_C (a depth compare; PS only: one Metal
+                                      * slot is one texture + one sampler, so a slot cannot mix the two) */
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 30dc68f9a..325125a56 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -5316,6 +5316,13 @@ static const uint32_t *eg_level_view(AtiEgStub *s, const uint32_t *w, uint32_t s
+     return v;
+ }
+ 
++/* the number of mip levels a resource shows, GET_TEXTURE_RESINFO's w (a multisampled one's LAST_LEVEL counts samples) */
++static uint32_t eg_levels(const uint32_t *w)
++{
++    uint32_t b = w[4] >> 28, l = w[5] & 0xf;
++    return (w[7] >> 30) != 2 ? 0 : (w[0] & 7) >= 6 || l < b ? 1 : l - b + 1;
++}
++
+ /* what a vertex-type slot's sample or gather needs beside the Metal sampler (EgMetalDraw.vtsw): eg_tex_extras' flags, the
+  * border colour from the stage's registers (TD_PS / VS / GS / HS / LS / CS_SAMPLER0_BORDER_*), egt_gt's k */
+ static void eg_vtex_border(AtiEgStub *s, EgMetalDraw *md, int i, const uint32_t *sw, int stage, int samp, uint32_t dim, const uint32_t *w,
+@@ -5339,7 +5346,8 @@ static void eg_vtex_border(AtiEgStub *s, EgMetalDraw *md, int i, const uint32_t
+             eg_border_invert(bc, md->vtsw[i]);
+         }
+     }
+-    x[5] = f | ((w[4] >> 28) & 15) << 12;
++    x[5] = f | ((w[4] >> 28) & 15) << 12 | (sw[2] & 0x3fff) << 18;     /* the sampler's LOD_BIAS [13:0] */
++    x[7] = (x[7] & 0xff000000u) | (sw[1] & 0xffffffu);                /* MIN_LOD, MAX_LOD below the number of levels */
+     x[6] = ((sw[0] >> 22) & 7) | (tf == EGM_R16 && ((sw[0] >> 22) & 7) ? 8 : 0);
+     memcpy(x, bc, 16);
+ }
+@@ -5365,6 +5373,7 @@ static bool eg_vtex_setup(AtiEgStub *s, EgProg *pg, EgMetalDraw *md, uint8_t **v
+         const uint32_t *w = eg_level_view(s, &s->st[4][res * 8], s->st[5][(vsamp_base + pg->vsb.tex_samp[i]) * 3], wv);
+         uint32_t tb;
+         int tf = eg_tex_fmt(w[7] & 0x3f, w[4], &tb);
++        md->vtsw[EGX_MAX_TEX + 2 * i + 1][3] = eg_levels(&s->st[4][res * 8]) << 24;
+         if (!((pg->vsb.tex_rd >> i) & 1) || !(w[7] >> 30)) {      /* (or nothing bound: an element of a sampler array) */
+             /* a slot only GET_TEXTURE_RESINFO reads (textureSize; EgxBind.tex_rd): no texel is fetched, so any
+              * dimension / format binds — the slot holds a 1x1 RGBA8 view of VRAM 0 and vtdim carries the
+@@ -8496,7 +8505,9 @@ have_programs:
+         md.tdim[EGX_MAX_TEX + i][0] = ((w[0] >> 18) & 0x3fff) + 1;
+         md.tdim[EGX_MAX_TEX + i][1] = (w[1] & 0x3fff) + 1;
+         md.tdim[EGX_MAX_TEX + i][2] = ((w[1] >> 14) & 0x1fff) + 1;
+-        md.tdim[EGX_MAX_TEX + i][3] = w[0] & 7;
++        md.tdim[EGX_MAX_TEX + i][3] = (w[0] & 7) | eg_levels(w) << 8 | ((s->st[5][pg->psb.tex_samp[i] * 3] >> 15) & 3) << 13 |
++                                      ((w[0] & 7) < 6 ? w[4] >> 28 : 0) << 16 |
++                                      ((w[7] & 0x3f) == 0x05 || (w[7] & 0x3f) == 0x11 || (w[7] & 0x3f) == 0x13 ? 1u << 20 : 0);
+         if ((w[7] >> 30) == 2 && (w[0] & 7) >= 6) {
+             memset(md.tx[2 * i], 0, 2 * sizeof(md.tx[0]));
+             if (!eg_ms_texture(s, &md.tex[i], md.tdim[i], md.tsw[i], w, pg->psb.tex_res[i], why, sizeof(why))) {
+-- 
+2.50.1 (Apple Git-155)
+

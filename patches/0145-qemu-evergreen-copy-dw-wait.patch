@@ -1,0 +1,40 @@
+From 783c84c656c2308f17e558b9883631ea2a986919 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 00:53:33 -0500
+Subject: [PATCH] ati-evergreen: COPY_DW waits only for the word it reads
+
+It waited for all GPU work before each read of memory. 3DMark Vantage loads the filled size of a streamout buffer that
+way before each draw from one, 3500 times a second, and the command processor spent 0.6 to 0.75 of each second in these
+waits. Draws into VRAM are waited for by eg_mem_rw already; look for a queued fence that writes the word.
+---
+ hw/display/ati-evergreen-stub.c | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index d3445d73c..8c277c785 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -10449,8 +10449,18 @@ static void eg_cp_type3(AtiEgStub *s, const uint32_t *d, uint32_t cnt, int depth
+             uint32_t v = 0;
+             bool ok = true;
+             if (b[0] & 1) {
+-                eg_sync_c(s, EG_SYNC_VRAM);
+-                ok = eg_mem_rw(s, (uint64_t)(b[2] & 0xff) << 32 | (b[1] & ~3u), &v, 4, false);
++                /* wait for what still writes this word only: a fence's data in the queue (eg_mem_rw waits for draws into
++                 * VRAM itself; every other write to system memory is there when its packet is done).  Vantage loads the filled
++                 * size of a streamout buffer so before each draw from one, 3500 times a second */
++                const uint64_t from = (uint64_t)(b[2] & 0xff) << 32 | (b[1] & ~3u);
++                for (uint32_t i = 0; i < s->rq_n; i++) {
++                    const uint32_t q = (s->rq_head + i) % ARRAY_SIZE(s->rq);
++                    if (s->rq[q].eop && from < s->rq[q].addr + 8 && s->rq[q].addr < from + 4) {
++                        eg_sync_c(s, EG_SYNC_VRAM);
++                        break;
++                    }
++                }
++                ok = eg_mem_rw(s, from, &v, 4, false);
+                 v = le32_to_cpu(v);
+             } else if (b[1] * 4 >= 0x28000 && b[1] * 4 < 0x29000) {
+                 v = CTX(b[1] * 4);
+-- 
+2.50.1 (Apple Git-155)
+
