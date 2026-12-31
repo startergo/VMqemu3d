@@ -88,27 +88,37 @@ if [ -f gld-inline-patch.sh ] && [ -d /System/Library/Extensions/AMDRadeonX3000G
 fi
 
 # Wine Mavericks.app (OS X 10.9 and later): built here, because osacompile has to run on the system that runs the
-# app, with the Wine release from this disk bundled inside it. It replaces only a copy these Tools installed (marker
-# file in Resources); a Wine Mavericks.app built or installed another way is left alone.
+# app, with the Wine release from this disk bundled inside it. It replaces the copy in Applications. A copy that these
+# Tools did not install (no marker file in Resources) goes to the Trash. The programs' own apps start the Wine that the
+# settings name, so the new one is entered there. Bottles stay as they are.
 W="Wine Mavericks"
 APPW="/Applications/Wine Mavericks.app"
 MARK="Contents/Resources/installed-by-vmqemu3d-tools"
 LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 MINOR=$(sw_vers -productVersion | cut -d. -f2)
 TARBALL=$(ls "$W"/wine-*.tar.xz 2>/dev/null | head -1)
+WINE_OLD=""
 if [ -n "$TARBALL" ] && [ "${MINOR:-0}" -ge 9 ]; then
-    if [ -e "$APPW" ] && [ ! -f "$APPW/$MARK" ]; then
-        echo "Wine Mavericks: keeping the Wine Mavericks.app already in Applications (not installed by these Tools)."
+    if pgrep -x wineserver >/dev/null; then
+        # a bottle that is in use must not change to another Wine
+        WINE_OLD="Windows programs are running"
     else
         echo "Installing Wine Mavericks.app in Applications (about 900 MB; this takes a few minutes)."
         B=$(sudo mktemp -d "/Applications/.wine-mavericks.XXXXXX")
         sudo bash "$W/launcher/build-app.sh" -o "$B" -w "$TARBALL" >/dev/null
         basename "$TARBALL" | sudo tee "$B/Wine Mavericks.app/$MARK" >/dev/null
         sudo chown -R root:admin "$B/Wine Mavericks.app"
+        if [ -e "$APPW" ] && [ ! -f "$APPW/$MARK" ]; then
+            OLD="$HOME/.Trash/Wine Mavericks $(date +%Y-%m-%d-%H%M%S).app"
+            mkdir -p "$HOME/.Trash"
+            sudo mv "$APPW" "$OLD"
+            echo "The Wine Mavericks.app that was in Applications is in the Trash now."
+        fi
         sudo rm -rf "$APPW"
         sudo mv "$B/Wine Mavericks.app" "$APPW"
         sudo rmdir "$B"
         if [ -x "$LSREG" ]; then "$LSREG" -f "$APPW" || true; fi
+        bash "$APPW/Contents/Resources/winelauncher.sh" wine-path >/dev/null || true
     fi
 fi
 
@@ -120,4 +130,9 @@ echo "  SSH: from the Mac, the command VMqemu3d shows for this machine."
 if [ -d "/Applications/Wine Mavericks.app" ]; then
     echo "  Windows programs: open Wine Mavericks in Applications, or drop an .exe onto it."
 fi
-echo "You can eject the VMqemu3d Tools disk now."
+if [ -n "$WINE_OLD" ]; then
+    echo
+    echo "Wine was NOT updated: $WINE_OLD. Quit them, then open this installer again."
+else
+    echo "You can eject the VMqemu3d Tools disk now."
+fi
