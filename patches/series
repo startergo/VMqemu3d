@@ -277,3 +277,5 @@
 0148-qemu-evergreen-large-cube-maps.patch
 # 0149 2026-12-30: QEMU a59bd6ce3: stencil in fast clears, layers of depth textures, layer views — applies after 0148
 0149-qemu-evergreen-depth-stencil-layers.patch
+# 0150 2026-12-30: QEMU b4f3b1c8d: texelFetch of 1D textures — applies after 0149
+0150-qemu-evergreen-fetch-1d-textures.patch

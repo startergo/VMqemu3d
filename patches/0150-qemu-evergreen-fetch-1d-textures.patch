@@ -1,0 +1,32 @@
+From b4f3b1c8d817b1c4558ca2012d06a79f95a2630d Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 20:32:59 -0500
+Subject: [PATCH] evergreen: texelFetch of 1D textures reads more than the
+ first texel
+
+LD of a 1D texture has x again in its y coordinate, which the card ignores.
+The pixel shader's read compared it with the height of 1, and returned 0 for
+every texel but the first. In 3DMark Vantage's first graphics test all the
+lights but one were black, because their colours are in a 1D texture.
+---
+ hw/display/ati-evergreen-shader.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 2d3d1fc3a..b4d6171d7 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -4674,7 +4674,9 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+            i, i, i, 2 * i + 1);
+         bp(&o, "#endif\n");
+         if (psb->pld) {
+-            bp(&o, "#ifndef EG_PLD%d\n#define EG_PLD%d(t, x, y, z, l, d) egp_ld2(t, x, y, l)\n#endif\n", i, i);
++            /* (a 1D texture's fetch has x again in y, which the card ignores: SQ_TEX_RESOURCE_WORD0 DIM 0 in tdim) */
++            bp(&o, "#ifndef EG_PLD%d\n#define EG_PLD%d(t, x, y, z, l, d) egp_ld2(t, x, (tdim[%d].w & 7u) == 0u ? 0 : (y), l)\n#endif\n",
++               i, i, EGX_MAX_TEX + i);
+         }
+         /* a SAMPLE_C slot the host does not bind as a compare texture (not FMT_32_FLOAT, mipmapped, cube, 3D,
+          * unnormalised, or its bytes not readable): sample, filter, compare (the approximation above) */
+-- 
+2.50.1 (Apple Git-155)
+
