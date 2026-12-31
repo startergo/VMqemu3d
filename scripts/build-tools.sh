@@ -13,10 +13,10 @@
 #   NO_WINE=1             build the disk without Wine (8 MB instead of ~190 MB)
 set -eu
 cd "$(dirname "$0")/.."
-WINE_TAG=wine-11.23-mavericks-r117
+WINE_TAG=wine-11.23-mavericks-r119
 WINE_ASSET=wine-11.23-mavericks-i386.tar.xz
-WINE_SHA256=3a85d4355f9eb52c56ff3c1428040df9d8feb655463ffdccaee659208c0d08e6
-WINE_COMMIT=47362d857db271f447fb582b3e17668671d0598f   # the commit r117 was built from (patches 0001-0061, launcher)
+WINE_SHA256=d7a6fb3fa92361672e5e547e9be783958b1f69c810181c0c2469a69f8d9f7d0c
+WINE_COMMIT=ff28085f8d431a53e87ae038b9701e4ee7cc3396   # the commit r119 was built from (patches 0001-0062, launcher)
 WINE_TARBALL=${WINE_TARBALL:-build/cache/$WINE_TAG/$WINE_ASSET}
 NO_WINE=${NO_WINE:-0}
 PT_AGENT=${PT_AGENT:-product/tools/pt-agent}
