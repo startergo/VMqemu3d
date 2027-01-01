@@ -1,0 +1,344 @@
+From 86ad186dd1f9620158a1a3d07313f4ab019b3b9d Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 10:36:13 -0500
+Subject: [PATCH] ati-evergreen: a draw makes nothing it has already
+
+VMvoodooW98's 0079.
+
+What every draw made again, and now takes from the last time (after MGL's per-draw work: glmark2 ideas, 300 small draws a
+frame, spent 40 % of the CP thread on it):
+
+- small VRAM textures the CPU wrote: a copy in a new buffer; they go through the vb-copy cache as larger ones do
+- linear texture views over VRAM and small buffers (buf_view)
+- the string that finds a program with its constants compiled in (kstx)
+- the 8 KiB constant file, copied into the ring: only when a packet wrote constants (cf_gen)
+- the linear texture alignment of a format
+
+A buffer that system-memory textures were gathered into goes back to the pool instead of being freed.
+
+glmark2 at 800x600 under KDE Plasma, M4 Pro: ideas 701 -> 1155 FPS, desktop shadow 3999 -> 5593.
+---
+ hw/display/ati-evergreen-metal.h |   1 +
+ hw/display/ati-evergreen-metal.m | 117 +++++++++++++++++++++++++++----
+ hw/display/ati-evergreen-stub.c  |  31 ++++----
+ 3 files changed, 118 insertions(+), 31 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index d5c55f995..fe26db5b1 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -268,6 +268,7 @@ typedef struct EgMetalDraw {
+     uint32_t osw[4];                /* colour output channel selection (component swap of the target) */
+     uint32_t mrt_osw[8][4];         /* and of targets 1..7 */
+     const void *cf;                 /* 512 float4: PS constants 0..255, VS 256..511 */
++    uint64_t cf_gen;                /* the same as another draw's: so are the constants; 0: not known */
+     const void *kcv, *kcp;          /* VS / PS constant-buffer banks, EgxBind.kc_span float4 each (256 or more) */
+     size_t kcv_len, kcp_len;
+     const void *vb;
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index df9056fb7..179be87c6 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -183,6 +183,13 @@ static uint64_t eg_hosttex_limit(void)
+ #define BPOOL_N 96
+     struct { id<MTLBuffer> b; NSUInteger len; uint64_t seq; } bpool[BPOOL_N];
+     int nbpool;
++    /* linear views over a buffer (buf_view): the buffer is kept by its texture */
++#define BVIEW_N 512
++    struct { id<MTLBuffer> b; uint64_t off; uint32_t pitch, w, h, pf, usage; id<MTLTexture> t; } bview[BVIEW_N];
++    NSUInteger cf_at;           /* where in the ring the last draw's constant file went */
++    bool cf_on;
++    uint64_t cf_gen;
++    NSUInteger lalign[1024];    /* minimumLinearTextureAlignmentForPixelFormat, asked once a format (0: not yet) */
+     uint64_t bpool_bytes, st_bpool_reuse, st_bpool_new, st_bytes_pool;
+     /* shader compiles on the draw path (eg_metal_set_compile_hooks, eg_metal_compile_stats) */
+     void (*cleave)(void *), (*center)(void *);
+@@ -478,6 +485,10 @@ void eg_metal_destroy(EgMetal *m)
+     while (m->nbpool) {
+         [m->bpool[--m->nbpool].b release];
+     }
++    for (int i = 0; i < BVIEW_N; i++) {
++        [m->bview[i].t release];
++        m->bview[i].t = nil;
++    }
+     [m->pipes release];
+     [m->sotex release];
+     [m->ztex release];
+@@ -815,6 +826,33 @@ static NSUInteger bpp_of_pf(MTLPixelFormat pf)
+ #define GV_MAX 0x100000u
+ static const uint32_t gv0[4];
+ 
++/* A linear texture over b, +1.  The same surface is asked for draw after draw, and each new texture object is an
++ * allocation and a kernel table entry (7 % of the CP thread in glmark2 ideas): kept, exact match, one slot a hash.  A
++ * texture keeps its buffer alive, so its address names it; a buffer other than VRAM is kept only while it is small. */
++static id<MTLTexture> buf_view(EgMetal *m, id<MTLBuffer> b, uint64_t off, uint32_t pitch, uint32_t w, uint32_t h,
++                               MTLPixelFormat pf, MTLTextureUsage usage)
++{
++    const bool keep = b == m->vram || b.length <= 65536;
++    uint64_t k = ((uint64_t)(uintptr_t)b >> 4) * 0x9e3779b97f4a7c15ull ^ off;
++    k = (k ^ (uint64_t)w << 40 ^ (uint64_t)h << 20 ^ pitch ^ (uint64_t)pf << 52 ^ (uint64_t)usage << 61) * 0xff51afd7ed558ccdull;
++    __typeof__(&m->bview[0]) e = &m->bview[(k >> 40) % BVIEW_N];
++
++    if (keep && e->t && e->b == b && e->off == off && e->pitch == pitch && e->w == w && e->h == h && e->pf == (uint32_t)pf &&
++        e->usage == (uint32_t)usage) {
++        return [e->t retain];
++    }
++    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:w height:h mipmapped:NO];
++    td.usage = usage;
++    td.storageMode = MTLStorageModeShared;
++    id<MTLTexture> t = [b newTextureWithDescriptor:td offset:off bytesPerRow:pitch];
++    if (t && keep) {
++        [e->t release];
++        e->b = b; e->off = off; e->pitch = pitch; e->w = w; e->h = h; e->pf = pf; e->usage = usage;
++        e->t = [t retain];
++    }
++    return t;
++}
++
+ static id<MTLTexture> view(EgMetal *m, const EgMetalSurface *s, MTLTextureUsage usage, char *why, size_t n)
+ {
+     if (!s->w || !s->h || s->w > 16384 || s->h > 16384) {      /* Metal aborts the process on these */
+@@ -823,7 +861,13 @@ static NSUInteger bpp_of_pf(MTLPixelFormat pf)
+     }
+     MTLPixelFormat pf = fmt_of_surf(s);
+     /* (a compressed format has no linear texture: the alignment query is not made for it) */
+-    NSUInteger al = bc_block_of(pf) ? 16 : [m->dev minimumLinearTextureAlignmentForPixelFormat:pf];
++    NSUInteger al = bc_block_of(pf) ? 16 : (NSUInteger)pf < ARRAY_SIZE(m->lalign) ? m->lalign[pf] : 0;
++    if (!al) {
++        al = [m->dev minimumLinearTextureAlignmentForPixelFormat:pf];
++        if ((NSUInteger)pf < ARRAY_SIZE(m->lalign)) {
++            m->lalign[pf] = al;
++        }
++    }
+ 
+     if (pf == MTLPixelFormatInvalid || !s->w || !s->h) {
+         snprintf(why, n, "surface format %d %ux%u", s->fmt, s->w, s->h);
+@@ -847,11 +891,16 @@ static NSUInteger bpp_of_pf(MTLPixelFormat pf)
+         }
+         if (b && bpp_of_pf(pf) && o % al == 0 && s->pitch % al == 0 && s->pitch >= row &&
+             o + ext <= [b length]) {
+-            MTLTextureDescriptor *ld = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:s->w
+-                                                                                      height:s->h mipmapped:NO];
+-            ld.usage = usage;
+-            ld.storageMode = MTLStorageModeShared;
+-            id<MTLTexture> t = [b newTextureWithDescriptor:ld offset:o bytesPerRow:s->pitch];
++            id<MTLTexture> t;
++            if (s->gram) {
++                MTLTextureDescriptor *ld = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:s->w
++                                                                                          height:s->h mipmapped:NO];
++                ld.usage = usage;
++                ld.storageMode = MTLStorageModeShared;
++                t = [b newTextureWithDescriptor:ld offset:o bytesPerRow:s->pitch];
++            } else {
++                t = buf_view(m, b, o, s->pitch, s->w, s->h, pf, usage);
++            }
+             if (t) {
+                 return t;
+             }
+@@ -905,11 +954,7 @@ static NSUInteger bpp_of_pf(MTLPixelFormat pf)
+                  (unsigned long)al);
+         return nil;
+     }
+-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:s->w height:s->h
+-                                                                             mipmapped:NO];
+-    td.usage = usage;
+-    td.storageMode = MTLStorageModeShared;
+-    return [m->vram newTextureWithDescriptor:td offset:s->off bytesPerRow:s->pitch];
++    return buf_view(m, m->vram, s->off, s->pitch, s->w, s->h, pf, usage);
+ }
+ 
+ /* a SAMPLE_C texture: a Depth32Float copy of the surface's rows.  A depth pixel format cannot be a linear
+@@ -1100,6 +1145,32 @@ static uint32_t mip_levels(EgMetal *m, const EgMetalSurface *s, uint64_t *lo, ui
+     return v;
+ }
+ 
++/* the same for a string made from a kstr key and one word more */
++static struct {
++    uint64_t k[7];
++    NSString *s;
++} kstx_tab[KSTR_N];
++
++static NSString *kstx(const uint64_t k6[6], uint64_t x, NSString *(^make)(void))
++{
++    uint64_t k[7], h = 0xcbf29ce484222325ull;
++    memcpy(k, k6, 6 * sizeof(k[0]));
++    k[6] = x;
++    for (int i = 0; i < 7; i++) {
++        h = (h ^ k[i]) * 0x100000001b3ull;
++    }
++    h ^= h >> 29;
++    unsigned j = (unsigned)(h % KSTR_N);
++    if (kstx_tab[j].s && !memcmp(kstx_tab[j].k, k, sizeof(k))) {
++        return [[kstx_tab[j].s retain] autorelease];
++    }
++    NSString *v = make();
++    [kstx_tab[j].s release];
++    memcpy(kstx_tab[j].k, k, sizeof(k));
++    kstx_tab[j].s = [v retain];
++    return v;
++}
++
+ static NSString *mip_key(const EgMetalSurface *s, uint32_t nlev)
+ {
+     const uint64_t k[6] = { 1, s->off, s->mip_off, s->lw, s->lh,
+@@ -1599,6 +1670,7 @@ static void enc_close(EgMetal *m)
+         }
+         m->ring_chunk = c;
+         h = c * RING_CHUNK;
++        m->cf_on = m->cf_on && m->cf_at / RING_CHUNK != c;      /* (ring_cf's copy is about to be written over) */
+     }
+     memcpy(m->ring_p + h, src, len);
+     m->ring_seq[m->ring_chunk] = m->evn + 1;
+@@ -1608,6 +1680,24 @@ static void enc_close(EgMetal *m)
+     return m->ring;
+ }
+ 
++/* the 8 KiB constant file of a draw in the ring.  Drivers that keep their constants in buffers (Mesa) never change it:
++ * the last draw's copy is taken again while it is what the draw needs */
++static id<MTLBuffer> ring_cf(EgMetal *m, const void *cf, uint64_t gen, NSUInteger *off)
++{
++    const uint32_t len = 512 * 16, c = (uint32_t)(m->cf_at / RING_CHUNK);
++
++    if (m->cf_on && m->ring && m->ev && gen && gen == m->cf_gen) {
++        m->ring_seq[c] = m->evn + 1;        /* not written over before the open command buffer is done */
++        *off = m->cf_at;
++        return m->ring;
++    }
++    id<MTLBuffer> b = ring_put(m, cf, len, off);
++    m->cf_on = b != nil;
++    m->cf_gen = gen;
++    m->cf_at = b ? *off : 0;
++    return b;
++}
++
+ /* len bytes for the open command buffer as a buffer and *off: the staging ring when it takes them, else a buffer from
+  * the recycle pool (eg_metal_buf_new) given straight back to it, tagged with the open command buffer so nothing
+  * reuses it before the GPU is past this draw.  Before it, vertex bytes over RING_CHUNK / 4 and constant banks over
+@@ -3949,7 +4039,8 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         uint32_t ffw = d->pva.pos[2] & 0x8000u ? d->pva.pos[2] : 0u;
+         /* the disk cache: plain draws only (a GS or tessellation draw takes other functions from the library) */
+         NSString *lk2 = d->key && m->dcache_dir && !d->gs && !d->ts ?
+-                        [lk stringByAppendingFormat:@"/pa%x/ff%x", posaddr, ffw] : nil;
++                        kstx(lkb, (uint64_t)ffw << 32 | posaddr,
++                             ^{ return [lk stringByAppendingFormat:@"/pa%x/ff%x", posaddr, ffw]; }) : nil;
+         NSString *dkey = nil;      /* set when this draw compiled the program and should write it to disk */
+         if (!lib && lk2) {
+             lib = [m->libs objectForKey:lk2];
+@@ -4716,7 +4807,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         [enc setCullMode:wl || !(d->cull & 3) || (d->cull & 3) == 3 ? MTLCullModeNone : (d->cull & 1) ? MTLCullModeFront
+                                                                                                 : MTLCullModeBack];
+         NSUInteger cfo, rgo;
+-        id<MTLBuffer> cfb = ring_put(m, d->cf, 512 * 16, &cfo), rgb;    /* (bound to the fragment stage too, below) */
++        id<MTLBuffer> cfb = ring_cf(m, d->cf, d->cf_gen, &cfo), rgb;    /* (bound to the fragment stage too, below) */
+         if (cfb) {
+             [enc setVertexBuffer:cfb offset:cfo atIndex:0];
+         } else {
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index d60f84897..d1fe0661a 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -238,6 +238,7 @@ struct AtiEgStub {
+     /* PM4 state blocks kept for the draw capture: SET_CONTEXT_REG .. SET_CTL_CONST (opcodes 0x69..0x6f), indexed by
+      * the packet's dword offset */
+     uint32_t *st[7];
++    uint64_t cf_gen;            /* st[1] (the constant file) changed: SET_ALU_CONST, LOAD_ALU_CONST */
+     uint64_t alu_base;          /* the block SET_ALU_CONST's constants live in (LOAD_ALU_CONST of one word); 0: none */
+     uint32_t alu_pgm[2];        /* SQ_PGM_START_{PS,VS} when SET_ALU_CONST last wrote that stage's constants */
+     bool alu_vs_new;            /* SET_ALU_CONST wrote vertex constants since the last draw */
+@@ -3323,7 +3324,7 @@ static void eg_vbc_reap(AtiEgStub *s)
+ }
+ 
+ static void *eg_vbc_get(AtiEgStub *s, int n, const uint64_t *addr, const uint64_t *off, const uint32_t *len,
+-                        uint32_t *lay)
++                        uint32_t *lay, bool small)
+ {
+ #ifdef CONFIG_DARWIN
+     int i;
+@@ -3337,7 +3338,7 @@ static void *eg_vbc_get(AtiEgStub *s, int n, const uint64_t *addr, const uint64_
+         for (int k = 0; k < n; k++) {
+             tot += len[k];
+         }
+-        if (tot <= 4096) {
++        if (tot <= 4096 && !small) {
+             eg_vbc_small++;
+             return NULL;
+         }
+@@ -3780,20 +3781,9 @@ static void eg_texc(AtiEgStub *s, EgMetalDraw *md, const uint32_t *w, uint32_t s
+         return;
+     }
+     uint64_t mc = (uint64_t)w[2] << 8;
+-    if (len <= 4096) {
+-        void *p = NULL;
+-        *mb = eg_metal_buf_new(s->mtl, len, &p);
+-        if (!*mb || !p || !eg_mem_rw(s, mc, p, (uint32_t)len, false)) {
+-            eg_texc_fail++;
+-            return;             /* (*mb is released by the caller) */
+-        }
+-        t->hostbuf = *mb;
+-        t->h = rows;
+-        eg_texc_small++;
+-        return;
+-    }
++    /* (small ones too: a buffer made for each draw was 14 % of the CP thread in glmark2 ideas) */
+     uint32_t l1 = (uint32_t)len, lay1;
+-    void *b = eg_vbc_get(s, 1, &mc, &t->off, &l1, &lay1);
++    void *b = eg_vbc_get(s, 1, &mc, &t->off, &l1, &lay1, true);
+     if (!b || lay1 != 0) {
+         eg_texc_fail++;
+         return;
+@@ -3963,7 +3953,7 @@ static uint8_t *eg_gather_bufs(AtiEgStub *s, int res_base, const EgxBind *b, Egx
+             all = o >= 0;
+             off[i] = o;
+         }
+-        if (all && (*mbuf = eg_vbc_get(s, b->nvb, addr, off, len, lay))) {
++        if (all && (*mbuf = eg_vbc_get(s, b->nvb, addr, off, len, lay, false))) {
+             for (int i = 0; i < b->nvb; i++) {
+                 const uint32_t *w = &s->st[4][(res_base + b->vb_id[i]) * 8];
+                 va->vbo[i] = lay[i] - wlo[i];
+@@ -6156,6 +6146,7 @@ static void eg_so_exec(AtiEgStub *s, EgProg *pg, uint32_t count, uint64_t ixa, u
+     md.key = pg->key;
+     md.msl = pg->msl;
+     md.cf = s->st[1];
++    md.cf_gen = s->cf_gen + 1;
+     md.va.idx[1] = CTX(0x28408);        /* VGT_INDX_OFFSET */
+     if (s->tsp == 2) {
+         md.ds = 1;
+@@ -8308,6 +8299,7 @@ have_programs:
+ 
+     /* constants */
+     md.cf = s->st[1];
++    md.cf_gen = s->cf_gen + 1;
+     /* kc_span constants per bank (EgxBind.kc_span: 256, or more for a program whose kcache windows reach past 255) */
+     const int vsp = pg->vsb.kc_span ? pg->vsb.kc_span : 256, psp = pg->psb.kc_span ? pg->psb.kc_span : 256;
+     g_autofree float *kcv = g_new0(float, 4 * vsp * MAX(pg->vsb.nkc, 1));
+@@ -8515,7 +8507,7 @@ have_programs:
+         if (io >= 0 && qatomic_read(&s->vb_copy)) {
+             uint64_t a1 = ixa, o1 = io;
+             uint32_t l1 = len, lay1;
+-            md.ix_buf = len <= 64 * MiB ? eg_vbc_get(s, 1, &a1, &o1, &l1, &lay1) : NULL;
++            md.ix_buf = len <= 64 * MiB ? eg_vbc_get(s, 1, &a1, &o1, &l1, &lay1, false) : NULL;
+             io = -1;        /* not read in place: the cached copy, or the gathered copy below */
+         }
+ #ifdef CONFIG_EG_OPTICS
+@@ -10311,7 +10303,7 @@ out:
+         g_free(texbuf[i]);
+         g_free(vtexbuf[i]);
+         if (texmb[i]) {
+-            eg_metal_buf_free(texmb[i]);
++            eg_metal_buf_recycle(s->mtl, texmb[i]);     /* the next draw's, once the GPU is past this one */
+         }
+     }
+ #else
+@@ -10439,6 +10431,9 @@ static void eg_cp_type3(AtiEgStub *s, const uint32_t *d, uint32_t cnt, int depth
+         s->sw_ops[s->sw_n++ % ARRAY_SIZE(s->sw_ops)] = op;
+         qatomic_inc(&s->sw_since);
+     }
++    if (op == 0x62 || op == 0x6a || op == 0x12) {
++        s->cf_gen++;
++    }
+     switch (op) {
+     case 0x39:  /* MEM_SEMAPHORE: addr lo, hi [7:0] | SIGNAL_TYPE [20] (write 1) | SEM_SEL [31:29] (6 signal, 7 wait) */
+         if (cnt >= 2 && (b[1] >> 29) >= 6) {
+-- 
+2.50.1 (Apple Git-155)
+

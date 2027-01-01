@@ -1,0 +1,303 @@
+From 29a497b2029b66bf4f741030444c834ec206f80c Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 10:36:13 -0500
+Subject: [PATCH] ati-evergreen: clears begin the pass that draws over them
+
+VMvoodooW98's 0077.
+
+A frame that clears its depth and colour and draws was three encoders: a pass for the depth clear, a compute job that filled
+the colour target (the fast clear), and the draw's pass, which loaded both back.  A clear is put off now, and the next pass
+begins with it when it draws to the same surface; anything else that goes to the GPU, and every commit, makes it first.
+
+A fast clear whose CMASK the CPU wrote does not ask the GPU for the CMASK's value.
+
+GPU time of a simple frame at 800x600: 120 -> 73 us.  glmark2 at 1920x1080, M4 Pro: refract +22 %, terrain +18 %, shadow
++7 %; the smallest scenes stay as they were (the desktop's own work limits them).
+---
+ hw/display/ati-evergreen-metal.m | 133 +++++++++++++++++++++++++++++--
+ hw/display/ati-evergreen-stub.c  |  27 +++++--
+ 2 files changed, 147 insertions(+), 13 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index f5222b37e..df9056fb7 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -74,6 +74,11 @@ static uint64_t eg_hosttex_limit(void)
+     NSMutableDictionary *rttex;    /* private colour targets by off/pitch/w/h/fmt (Route B) */
+     bool rt_private_on;             /* Route B gate: off until the rt_host getBytes readback is taught the private case */
+     uint64_t st_rt_load, st_rt_store, st_rt_priv_new;   /* Route B instrumentation */
++    /* a depth / stencil clear put off (eg_metal_clear_depth): the next draw's pass begins with it when it has the same
++     * planes, else pend_emit makes it a pass of its own before any other encoder and before a commit */
++    struct { id<MTLTexture> z, st; int what; float value; uint32_t sval, slice; } pend;
++    /* the same of a colour target's fast clear (eg_metal_fast_clear): its bytes in VRAM */
++    struct { bool on; uint64_t off; uint32_t pitch, h, bpp, w[4]; } cpend;
+     id<MTLBuffer> snap_buf;       /* display snapshot: the private scanout face, GPU-blitted (never VRAM) */
+     uint64_t snap_len, snap_off, snap_seq, snap_h, snap_pitch;
+     bool snap_wanted;
+@@ -1627,7 +1632,28 @@ static void enc_close(EgMetal *m)
+     return b;
+ }
+ 
+-static id<MTLCommandBuffer> cb_begin(EgMetal *m)
++static void depth_fill_slice(EgMetal *m, id<MTLTexture> z, id<MTLTexture> st, int what, float value, uint32_t sval, uint32_t slice);
++
++static void fclear_fill(EgMetal *m, uint64_t off, uint32_t pitch, uint32_t h, uint32_t bpp, uint64_t cmask, const uint32_t word[4]);
++
++static void pend_emit(EgMetal *m)
++{
++    if (m->cpend.on) {
++        m->cpend.on = false;
++        fclear_fill(m, m->cpend.off, m->cpend.pitch, m->cpend.h, m->cpend.bpp, UINT32_MAX, m->cpend.w);
++    }
++    __typeof__(m->pend) p = m->pend;
++
++    if (p.what) {
++        m->pend.what = 0;       /* (first: depth_fill_slice comes back here through cb_begin) */
++        depth_fill_slice(m, p.z, p.st, p.what, p.value, p.sval, p.slice);
++        [p.z release];
++        [p.st release];
++    }
++}
++
++/* cb_begin, but a clear put off stays so: for another clear that is put off beside it */
++static id<MTLCommandBuffer> cb_open(EgMetal *m)
+ {
+     enc_close(m);
+     if (!m->ev) {
+@@ -1646,6 +1672,13 @@ static void enc_close(EgMetal *m)
+     return m->cur;
+ }
+ 
++static id<MTLCommandBuffer> cb_begin(EgMetal *m)
++{
++    enc_close(m);
++    pend_emit(m);
++    return cb_open(m);
++}
++
+ /* commit the open command buffer, signalling the next value; the last one is kept for eg_metal_sync */
+ static void cap_service(EgMetal *m);
+ static void flush_body(EgMetal *m);
+@@ -1656,6 +1689,7 @@ static void enc_close(EgMetal *m)
+ void eg_metal_flush(EgMetal *m)
+ {
+     int req = atomic_load(&m->cap_req);
++    pend_emit(m);
+     if (req == 1) {
+         cap_service(m);
+     }
+@@ -2205,6 +2239,19 @@ int eg_metal_clear_depth(EgMetal *m, uint64_t zkey, uint32_t zw, uint32_t zh, in
+             return -1;
+         }
+         ds_ensure(m, zkey, zw, zh, samples, z16, layer);
++        if (ms_per(samples) == 1) {
++            if (m->pend.what) {
++                pend_emit(m);
++            }
++            cb_open(m);         /* ends the open pass, and has a command buffer that will be waited for */
++            m->pend.z = [m->ds_depth retain];
++            m->pend.st = [m->ds_stencil retain];
++            m->pend.value = value;
++            m->pend.sval = sval;
++            m->pend.slice = layer;
++            m->pend.what = what & 3;
++            return 0;
++        }
+         for (uint32_t i = 0; i < ms_per(samples); i++) {
+             depth_fill_slice(m, m->ds_depth, m->ds_stencil, what, value, sval, layer * ms_per(samples) + i);
+         }
+@@ -2427,7 +2474,7 @@ int eg_metal_resolve(EgMetal *m, const EgMetalSurface *src, uint32_t samples, co
+     "using namespace metal;\n"
+     "struct P { uint off, pitch, cmask, bpp; uint4 w; };\n"
+     "kernel void fill(device uchar *v [[buffer(0)]], constant P &p [[buffer(1)]], uint2 g [[thread_position_in_grid]]) {\n"
+-    "  if (*(device uint *)(v + p.cmask) != 0u) return;\n"
++    "  if (p.cmask != ~0u && *(device uint *)(v + p.cmask) != 0u) return;\n"
+     "  uint w = p.bpp == 1u ? (p.w.x & 255u) * 0x01010101u : p.bpp == 2u ? (p.w.x & 0xffffu) * 0x00010001u :\n"
+     "           p.bpp == 4u ? p.w.x : p.bpp == 8u ? p.w[g.x & 1u] : p.w[g.x & 3u];\n"
+     "  *(device uint *)(v + p.off + g.y * p.pitch + g.x * 4u) = w;\n"
+@@ -2436,6 +2483,7 @@ int eg_metal_resolve(EgMetal *m, const EgMetalSurface *src, uint32_t samples, co
+     "  if (*(device uint *)(v + p.cmask) == 0u) *(device uint *)(v + p.cmask) = 0xccccccccu;\n"
+     "}\n";
+ 
++/* cmask UINT32_MAX: the caller knows that the CMASK says cleared, and has marked it filled; put off then, as a depth clear */
+ int eg_metal_fast_clear(EgMetal *m, uint64_t off, uint32_t pitch, uint32_t h, uint32_t bpp, uint64_t cmask,
+                         const uint32_t word[4])
+ {
+@@ -2451,6 +2499,27 @@ int eg_metal_fast_clear(EgMetal *m, uint64_t off, uint32_t pitch, uint32_t h, ui
+                 return -1;
+             }
+         }
++        if (cmask == UINT32_MAX && bpp == 4) {
++            if (m->cpend.on) {
++                pend_emit(m);
++            }
++            cb_open(m);
++            m->cpend.off = off;
++            m->cpend.pitch = pitch;
++            m->cpend.h = h;
++            m->cpend.bpp = bpp;
++            memcpy(m->cpend.w, word, sizeof(m->cpend.w));
++            m->cpend.on = true;
++            return 0;
++        }
++        fclear_fill(m, off, pitch, h, bpp, cmask, word);
++    }
++    return 0;
++}
++
++static void fclear_fill(EgMetal *m, uint64_t off, uint32_t pitch, uint32_t h, uint32_t bpp, uint64_t cmask, const uint32_t word[4])
++{
++    @autoreleasepool {
+         struct { uint32_t off, pitch, cmask, bpp, w[4]; } p = {
+             (uint32_t)off, pitch, (uint32_t)cmask, bpp, { word[0], word[1], word[2], word[3] }
+         };
+@@ -2461,14 +2530,15 @@ int eg_metal_fast_clear(EgMetal *m, uint64_t off, uint32_t pitch, uint32_t h, ui
+         [ce setBytes:&p length:sizeof(p) atIndex:1];
+         [ce setComputePipelineState:m->fclear[0]];
+         [ce dispatchThreads:MTLSizeMake(pitch / 4, h, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+-        [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+-        [ce setComputePipelineState:m->fclear[1]];
+-        [ce dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
++        if (cmask != UINT32_MAX) {
++            [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
++            [ce setComputePipelineState:m->fclear[1]];
++            [ce dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
++        }
+         if (!atomic_load(&m->no_fence)) [ce updateFence:m->fence[~m->nenc & 1]];
+         [ce endEncoding];
+         cb_end(m, cb);
+     }
+-    return 0;
+ }
+ 
+ /* wait for every committed draw */
+@@ -4544,8 +4614,57 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         if (join) {
+             enc = m->enc;
+         } else {
++            if (m->pend.what && d->zkey && rp.depthAttachment.texture == m->pend.z && rp.depthAttachment.slice == m->pend.slice &&
++                (!(m->pend.what & 2) || rp.stencilAttachment.texture == m->pend.st)) {
++                /* a pass clears no more than its smallest attachment */
++                bool whole = true;
++                for (int i = 0; i < 8; i++) {
++                    id<MTLTexture> c = rp.colorAttachments[i].texture;
++                    whole &= !c || (c.width >= m->pend.z.width && c.height >= m->pend.z.height);
++                }
++                if (whole) {
++                    if (m->pend.what & 1) {
++                        rp.depthAttachment.loadAction = MTLLoadActionClear;
++                        rp.depthAttachment.clearDepth = m->pend.value;
++                    }
++                    if (m->pend.what & 2) {
++                        rp.stencilAttachment.loadAction = MTLLoadActionClear;
++                        rp.stencilAttachment.clearStencil = m->pend.sval & 0xff;
++                    }
++                    m->pend.what = 0;
++                    [m->pend.z release];
++                    [m->pend.st release];
++                }
++            }
++            bool cclear = false;
++            if (m->cpend.on && !d->rt_host && samples == 1 && d->rt.off == m->cpend.off && d->rt.pitch == m->cpend.pitch &&
++                (rt.pixelFormat == MTLPixelFormatRGBA8Unorm || rt.pixelFormat == MTLPixelFormatBGRA8Unorm) &&
++                rt.height <= m->cpend.h && m->cpend.h - rt.height < 8 && m->cpend.pitch / 4 - rt.width < 64 &&
++                (!rp.depthAttachment.texture ||
++                 (rp.depthAttachment.texture.width >= rt.width && rp.depthAttachment.texture.height >= rt.height))) {
++                /* (less than a tile row or a pitch step beyond the target is padding, which nothing shows) */
++                uint64_t a = m->cpend.off, b = a + (uint64_t)m->cpend.pitch * m->cpend.h;
++                cclear = true;
++                for (int i = 1; i < 8; i++) {
++                    id<MTLTexture> c = rp.colorAttachments[i].texture;
++                    cclear &= !c || (c.width >= rt.width && c.height >= rt.height);
++                }
++                for (int i = 0; i < d->ntex; i++) {     /* a draw that reads what was there: after the clear */
++                    cclear &= d->tex[i].off >= b || d->tex[i].off + (uint64_t)d->tex[i].pitch * d->tex[i].h <= a;
++                }
++                for (int i = 0; i < d->nvtex; i++) {
++                    cclear &= d->vtex[i].off >= b || d->vtex[i].off + (uint64_t)d->vtex[i].pitch * d->vtex[i].h <= a;
++                }
++                if (cclear) {
++                    const uint32_t w = m->cpend.w[0], bgra = rt.pixelFormat == MTLPixelFormatBGRA8Unorm;
++                    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++                    rp.colorAttachments[0].clearColor = MTLClearColorMake(((w >> (bgra ? 16 : 0)) & 0xff) / 255.0, ((w >> 8) & 0xff) / 255.0,
++                                                                          ((w >> (bgra ? 0 : 16)) & 0xff) / 255.0, (w >> 24) / 255.0);
++                    m->cpend.on = false;
++                }
++            }
+             id<MTLCommandBuffer> cb = cb_begin(m);      /* (ends any open pass) */
+-            if (rt.storageMode == MTLStorageModePrivate && m->enc_vram) {
++            if (rt.storageMode == MTLStorageModePrivate && m->enc_vram && !cclear) {
+                 rt_blit(m, cb, rt, m->enc_vram, 0, d->rt.h);    /* load: pick up CPU writes since the last close, in the pass's own buffer (Route B) */
+             }
+             enc = [[cb renderCommandEncoderWithDescriptor:rp] retain];
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 8b7a54bb2..d60f84897 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -300,7 +300,7 @@ struct AtiEgStub {
+     uint64_t st_lat_n, st_lat_sum, st_lat_max, st_bh_sum, st_bh_max;
+     int64_t notify_ns;
+     /* the CMASKs of fast-cleared colour targets, and whether the GPU wrote one since its target was last filled */
+-    struct { uint64_t at; bool written; } fc[32];
++    struct { uint64_t at; bool written, zero; } fc[32];      /* zero: written by the CPU, and says cleared */
+     uint32_t fc_n, fc_next;
+     uint32_t idraw_logged;      /* indexed draw packet opcodes already written to the packet log */
+     /* surface dumps (dump=N): when a draw into the scanout samples a different VRAM surface than the previous
+@@ -1066,7 +1066,10 @@ static void eg_vram_written(AtiEgStub *s, uint64_t off, uint64_t len)
+ static void eg_pend(AtiEgStub *s, uint64_t off, uint64_t len)
+ {
+     for (uint32_t i = 0; i < s->fc_n; i++) {
+-        s->fc[i].written |= s->fc[i].at - off < len;
++        if (s->fc[i].at - off < len) {
++            s->fc[i].written = true;
++            s->fc[i].zero = false;
++        }
+     }
+     eg_vram_written(s, off, len);
+     eg_cpuw_set(off, len, false);       /* a GPU write: the pages it covers whole are GPU-sourced now */
+@@ -2966,18 +2969,26 @@ static void eg_fast_clear(AtiEgStub *s, uint32_t info, uint32_t cb)
+         i = s->fc_n < ARRAY_SIZE(s->fc) ? s->fc_n++ : s->fc_next++ % ARRAY_SIZE(s->fc);
+         s->fc[i].at = cm;
+         s->fc[i].written = true;
++        s->fc[i].zero = false;
+     }
+     if (!s->fc[i].written) {
+         return;
+     }
+     const uint32_t word[4] = { CTX(0x28c8c + cb), CTX(0x28c90 + cb), CTX(0x28c94 + cb), CTX(0x28c98 + cb) };
+-    if (eg_metal_fast_clear(s->mtl, off, pitch, len / pitch, bpp, cm, word)) {
++    const bool zero = s->fc[i].zero;
++    if (zero) {         /* nobody on the GPU has to look at the CMASK, or to mark it */
++        uint32_t done = 0xcccccccc;
++        eg_mem_rw(s, mc, (uint8_t *)&done, 4, true);
++    }
++    if (eg_metal_fast_clear(s->mtl, off, pitch, len / pitch, bpp, zero ? UINT32_MAX : cm, word)) {
+         eg_note(s, "fast clear not done: no Metal pipeline");
+         return;
+     }
+     eg_pend(s, off, len);
+-    eg_pend(s, cm, 4);
+-    s->fc[i].written = false;
++    if (!zero) {
++        eg_pend(s, cm, 4);
++    }
++    s->fc[i].written = s->fc[i].zero = false;
+     if (s->fb_pitch && (uint64_t)off < s->fb_off + (uint64_t)s->fb_pitch * s->fb_h && s->fb_off < off + len) {
+         s->scan_seq = eg_metal_seq(s->mtl);
+         if (qatomic_read(&s->present_metal)) {
+@@ -6436,7 +6447,11 @@ static void eg_cpu_store(AtiEgStub *s, uint64_t dst, uint8_t *buf, uint32_t n)
+     if (vo >= 0) {
+         eg_cpuw_set(vo, n, true);
+         for (uint32_t i = 0; i < s->fc_n; i++) {
+-            s->fc[i].written |= s->fc[i].at - (uint64_t)vo < n;     /* a CMASK: eg_fast_clear */
++            uint64_t in = s->fc[i].at - (uint64_t)vo;
++            if (in < n) {               /* a CMASK: eg_fast_clear */
++                s->fc[i].written = true;
++                s->fc[i].zero = in + 4 <= n && !ldl_le_p(buf + in);
++            }
+         }
+     }
+ }
+-- 
+2.50.1 (Apple Git-155)
+

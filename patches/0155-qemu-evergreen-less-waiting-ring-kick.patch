@@ -1,0 +1,207 @@
+From 3c123c395248451e627d5dc59028233a992874cb Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 10:36:13 -0500
+Subject: [PATCH] ati-evergreen: less work and less waiting for every frame,
+ and a lost ring kick
+
+VMvoodooW98's 0076.
+
+glmark2 under KDE in Linux, on an M4 Pro: score 2230 -> 4372, its simple scenes from 2700 to 4400-5700 frames a second.
+
+The dirty bitmap of 1 GiB of video memory is read once per batch, and every word of it was exchanged atomically, 40 % of the
+CP thread's time in a simple scene.  A word that is 0 is only loaded now, and the scan starts at the first dirty page.
+
+Registers that only hold what was written to them (interrupt enables, status words of the interrupt handler) are read and
+written without the device's lock.  Linux's radeon turns the fence interrupt on and off around every wait: 60 loads and 23
+stores a frame, each queueing behind the CP.
+
+A ring kick could be lost: the flag that wakes the CP thread was a plain store after the ring pointer's, and an Arm host may
+show the two in the other order.  The CP then found nothing new, cleared the flag and slept; Linux waited out its 30 seconds
+(piglit's getteximage-formats: 5 of 780 runs before, 0 of 1759 after).  The stores that tell the guest of finished work have
+their barriers too.
+
+Without the changes for a newer QEMU.
+---
+ hw/display/ati-evergreen-stub.c | 66 +++++++++++++++++++++++++++++++--
+ util/bitmap.c                   |  4 +-
+ 2 files changed, 65 insertions(+), 5 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index b75ac85ae..8b7a54bb2 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -334,6 +334,7 @@ struct AtiEgStub {
+     MemoryRegion *gram_mr;          /* guest RAM viewed in place by Metal (eg_metal_set_guest_ram), or NULL */
+     uint64_t st_tex_zc, st_tex_gather, st_tex_bytes, st_tex_bound;  /* system-memory textures (perf line) */
+     uint64_t st_vcopy_cpu, st_store_wait;   /* Apple's vertex copies made by the CPU; stores that waited (perf line) */
++    uint8_t plain[EG_MMIO_SIZE / 4];        /* eg_reg_plain: 0 not asked yet, else 4 | 1 (loads) | 2 (stores) */
+     bool mmio_lockless;             /* QOM "mmio-lockless": CP_RB_WPTR writes skip the BQL (the region is always
+                                      * registered without it; the handlers take it for everything else) */
+     uint64_t st_wptr_lockless;      /* kicks taken without the BQL (perf line) */
+@@ -1188,6 +1189,7 @@ static bool eg_gart_ram(AtiEgStub *s, uint64_t mc, uint64_t len, uint64_t *ram_o
+ static void eg_mem_w32(AtiEgStub *s, uint64_t mc, uint32_t v)
+ {
+     eg_sync_c(s, EG_SYNC_MEMW);     /* every CP memory write tells the guest something has completed */
++    smp_wmb();                      /* and a vCPU that sees it sees that something: Arm hosts reorder stores */
+     v = cpu_to_le32(v);
+     eg_mem_rw(s, mc, &v, 4, true);
+ }
+@@ -1219,6 +1221,10 @@ static void eg_ih_push_x(AtiEgStub *s, uint32_t src_id, uint32_t src_data, bool
+         qemu_mutex_unlock(&s->ih_mu);
+         return;
+     }
++    /* The guest's handler may be running for an earlier entry and find this one before its interrupt.  The fence this
++     * entry reports has to be visible before the entry, and the entry before the write pointer.  Without barriers
++     * an Arm host may show them in another order: Linux would take the interrupt, see no new fence, and wait */
++    smp_wmb();
+     /* an EOP tells the guest that work completed (eg_mem_w32 syncs first); a vblank does not wait for the GPU */
+     for (int i = 0; i < 4; i++) {
+         uint64_t a = base + ((s->ih_wptr + i * 4) & (size - 1));
+@@ -1229,6 +1235,7 @@ static void eg_ih_push_x(AtiEgStub *s, uint32_t src_id, uint32_t src_data, bool
+             eg_mem_rw(s, a, &le, 4, true);
+         }
+     }
++    smp_wmb();
+     s->ih_wptr = (s->ih_wptr + 16) & (size - 1);
+     stl_le_p(&s->regs[IH_RB_WPTR], s->ih_wptr);
+     if (cntl & (1u << 8)) {
+@@ -1394,6 +1401,7 @@ static void eg_rq_apply(AtiEgStub *s, uint32_t i)
+         le[1] = cpu_to_le32(t >> 32);
+     }
+     if (s->rq[i].dsel >= 1 && s->rq[i].dsel <= 3) {
++        smp_wmb();                      /* what the fence says is done comes first (as in eg_mem_w32) */
+         eg_mem_rw(s, s->rq[i].addr, le, s->rq[i].dsel >= 2 ? 8 : 4, true);
+     }
+     if (s->rq[i].irq && (smp_mb(), ldl_le_p(&s->regs[CP_INT_CNTL]) & TIME_STAMP_INT_ENABLE)) {
+@@ -2233,9 +2241,11 @@ static void eg_cpu_dirty_scan_span(AtiEgStub *s, uint64_t lo, uint64_t hi)
+         tcg_handoff->sync_dirty();
+     }
+     /* the peek: a span with no dirty page is left untouched — no clear, so no TLB reset (see above) */
+-    if (cpu_physical_memory_next_dirty(&s->vram, lo, hi - lo, DIRTY_MEMORY_VGA, base + lo) >= base + hi) {
++    const ram_addr_t first = cpu_physical_memory_next_dirty(&s->vram, lo, hi - lo, DIRTY_MEMORY_VGA, base + lo);
++    if (first >= base + hi) {
+         return;
+     }
++    lo = QEMU_ALIGN_DOWN(first, blk) - base;    /* (nothing before it to clear) */
+     DirtyBitmapSnapshot *snap = cpu_physical_memory_snapshot_and_clear_dirty(&s->vram, lo, hi - lo,
+                                                                              DIRTY_MEMORY_VGA);
+     cpu_physical_memory_snapshot_dirty_page_runs(snap, eg_scan_page_run, &c);
+@@ -10641,7 +10651,7 @@ static void eg_cp_type3(AtiEgStub *s, const uint32_t *d, uint32_t cnt, int depth
+                 eg_mem_w32(s, a, (uint32_t)t);
+                 eg_mem_w32(s, a + 4, t >> 32);
+             }
+-            if (isel && (ldl_le_p(&s->regs[CP_INT_CNTL]) & TIME_STAMP_INT_ENABLE)) {
++            if (isel && (smp_mb(), ldl_le_p(&s->regs[CP_INT_CNTL]) & TIME_STAMP_INT_ENABLE)) {     /* (see eg_rq_apply) */
+                 eg_ih_push(s, IH_SRC_CP_EOP, 0);
+             }
+         }
+@@ -11173,11 +11183,12 @@ static uint32_t eg_dma_buffer(AtiEgStub *s, const uint32_t *d, uint32_t n, int d
+             len = 4;
+             if (i + len <= n) {
+                 uint32_t le = cpu_to_le32(p[3]);
++                smp_wmb();
+                 eg_mem_rw(s, EG_DMA40(p[1] & ~3u, p[2]), &le, 4, true);
+             }
+             break;
+         case 0x7:       /* TRAP */
+-            if (ldl_le_p(&s->regs[DMA_CNTL]) & 1) {
++            if (smp_mb(), ldl_le_p(&s->regs[DMA_CNTL]) & 1) {        /* (see eg_rq_apply) */
+                 eg_ih_push_x(s, IH_SRC_DMA, 0, false);
+             }
+             break;
+@@ -11248,7 +11259,9 @@ static void eg_dma_run(AtiEgStub *s)
+ static void eg_cp_kick(AtiEgStub *s)
+ {
+     if (s->cp_started) {
+-        qatomic_set(&s->cp_pending, true);
++        /* after the ring pointer the caller stored: with a plain store an Arm host showed the CP thread this one first now
++         * and then; it looked, found the old pointer, and slept on the work (Linux waited out its 30 seconds) */
++        qatomic_store_release(&s->cp_pending, true);
+         qemu_sem_post(&s->cp_sem);
+     } else {
+         eg_dma_run(s);
+@@ -11388,10 +11401,46 @@ static void eg_irq_bh(void *opaque)
+  * CP thousands of times a second (terrain: ~13000 CP_RB_WPTR writes/s; host sample: 12% of the busy vCPU in the MMIO
+  * write path, 8% of it waiting for the BQL), and that path is an atomic store plus a semaphore post.
+  */
++/* Registers that only hold what was written (or, read-only here, what the vertical blank set): a load or a store of
++ * them needs no lock.  Linux's radeon switches the fence interrupt on when somebody starts to wait and off in the
++ * handler, and every switch reads 15 and writes 23 of these, every handler run reads 18: 60 reads and 23 writes a frame
++ * in glmark2, each one queueing for the device behind the CP */
++static bool eg_reg_plain(AtiEgStub *s, hwaddr off, bool write)
++{
++    static const uint16_t rw[] = {
++        CP_INT_CNTL, DMA_CNTL, 0x8060 /* GRBM_INT_CNTL */, 0x734 /* CG_THERMAL_INT */,
++        /* DC_HPDx_INT_CONTROL */
++        0x6020, 0x602c, 0x6038, 0x6044, 0x6050, 0x605c,
++    }, ro[] = { 0xe50 /* SRBM_STATUS */, 0x60f4 /* DISP_INTERRUPT_STATUS and its continuations */, 0x60f8, 0x60fc, 0x6100,
++                0x614c, 0x6150 };
++
++    if (s->plain[off / 4] == 0) {       /* (worked out at the first access; two vCPUs at once find the same) */
++        uint8_t v = 4;
++        for (size_t i = 0; i < ARRAY_SIZE(rw); i++) {
++            v |= off == rw[i] ? 3 : 0;
++        }
++        for (size_t i = 0; i < ARRAY_SIZE(ro); i++) {
++            v |= off == ro[i] ? 1 : 0;
++        }
++        for (size_t i = 0; i < ARRAY_SIZE(eg_pipe_off); i++) {
++            uint32_t r = off - eg_pipe_off[i];
++            v |= r == D1_INT_MASK || r == GRPH_INT_CONTROL || r == 0x712c /* AFMT_AUDIO_PACKET_CONTROL */ ? 3 :
++                 r == GRPH_INT_STATUS || r == 0x7128 /* AFMT_STATUS */ ? 1 : 0;
++        }
++        qatomic_set(&s->plain[off / 4], v);
++    }
++    return s->plain[off / 4] & (write ? 2 : 1);
++}
++
+ static uint64_t eg_mmio_read(void *opaque, hwaddr off, unsigned size)
+ {
+     AtiEgStub *s = opaque;
+     uint64_t v;
++    if (size == 4 && !(off & 3) && off < EG_MMIO_SIZE && qatomic_read(&s->mmio_lockless) && eg_reg_plain(s, off, false) &&
++        !eg_on(s, EGD_REGS)) {
++        qatomic_inc(&s->rcount[off / 4]);
++        return ldl_le_p(&s->regs[off]);
++    }
+     if (off == D1_VBLANK_STATUS && size == 4 && qatomic_read(&s->mmio_lockless) && !eg_on(s, EGD_REGS)) {
+         /* read on every page flip (AMDAccelDisplayMachine::scheduleVblankFlip -> AMDFramebuffer::setInterruptState
+          * -> IOFBInterrupt::acknowledge, ~2 per frame): guest dtrace during GpuTest triangle put 185 samples on that
+@@ -11450,6 +11499,15 @@ static void eg_mmio_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+     if (off < EG_MMIO_SIZE) {
+         qatomic_inc(&s->mwcount[off / 4]);
+     }
++    if (size == 4 && !(off & 3) && off < EG_MMIO_SIZE && qatomic_read(&s->mmio_lockless) && eg_reg_plain(s, off, true) &&
++        !eg_on(s, EGD_REGS)) {
++        qatomic_inc(&s->wcount[off / 4]);
++        uint32_t *r = (void *)&s->regs[off];
++        qatomic_set(r, cpu_to_le32(val));
++        smp_mb();       /* the guest enables an interrupt, then looks at the fence; the CP writes the fence, then looks
++                         * here (eg_rq_apply): one of them sees the other */
++        return;
++    }
+     if (s->cp_started && off == CP_RB_WPTR && size == 4 && qatomic_read(&s->mmio_lockless)) {
+         /* no BQL, no device lock: an atomic store and a semaphore post */
+         qatomic_set((uint32_t *)&s->regs[CP_RB_WPTR], cpu_to_le32(val));
+diff --git a/util/bitmap.c b/util/bitmap.c
+index 8d12e90a5..cc8769fee 100644
+--- a/util/bitmap.c
++++ b/util/bitmap.c
+@@ -336,11 +336,13 @@ void bitmap_copy_and_clear_atomic(unsigned long *dst, unsigned long *src,
+                                   long nr)
+ {
+     while (nr > 0) {
+-        *dst = qatomic_xchg(src, 0);
++        /* nearly every word of a display card's dirty bitmap is 0, and an exchange costs many times a load */
++        *dst = qatomic_read(src) ? qatomic_xchg(src, 0) : 0;
+         dst++;
+         src++;
+         nr -= BITS_PER_LONG;
+     }
++    smp_mb();       /* what the exchanges gave the caller: the memory is read after its bits are cleared */
+ }
+ 
+ #define ALIGN_MASK(x,mask)      (((x)+(mask))&~(mask))
+-- 
+2.50.1 (Apple Git-155)
+

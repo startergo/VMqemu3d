@@ -1,0 +1,275 @@
+From b90983de482d3a04a8c33ac7906cd3c0d72f50c9 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 10:36:12 -0500
+Subject: [PATCH] ati-evergreen: image loads and stores, long loops, early
+ depth tests, sizes of buffers, large arrays
+
+VMvoodooW98's 0073.
+
+An image store cleared what an earlier load of the same image had returned.  Signed 8 and 16 bit integers are read with their
+sign, by vertex fetches too, and a signed normalised image reads 0 as 0.
+
+A loop ran 1024 times at most; it now ends when every thread has left it.
+
+Early depth tests are DB_SHADER_CONTROL bit 15 (12 was read), with or without images; the program's own depth is then unused.
+
+GET_BUFFER_RESINFO of an image or storage buffer.
+
+Integer arrays of more than 16384 rows in all, bound with their layers as slices, and arrays of more than 64 MiB in system
+memory, which were cut.
+---
+ hw/display/ati-evergreen-metal.m  |  7 +++--
+ hw/display/ati-evergreen-shader.c | 49 +++++++++++++++++++++++--------
+ hw/display/ati-evergreen-stub.c   | 18 +++++++-----
+ 3 files changed, 52 insertions(+), 22 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 944a4a357..64c4cc1ed 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -3685,7 +3685,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         /* the layout of integer arrays / 3D textures, and the integer kind of the targets past the first */
+         for (int i = 0; i < d->ntex; i++) {
+             if (egm_is_int(d->tex[i].fmt) && d->tarr[i]) {
+-                volk = ((volk ^ (uint64_t)(i + 41) << 32 ^ 1) * 0x9e3779b97f4a7c15ull);
++                volk = ((volk ^ (uint64_t)(i + 41) << 32 ^ (((d->cseam >> i) & 1) ? 2 : 1)) * 0x9e3779b97f4a7c15ull);
+                 volk = (volk ^ volk >> 29) >> 8 | 1;
+             }
+         }
+@@ -3848,12 +3848,13 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                 }
+                 /* texelFetch of a layered texture: the layers / slices one under the other, or an array's slices */
+                 if (d->vol[i] || d->tarr[i]) {
+-                    [src appendFormat:sform[i] == SF_ARRMIP ? @"#define EG_PLD%d(t, x, y, z, l, d) egp_lds(t, x, y, z, l, d)\n"
++                    [src appendFormat:sform[i] == SF_ARRMIP || (d->tarr[i] && ((d->cseam >> i) & 1)) ? @"#define EG_PLD%d(t, x, y, z, l, d) egp_lds(t, x, y, z, l, d)\n"
+                                       : @"#define EG_PLD%d(t, x, y, z, l, d) egp_lda(t, x, y, z, l, d, %uu)\n", i, d->vol[i] & 0x1fff];
+                 }
+                 if (sform[i] == SF_INT || sform[i] == SF_SINT) {
+                     const char *un = d->unnorm[i] ? "true" : "false";
+-                    [src appendFormat:@"#define EG_TEX%d texture2d<%s>\n", i, sform[i] == SF_INT ? "uint" : "int"];
++                    [src appendFormat:@"#define EG_TEX%d %s<%s>\n", i, d->tarr[i] && ((d->cseam >> i) & 1) ? "texture2d_array" : "texture2d",
++                                      sform[i] == SF_INT ? "uint" : "int"];
+                     if (d->vol[i] || d->tarr[i] || d->cube[i]) {
+                         [src appendFormat:@"#define EG_SMP%d(t, s, c, d, m, v, f) egt_ua(t, c, d, f, %uu)\n"
+                                           "#define EG_SMG%d(t, s, c, d, f, h, v) egt_ua(t, c, d, f, %uu)\n",
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 95a9c824c..6676afff4 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -1174,6 +1174,8 @@ static const char *cf_id(Ctx *c, char *b, size_t n, int id, int mode)
+     return b;
+ }
+ 
++#define LOOP_MAX 0x100000u
++
+ static void vfetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+ {
+     int buf = (w0 >> 8) & 0xff, src = (w0 >> 16) & 0x7f, sch = (w0 >> 24) & 3, dst = w1 & 0x7f;
+@@ -1181,6 +1183,20 @@ static void vfetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+     int fmt = (w1 >> 22) & 0x3f, num = (w1 >> 28) & 3, constf = (w1 >> 21) & 1, off = w2 & 0xffff;
+     char v[64];
+ 
++    if ((w0 & 0x1f) == 14 && (c->ring == 7 || c->stage == 2) && buf >= 168 && buf < 176) {
++        /* GET_BUFFER_RESINFO of an image buffer or a storage buffer (Mesa QueryBufferSizeInstr): its elements */
++        int id = buf - 168 + (c->stage == 2 ? c->bind->rat_base : 0), im = (w2 >> 21) & 3;
++        char is[48];
++        if (id >= EGX_MAX_RAT || im == 3) {
++            fail(c, "size of writable resource %d, index mode %d", buf, im);
++            return;
++        }
++        c->bind->rat_used |= im ? 0xfffu & ~((1u << id) - 1) : 1u << id;
++        bp(c->o, "    { float4 f = as_type<float4>(uint4(rat[%s].w, 0u, 0u, 0u));\n", cf_id(c, is, sizeof(is), id, im));
++        dst_swizzle(c, dst, sel, "f");
++        bp(c->o, "    }\n");
++        return;
++    }
+     if (w0 & 0x1f) {
+         fail(c, "vertex-fetch instruction %d", w0 & 0x1f);
+         return;
+@@ -1251,7 +1267,7 @@ static void vfetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+             return;
+         }
+         bp(c->o, "    { float4 f = vb_any((thread uchar *)&rimm[%s], 0u, %#xu);\n", cf_id(c, is, sizeof(is), id, (w2 >> 21) & 3),
+-           (unsigned)(fmt | num << 6 | 0x688 << 8 | ((w1 >> 30) & 1) << 20));
++           (unsigned)(fmt | num << 6 | 0x688 << 8 | ((w1 >> 30) & 1) << 21));
+         dst_swizzle(c, dst, sel, "f");
+         bp(c->o, "    }\n");
+         return;
+@@ -1268,7 +1284,7 @@ static void vfetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         c->bind->rat_used |= im ? 0xfffu & ~((1u << id) - 1) : 1u << id;
+         bp(c->o, "    { float4 f = egx_rfetch(rat[%s], %s, sm, " FU("R[%d].%c") ", %du, %#xu);\n", cf_id(c, is, sizeof(is), id, im),
+            c->stage == 2 ? "vw" : "vb", src, CH[sch], off,
+-           (unsigned)(fmt | num << 6 | 0x688 << 8 | ((w1 >> 30) & 1) << 20));
++           (unsigned)(fmt | num << 6 | 0x688 << 8 | ((w1 >> 30) & 1) << 21));
+         dst_swizzle(c, dst, sel, "f");
+         bp(c->o, "    }\n");
+         return;
+@@ -1400,7 +1416,7 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+     int ssel[4] = { (w2 >> 20) & 7, (w2 >> 23) & 7, (w2 >> 26) & 7, (w2 >> 29) & 7 };
+     int unnorm = !((w1 >> 28) & 1), k;
+ 
+-    if (op == 0) {
++    if (op == 0 || (op == 0x0e && res >= 168 && res < 176 && (c->ring == 7 || c->stage == 2))) {     /* (0x0e: the size of a buffer) */
+         vfetch(c, w0, w1, w2);
+         return;
+     }
+@@ -2521,10 +2537,11 @@ static void program(Ctx *c, const uint8_t *fs, size_t fs_len, EgxBind *fsb)
+         case 0x0e:                                                  /* POP */
+             cf_pop(c, w1 & 7);
+             break;
+-        case 0x06:                                                  /* LOOP_START_DX10 */
++        case 0x06:                                                  /* LOOP_START_DX10: until every thread has left it (the
++                                                                     * bound only ends a program that never would) */
+             cf_push(c);
+             c->loops++;
+-            bp(c->o, "    for (uint it%d = 0u; it%d < 1024u; it%d++) {\n", c->loops, c->loops, c->loops);
++            bp(c->o, "    for (uint it%d = 0u; it%d < %uu; it%d++) {\n", c->loops, c->loops, LOOP_MAX, c->loops);
+             c->open++;
+             break;
+         case 0x07:      /* LOOP_START_NO_AL: same stack discipline as LOOP_START_DX10, but the loop is
+@@ -3156,6 +3173,11 @@ static const char PRELUDE2[] =
+     "  float2 p = clamp(floor(c * float2(d.xy)), float2(0.0f), float2(d.xy) - 1.0f);\n"
+     "  return egt_b(t.read(uint2(uint(p.x), uint(clamp(z, 0.0f, n - 1.0f) * sr + p.y))));\n"
+     "}\n"
++    "/* (the layers in slices, where they are too many rows for one 2D texture) */\n"
++    "template <typename T> static float4 egt_ua(texture2d_array<T> t, float2 c, uint4 d, float f, uint q) {\n"
++    "  float2 p = clamp(floor(c * float2(d.xy)), float2(0.0f), float2(d.xy) - 1.0f);\n"
++    "  return egt_b(t.read(uint2(p), uint(clamp(rint(f), 0.0f, float(t.get_array_size() - 1u)))));\n"
++    "}\n"
+     "#ifndef EG_OUT\n#define EG_OUT float4\n#define EG_RET(v) (v)\n#endif\n"
+     "static float vb_h(constant uchar *b, uint o) {\n"            /* one IEEE binary16, byte-wise (offsets are
+                                                                    not guaranteed even) */
+@@ -3177,12 +3199,13 @@ static const char PRELUDE2[] =
+     "  }\n"
+     "  float4 v;\n"
+     "  if (nf == 1u) {\n"
+-    "    v = as_type<float4>(u);\n"
++    "    v = as_type<float4>(sg != 0u ? uint4(int4(u) << (32u - 8u * w) >> (32u - 8u * w)) : u);\n"
+     "  } else if (nf == 2u) {\n"
+     "    v = sg != 0u ? float4(int4(u) << (32u - 8u * w) >> (32u - 8u * w)) : float4(u);\n"
+     "  } else if (sg != 0u) {\n"
+     "    int4 s = int4(u) << (32u - 8u * w) >> (32u - 8u * w);\n"
+-    "    v = max((2.0f * float4(s) + 1.0f) / (w == 1u ? 255.0f : w == 2u ? 65535.0f : 4294967295.0f), float4(-1.0f));\n"
++    "    v = sg == 2u ? max(float4(s) / (w == 1u ? 127.0f : w == 2u ? 32767.0f : 2147483647.0f), float4(-1.0f)) :\n"
++    "        max((2.0f * float4(s) + 1.0f) / (w == 1u ? 255.0f : w == 2u ? 65535.0f : 4294967295.0f), float4(-1.0f));\n"
+     "  } else {\n"
+     "    v = float4(u) / (w == 1u ? 255.0f : w == 2u ? 65535.0f : 4294967295.0f);\n"
+     "  }\n"
+@@ -3192,7 +3215,8 @@ static const char PRELUDE2[] =
+     "  else if (n == 3u) { v = float4(v.x, v.y, v.z, i); }\n"
+     "  return v;\n"
+     "}\n"
+-    /* f: [5:0] DATA_FORMAT, [7:6] NUM_FORMAT_ALL, [19:8] DST_SEL_X..W (3 bits each), [20] FORMAT_COMP_ALL.
++    /* f: [5:0] DATA_FORMAT, [7:6] NUM_FORMAT_ALL, [19:8] DST_SEL_X..W (3 bits each), [21:20] FORMAT_COMP_ALL (2: signed, and
++     * NORM is c / (2^(n - 1) - 1), as images are stored; GL 4.2's rule).
+      * DATA_FORMAT values: Mesa r600_formats.h (FMT_16_FLOAT 0x06, FMT_32_FLOAT 0x0e - 0x06 was decoded as a
+      * 32-bit float before).  Every format decodes per NUM_FORMAT_ALL: INT (1) keeps the raw channel bits, which
+      * is Apple's observed raw-word behaviour (uniform-array fetch 0x22 num 1, R32UI cursor copy 0x0d num 1,
+@@ -3215,7 +3239,7 @@ static const char PRELUDE2[] =
+     "}\n"
+     "static float4 vb_any(constant uchar *b, uint o, uint f) {\n"
+     "  float4 v;\n"
+-    "  uint nf = (f >> 6) & 3u, sg = (f >> 20) & 1u, o1 = 5u;     /* o1: a selected 1, the integer 1 for integers */\n"
++    "  uint nf = (f >> 6) & 3u, sg = (f >> 20) & 3u, o1 = 5u;     /* o1: a selected 1, the integer 1 for integers */\n"
+     "  switch (f & 0x3fu) {\n"
+     "  case 0x23u: v = vb_f4(b, o); break;\n"
+     "  case 0x30u: v = vb_f3(b, o); break;\n"
+@@ -3617,7 +3641,7 @@ static const char RAT_PRELUDE[] =
+     "static void egx_rat(constant EgxRat &r, device uchar *vb, device uchar *sm, uint op, uint4 c, float4 v, uint mask,"
+     " thread uint4 &ret) {\n"
+     "  uint y = r.kind >= 3u ? c.y : 0u, z = r.kind == 2u || r.kind >= 4u ? c.z : 0u;\n"
+-    "  ret = 0u;\n"
++    "  if (op >= 32u) ret = 0u;              /* the others return nothing: what an earlier one returned stays */\n"
+     "  if (r.bpp == 0u || c.x >= r.w || y >= r.h || z >= r.d) return;\n"
+     "  device uchar *p = (r.sys != 0u ? sm : vb) + r.off + z * r.slice + y * r.pitch + c.x * r.bpp;\n"
+     "  if (op == 1u) {                       /* STORE_TYPED */\n"
+@@ -3934,7 +3958,8 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+                                                               * the solo runs' 8924 refusals of the old
+                                                               * wording, fbmisc 2026-11-28) */
+     }
+-    int zexp = c.zexp, ncol = c.ncol > 1 ? c.ncol : 1;
++    /* with the tests before the program its depth is not used, and Metal takes none */
++    int zexp = c.zexp && !psb->early, ncol = c.ncol > 1 ? c.ncol : 1;
+     int dual = psb->dual && !rop;   /* a logic op disables blending: no second source */
+     int fstruct = zexp || ncol > 1 || dual;
+     psb->ncolor = ncol;
+@@ -4747,7 +4772,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     if (psb->fxp) {
+         bp(&o, "#ifndef EG_SID\n#define EG_SID 0u\n#endif\n");
+     }
+-    if (fx && psb->early) {
++    if (psb->early) {
+         bp(&o, "[[early_fragment_tests]] ");
+     }
+     bp(&o, "fragment %s fmain(%s in [[stage_in]],%s bool eg_ff [[front_facing]], uint eg_cov [[sample_mask, function_constant(eg_ffon)]],"
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 9542b57f2..3580b7b63 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -4976,6 +4976,9 @@ static const uint32_t *eg_layer_view(AtiEgStub *s, const uint32_t *w, uint32_t *
+  * texture the executor kept for the key (EgMetalSurface.host_key, view kind) — no copy, no upload.  Before it,
+  * 3DMark06 under Wine copied 0.4-7 GB of such textures a second in its slow stretches (s166p.log), with the vCPUs
+  * waiting on the device lock meanwhile. */
++/* the most bytes one texture in system memory is read: what is declared larger is a buffer behind a large target (Apple's
++ * vertex copies); an array's size is its own */
++#define EG_UPMAX(md, i) ((md)->tarr[i] > 1 ? 512 * MiB : 64 * MiB)
+ #define EG_STC_N 256
+ static struct {
+     uint64_t base, hash, key;
+@@ -4987,7 +4990,7 @@ static bool eg_tex_sysmem(AtiEgStub *s, EgMetalDraw *md, EgProg *pg, int i, uint
+ {
+ #ifdef CONFIG_DARWIN
+     EgMetalSurface *t = &md->tex[i];
+-    uint32_t need_w = t->w, need_r = MIN(*rows, (uint32_t)(64 * MiB / t->pitch));
++    uint32_t need_w = t->w, need_r = MIN(*rows, (uint32_t)(EG_UPMAX(md, i) / t->pitch));
+     bool bounded = false;
+ 
+     if (!tb || !need_r) {
+@@ -7121,10 +7124,11 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+             }
+         }
+         /* the first colour slot that is a writable resource (CB_COLORn_INFO RAT), which numbers the program's images and
+-         * buffers (Mesa: after the framebuffer's targets), and early depth tests (DB_SHADER_CONTROL DEPTH_BEFORE_SHADER) */
++         * buffers (Mesa: after the framebuffer's targets), and early depth tests (DB_SHADER_CONTROL DEPTH_BEFORE_SHADER, bit 15) */
++        pdual |= ((CTX(0x2880c) >> 15) & 1) << 8;
+         for (int n = 0; n < 8; n++) {
+             if (CTX(0x28c70 + 0x3c * n) & (1u << 26)) {
+-                pdual |= (n + 1) << 4 | ((CTX(0x2880c) >> 12) & 1) << 8;
++                pdual |= (n + 1) << 4;
+                 break;
+             }
+         }
+@@ -8965,7 +8969,7 @@ have_programs:
+         }
+         /* A resource may be declared larger than the memory behind it: Apple's vertex copies read a 16384 x 16384
+          * FMT_32_32_32_32 resource (4 GiB).  Only the rows that exist are used: in VRAM, up to its end; in system
+-         * memory, up to 64 MiB and the first row the GART does not map.  The shader keeps the declared size for
++         * memory, up to EG_UPMAX and the first row the GART does not map.  The shader keeps the declared size for
+          * normalised coordinates (tdim); a texel past the cut reads the last row (clamped). */
+         uint32_t rows = md.tex[i].h;
+         const char *cut = NULL;
+@@ -9445,10 +9449,10 @@ have_programs:
+         } else if (eg_tex_sysmem(s, &md, pg, i, prim, (uint64_t)w[2] << 8, tb, &rows, &texmb[i], vr)) {
+             /* in place (guest RAM) or gathered into a Metal buffer: rows and md.tex[i].w are what the draw reads */
+         } else {    /* system memory through the GART (window backing stores): uploaded for this draw */
+-            uint32_t maxr = 64 * MiB / md.tex[i].pitch;
++            uint32_t maxr = EG_UPMAX(&md, i) / md.tex[i].pitch;
+             if (maxr < rows) {
+                 rows = maxr;
+-                cut = "64 MiB upload limit";
++                cut = "upload limit";
+             }
+             texbuf[i] = g_malloc((size_t)md.tex[i].pitch * MAX(rows, 1));
+             /* page by page: a page the GART does not map reads as zeros (the vertex copies' 256 KiB rows run past
+@@ -9578,7 +9582,7 @@ have_programs:
+         }
+         /* an array's layers likewise: a texture2d_array of one level */
+         if (md.tarr[i] > 1 && md.tex[i].tarr > 1 && md.tex[i].nlev < 2 && md.tex[i].h > 16384 && !md.tcmp[i] && !md.tex[i].host &&
+-            !md.tex[i].gram && !egm_is_int(md.tex[i].fmt) && !egm_is_sint(md.tex[i].fmt)) {
++            !md.tex[i].gram && !(((md.gath >> i) & 1) && egm_is_int(md.tex[i].fmt))) {
+             md.tex[i].nlev = 1;
+             md.tex[i].lw = md.tdim[i][0];
+             md.tex[i].lh = md.tdim[i][1];
+-- 
+2.50.1 (Apple Git-155)
+

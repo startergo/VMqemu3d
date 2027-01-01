@@ -1,0 +1,1753 @@
+From a81a2fc062dee2490a96435f565a3f9a0b0482b2 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 10:36:12 -0500
+Subject: [PATCH] ati-evergreen: a depth read-back that ran over other memory,
+ colour targets of their own, lines, polygon mode, timers
+
+VMvoodooW98's 0074.
+
+Reading back a depth or stencil buffer (the copy of the DB planes to a staging buffer) took SLICE_TILE_MAX for rows where the
+driver gives no CB_COLOR0_DIM, and wrote past the end of a staging buffer smaller than the plane: into the memory of whatever
+program had it.  Three programs at a time, 1.5 of 100 test runs failed through it.
+
+Several colour targets: each has its own channel order; the draws into targets 1 to 7 are recorded as writes, so textures and
+the CPU see them.  Write masks name what the program exports.  Blending where alpha is not in the fourth channel (GL_ALPHA,
+GL_LUMINANCE_ALPHA) is Metal's with the factors exchanged, or the program's own.
+
+Polygon offset as the hardware computes it, polygon mode with real edges, wide lines, lines that keep their first pixel where a
+flat value comes from the second vertex, line stipple, point sprites.
+
+The time at the end of the pipe (timer queries), atomic counters in vertex programs, programs without a position,
+arrays of buffer textures, the size of a buffer in a pixel program, DOT, SRF_MODE of signed vertex data, FMT_4_4 3D textures and
+FMT_X24_8_32_FLOAT arrays, 3D textures of more than 16384 rows in all, depth read by compute programs.
+
+A program that keeps the GPU seconds behind no longer stops the machine: the waits are made without the device's lock, and a
+register access waits without QEMU's.
+
+Here the polygon offset goes by what is drawn and not by what comes in: a geometry program makes triangles from points and a
+tessellator from patches, and the offset for triangles was not applied to them. 3DMark Vantage's second graphics test draws
+its asteroids that way; each had a dark square in its shadow.
+
+Strips with adjacency keep the order Apple's driver expects; the original's is for Mesa, whose programs turn them back. Without
+the original's I2C and PC BIOS parts.
+---
+ hw/display/ati-evergreen-metal.h  |   5 +-
+ hw/display/ati-evergreen-metal.m  | 231 +++++++++++++++++---
+ hw/display/ati-evergreen-shader.c | 201 +++++++++++++----
+ hw/display/ati-evergreen-shader.h |   1 +
+ hw/display/ati-evergreen-stub.c   | 345 +++++++++++++++++++++++-------
+ 5 files changed, 639 insertions(+), 144 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index e0e02589a..d5c55f995 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -266,6 +266,7 @@ typedef struct EgMetalDraw {
+                                      * its EG_VTn / EG_VLDn and its texture2d_array binding (eg_metal_draw) */
+     uint32_t vtdim[EGX_MAX_TEX][4];
+     uint32_t osw[4];                /* colour output channel selection (component swap of the target) */
++    uint32_t mrt_osw[8][4];         /* and of targets 1..7 */
+     const void *cf;                 /* 512 float4: PS constants 0..255, VS 256..511 */
+     const void *kcv, *kcp;          /* VS / PS constant-buffer banks, EgxBind.kc_span float4 each (256 or more) */
+     size_t kcv_len, kcp_len;
+@@ -306,6 +307,8 @@ typedef struct EgMetalDraw {
+     uint32_t ta[12];
+     int ds;                         /* 1: the vertices are eg_metal_tess's points (EgxBind.ds) */
+     int vgds;                       /* a vertex-type stage uses the append counters (buffer 14) */
++    uint32_t gvn, gvb, gvk, gvc;    /* such a vertex program: vertices an instance (0: not known), the first, its counter
++                                     * instructions, the vertices or indices of the draw */
+     uint32_t hb[20];
+     uint32_t tfp;
+     uint32_t ts_nseg;               /* the HS's GROUP_BARRIERs (EgxBind.hs_nseg): ts_nseg + 1 HS passes */
+@@ -339,7 +342,7 @@ typedef struct EgMetalDraw {
+                                      * w/h = target 0's, COMP_SWAP is one shader-wide selection) */
+     uint32_t mrt_blend[8];          /* targets 1..7: CB_BLENDn_CONTROL (mrt_blend[0] unused; 0 = same as target 0's) */
+     char label[96];                 /* diag label: this draw's name in Metal debug groups / GPU captures ("" off) */
+-    float zbias[2];                 /* polygon offset: depth bias (PA_SU_POLY_OFFSET_*_OFFSET, units) and slope
++    float zbias[3];                 /* polygon offset: depth bias (PA_SU_POLY_OFFSET_*_OFFSET, units) and slope
+                                      * (_SCALE / 16); front's when POLY_OFFSET_FRONT_ENABLE, else back's */
+     int zcount;                     /* count the samples that pass (occlusion query window, eg_metal_zpass_total) */
+ } EgMetalDraw;
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 64c4cc1ed..f5222b37e 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -618,8 +618,71 @@ static MTLBlendOperation bo(uint32_t v)
+ 
+ /* one colour attachment's blending from its CB_BLENDn_CONTROL (n = the register index, for the refusal text):
+  * bit 30 enable, S_028780_* (Mesa evergreend.h).  false with why filled: a blend factor not modelled. */
++static int egm_channels(int f)
++{
++    switch (f) {
++    case EGM_R16: case EGM_R8: case EGM_R32F: case EGM_R16F: case EGM_R8S: case EGM_R16S: return 1;
++    case EGM_RG8: case EGM_RG16: case EGM_RG16F: case EGM_RG32F: case EGM_RG8S: case EGM_RG16S: return 2;
++    case EGM_B5G6R5: case EGM_RG11B10F: case EGM_RGB9E5F: return 3;
++    }
++    return 4;
++}
++
++/* does the target store alpha alone (1), or alpha with others but not in Metal's alpha channel (2)? */
++static int egm_alpha_at(int fmt, const uint32_t osw[4])
++{
++    int n = egm_channels(fmt), a = 0, c = 0;
++    for (int m = 0; m < n; m++) {
++        a += osw[m] == 3 && (m < 3 || n < 4);
++        c += osw[m] != 3;
++    }
++    return !a ? 0 : c ? 2 : 1;
++}
++
++/* Must the program blend this target itself (it reads it as [[color(n)]])?  Metal takes alpha for its fourth channel: one
++ * stored elsewhere (LUMINANCE_ALPHA in two channels, COMP_SWAP STD_REV) has the colour's equation there, and neither
++ * destination alpha nor the rest find it.  And there is one blend colour for all targets, in target 0's order */
++static bool eg_sb(int fmt, const uint32_t osw[4], const uint32_t osw0[4], uint32_t blend, bool rop)
++{
++    if (!(blend & (1u << 30)) || rop || egm_is_int(fmt) || fmt == EGM_NONE) {
++        return false;
++    }
++    const uint32_t sep = (blend >> 29) & 1, c = blend & 0x1fff, a = sep ? (blend >> 16) & 0x1fff : c;
++    const uint32_t f[4] = { c & 0x1f, (c >> 8) & 0x1f, a & 0x1f, (a >> 8) & 0x1f };
++    const int at = egm_alpha_at(fmt, osw);
++    bool r = at == 2 && c != a;
++    for (int i = 0; i < 4; i++) {
++        if (f[i] >= 15 && f[i] <= 18) {
++            return false;       /* (a second source: not with a destination read) */
++        }
++        const bool k = f[i] == 13 || f[i] == 14 || f[i] == 19 || f[i] == 20;
++        const bool sa = f[i] == 4 || f[i] == 5 || f[i] == 11 || f[i] == 12 || f[i] == 19 || f[i] == 20;
++        r |= at == 2 && (f[i] == 6 || f[i] == 7 || f[i] == 10 || (sa && osw[3] != 3));
++        r |= k && memcmp(osw, osw0, 16);
++    }
++    return r;
++}
++
++static const char SB_MSL[] =
++    "#include <metal_stdlib>\nusing namespace metal;\n"
++    "static float4 egsb_f(uint f, float4 s, float4 d, float4 k) {\n"
++    "  switch (f) { case 0u: return 0.0f; case 2u: return s; case 3u: return 1.0f - s; case 4u: case 11u: return s.w; case 5u: case 12u: return 1.0f - s.w;\n"
++    "  case 6u: return d.w; case 7u: return 1.0f - d.w; case 8u: return d; case 9u: return 1.0f - d;\n"
++    "  case 10u: return float4(float3(min(s.w, 1.0f - d.w)), 1.0f); case 13u: return k; case 14u: return 1.0f - k; case 19u: return k.w; case 20u: return 1.0f - k.w; }\n"
++    "  return 1.0f; }\n"
++    "static float4 egsb_o(uint c, float4 s, float4 d, float4 k) {\n"
++    "  uint o = (c >> 5u) & 7u; if (o == 2u) return min(s, d); if (o == 3u) return max(s, d);\n"
++    "  float4 a = s * egsb_f(c & 31u, s, d, k), b = d * egsb_f((c >> 8u) & 31u, s, d, k);\n"
++    "  return o == 1u ? a - b : o == 4u ? b - a : a + b; }\n"
++    "/* s the export, m the target's channels (n of them), whose order w gives; lo: what the format holds at least, 0 a float */\n"
++    "static float4 egsb(float4 s, float4 m, uint4 w, float4 k, uint c, uint a, uint n, float lo) {\n"
++    "  float4 d = float4(0.0f, 0.0f, 0.0f, 1.0f); for (uint i = 0u; i < n; i++) d[w[i] & 3u] = m[i];\n"
++    "  if (lo != 2.0f) { s = clamp(s, lo, 1.0f); k = clamp(k, lo, 1.0f); }\n"
++    "  float4 r = egsb_o(c, s, d, k); r.w = egsb_o(a, s, d, k).w;\n"
++    "  return float4(r[w.x & 3u], r[w.y & 3u], r[w.z & 3u], r[w.w & 3u]); }\n";
++
+ static bool eg_mtl_blend(MTLRenderPipelineColorAttachmentDescriptor *ca, uint32_t n, uint32_t blend, bool rop,
+-                         bool int_mask, char *why, size_t len)
++                         bool int_mask, int alpha, char *why, size_t len)
+ {
+     if (!(blend & (1u << 30)) || rop || int_mask) {     /* disabled, a logic op replaces blending, or an integer target */
+         return true;
+@@ -649,6 +712,13 @@ static bool eg_mtl_blend(MTLRenderPipelineColorAttachmentDescriptor *ca, uint32_
+     ca.sourceAlphaBlendFactor = bf(fs[2]);
+     ca.alphaBlendOperation = sep ? bo((blend >> 21) & 7) : ca.rgbBlendOperation;
+     ca.destinationAlphaBlendFactor = bf(fs[3]);
++    if (alpha == 1) {       /* the one channel is alpha: its equation, its own value for the destination's */
++        ca.sourceRGBBlendFactor = fs[2] == 6 ? MTLBlendFactorDestinationColor : fs[2] == 7 ? MTLBlendFactorOneMinusDestinationColor :
++                                  fs[2] == 10 ? MTLBlendFactorOne : ca.sourceAlphaBlendFactor;
++        ca.destinationRGBBlendFactor = fs[3] == 6 ? MTLBlendFactorDestinationColor : fs[3] == 7 ? MTLBlendFactorOneMinusDestinationColor :
++                                       fs[3] == 10 ? MTLBlendFactorOne : ca.destinationAlphaBlendFactor;
++        ca.rgbBlendOperation = ca.alphaBlendOperation;
++    }
+     return true;
+ }
+ 
+@@ -736,6 +806,10 @@ static NSUInteger bpp_of_pf(MTLPixelFormat pf)
+ static id<MTLTexture> host_tex(EgMetal *m, const EgMetalSurface *s, int kind, uint32_t nlev);
+ static void host_tex_keep(EgMetal *m, const EgMetalSurface *s, int kind, uint32_t nlev, id<MTLTexture> t);
+ 
++/* the counters' buffer: 16 of them, then the values a vertex program got (EgMetalDraw.gvn) */
++#define GV_MAX 0x100000u
++static const uint32_t gv0[4];
++
+ static id<MTLTexture> view(EgMetal *m, const EgMetalSurface *s, MTLTextureUsage usage, char *why, size_t n)
+ {
+     if (!s->w || !s->h || s->w > 16384 || s->h > 16384) {      /* Metal aborts the process on these */
+@@ -2764,6 +2838,7 @@ static int gs_pre(EgMetal *m, const EgMetalDraw *d, id<MTLLibrary> lib, NSString
+         if (d->vgds) {
+             eg_metal_gds(m);
+             [enc setVertexBuffer:m->gds offset:0 atIndex:14];
++            [enc setVertexBytes:gv0 length:sizeof(gv0) atIndex:19];
+         }
+         [enc setVertexBytes:d->vtsw length:sizeof(d->vtsw) atIndex:5];      /* the ES's and the GS's textures */
+         [enc setVertexBytes:d->vtdim length:sizeof(d->vtdim) atIndex:6];
+@@ -2908,6 +2983,7 @@ static int ts_pre(EgMetal *m, const EgMetalDraw *d, id<MTLLibrary> lib, NSString
+         if (d->vgds) {
+             eg_metal_gds(m);
+             [enc setVertexBuffer:m->gds offset:0 atIndex:14];
++            [enc setVertexBytes:gv0 length:sizeof(gv0) atIndex:19];
+         }
+         [enc setVertexBuffer:lds offset:0 atIndex:7];
+         [enc setVertexBytes:ta length:sizeof(ta) atIndex:8];
+@@ -3656,7 +3732,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+          * EG_SMPn defines below take them — a library must not be shared between forms:
+          * 0 plain with mips, 1 integer, 2 cube with mips (or seamless), 3 cube, 4 3D, 5 array with mips,
+          * 6 level-0 array, 7 compare (tcmp), 8 plain without mips */
+-        enum { SF_PLAIN, SF_INT, SF_CUBEMIP, SF_CUBE, SF_VOL, SF_ARRMIP, SF_ARR, SF_CMP, SF_NOMIP, SF_SINT, SF_MS, SF_MSU, SF_MSI, SF_MSZ };
++        enum { SF_PLAIN, SF_INT, SF_CUBEMIP, SF_CUBE, SF_VOL, SF_ARRMIP, SF_ARR, SF_CMP, SF_NOMIP, SF_SINT, SF_MS, SF_MSU, SF_MSI, SF_MSZ, SF_VOLA };
+         const int rt_int = egm_is_sint(d->rt.fmt) ? 2 : egm_is_int(d->rt.fmt);
+         uint8_t sform[EGX_MAX_TEX] = { 0 };
+         uint64_t imask = 0;
+@@ -3666,7 +3742,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                      : egm_is_sint(d->tex[i].fmt) ? SF_SINT : egm_is_int(d->tex[i].fmt) ? SF_INT
+                      : d->cube[i] && (d->tex[i].nlev > 1 || ((d->cseam >> i) & 1)) ? SF_CUBEMIP
+                      : d->cube[i] ? SF_CUBE
+-                     : d->vol[i] ? SF_VOL
++                     : d->vol[i] ? ((d->cseam >> i) & 1 ? SF_VOLA : SF_VOL)
+                      : d->tarr[i] && (d->tex[i].nlev > 1 || ((d->cseam >> i) & 1)) ? SF_ARRMIP
+                      : d->tarr[i] ? SF_ARR
+                      : d->tcmp[i] ? SF_CMP
+@@ -3684,7 +3760,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         }
+         /* the layout of integer arrays / 3D textures, and the integer kind of the targets past the first */
+         for (int i = 0; i < d->ntex; i++) {
+-            if (egm_is_int(d->tex[i].fmt) && d->tarr[i]) {
++            if (egm_is_int(d->tex[i].fmt) && (d->tarr[i] || (d->vol[i] && ((d->cseam >> i) & 1)))) {
+                 volk = ((volk ^ (uint64_t)(i + 41) << 32 ^ (((d->cseam >> i) & 1) ? 2 : 1)) * 0x9e3779b97f4a7c15ull);
+                 volk = (volk ^ volk >> 29) >> 8 | 1;
+             }
+@@ -3703,6 +3779,22 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                 volk = (volk ^ volk >> 29) >> 8 | 1;
+             }
+         }
++        /* targets the program blends itself (eg_sb): their equations are compiled in.  And how the others hold alpha */
++        uint32_t sbm = 0;
++        for (int i = 0; i < 8; i++) {
++            const uint32_t *w = i ? d->mrt_osw[i] : d->osw, b = i ? d->mrt_blend[i] : d->blend;
++            const int f = i ? d->mrt[i].fmt : d->rt.fmt;
++            if (i ? !((d->mrt_mask >> (4 * i)) & 0xf) : d->rt.fmt == EGM_NONE) {
++                continue;
++            }
++            const bool sb = eg_sb(f, w, d->osw, b, d->rop != 0);
++            const uint64_t q = sb ? (uint64_t)b << 16 | (uint32_t)f << 4 | 3 : (b & (1u << 30)) ? egm_alpha_at(f, w) : 0;
++            sbm |= (uint32_t)sb << i;
++            if (q) {
++                volk = ((volk ^ (uint64_t)(i + 171) << 48 ^ q) * 0x9e3779b97f4a7c15ull);
++                volk = (volk ^ volk >> 29) >> 8 | 1;
++            }
++        }
+         /* the pixel program's fetch buffer formats (EG_VBFn) are compiled in: hashed into the same 56 bits */
+         for (int i = 0; i < EGX_MAX_VB; i++) {
+             if (d->pva.vbf[i]) {
+@@ -3827,6 +3919,32 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                     [src appendFormat:@"#define EG_OUT%d %s\n#define EG_RET%d(v) as_type<%s>(v)\n", i, ot, i, ot];
+                 }
+             }
++            if (sbm) {
++                NSMutableString *pp = [NSMutableString stringWithString:@"#define EG_SBP"];
++                [src appendString:@(SB_MSL)];
++                for (int i = 0; i < 8; i++) {
++                    if (!((sbm >> i) & 1)) {
++                        continue;
++                    }
++                    const uint32_t b = i ? d->mrt_blend[i] : d->blend, c = b & 0x1fff, a = (b >> 29) & 1 ? (b >> 16) & 0x1fff : c;
++                    const int f = i ? d->mrt[i].fmt : d->rt.fmt;
++                    const bool fl = f == EGM_R32F || f == EGM_RGBA32F || (f >= EGM_R16F && f <= EGM_RG32F) || f == EGM_RGBA16F || f == EGM_RG11B10F;
++                    const char *lo = fl ? "2.0f" : f >= EGM_RGBA8S && f <= EGM_R16S ? "-1.0f" : "0.0f";
++                    char no[8] = "";
++                    if (i) {
++                        snprintf(no, sizeof(no), "%d", i);
++                    }
++                    [src appendFormat:@"#define EG_RET%s(v) egsb(color%s, eg_d%d, %s, eg_bc, %#xu, %#xu, %du, %s)\n", no, no, i,
++                                      i ? [[NSString stringWithFormat:@"osws[%d]", i] UTF8String] : "osw", c, a, egm_channels(f), lo];
++                    if (!i) {
++                        [src appendString:@"#define EG_OUT float4\n"];
++                    } else {
++                        [src appendFormat:@"#define EG_OUT%d float4\n", i];
++                    }
++                    [pp appendFormat:@", float4 eg_d%d [[color(%d)]]", i, i];
++                }
++                [src appendFormat:@"%@, constant float4 &eg_bc [[buffer(15)]]\n", pp];
++            }
+             for (int i = 0; i < d->ntex; i++) {
+                 if ((d->gath >> i) & 1 && (sform[i] != SF_PLAIN && sform[i] != SF_NOMIP ? true : d->unnorm[i] || !((nobc >> i) & 1))) {
+                     uint32_t k = (d->unnorm[i] ? 1 : 0) | (d->tarr[i] ? 2 : 0) | (d->cube[i] ? 4 : 0) | (d->tex[i].srgb ? 8 : 0) |
+@@ -3834,7 +3952,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                                  (d->cube[i] ? (uint32_t)MAX(d->cubl[i], 1) << 8 : 0);
+                     [src appendFormat:@"#define EG_GTH%d(t, s, c, d, f, q, o, l, b) egt_gt(t, c, d, f, q, o, b, l, %#xu)\n", i, k];
+                 }
+-                if (sform[i] >= SF_MS) {        /* a multisampled texture: texelFetch, the sample in place of the level */
++                if (sform[i] >= SF_MS && sform[i] <= SF_MSZ) {        /* a multisampled texture: texelFetch, the sample in place of the level */
+                     static const char *const ty[] = { "texture2d_ms_array<float>", "texture2d_ms_array<uint>", "texture2d_ms_array<int>",
+                                                       "depth2d_ms_array<float>" };
+                     if (![src containsString:@"egp_ms("]) {
+@@ -3848,12 +3966,12 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                 }
+                 /* texelFetch of a layered texture: the layers / slices one under the other, or an array's slices */
+                 if (d->vol[i] || d->tarr[i]) {
+-                    [src appendFormat:sform[i] == SF_ARRMIP || (d->tarr[i] && ((d->cseam >> i) & 1)) ? @"#define EG_PLD%d(t, x, y, z, l, d) egp_lds(t, x, y, z, l, d)\n"
++                    [src appendFormat:sform[i] == SF_ARRMIP || (!d->cube[i] && ((d->cseam >> i) & 1)) ? @"#define EG_PLD%d(t, x, y, z, l, d) egp_lds(t, x, y, z, l, d)\n"
+                                       : @"#define EG_PLD%d(t, x, y, z, l, d) egp_lda(t, x, y, z, l, d, %uu)\n", i, d->vol[i] & 0x1fff];
+                 }
+                 if (sform[i] == SF_INT || sform[i] == SF_SINT) {
+                     const char *un = d->unnorm[i] ? "true" : "false";
+-                    [src appendFormat:@"#define EG_TEX%d %s<%s>\n", i, d->tarr[i] && ((d->cseam >> i) & 1) ? "texture2d_array" : "texture2d",
++                    [src appendFormat:@"#define EG_TEX%d %s<%s>\n", i, !d->cube[i] && ((d->cseam >> i) & 1) ? "texture2d_array" : "texture2d",
+                                       sform[i] == SF_INT ? "uint" : "int"];
+                     if (d->vol[i] || d->tarr[i] || d->cube[i]) {
+                         [src appendFormat:@"#define EG_SMP%d(t, s, c, d, m, v, f) egt_ua(t, c, d, f, %uu)\n"
+@@ -3889,10 +4007,10 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                                       "#define EG_SMC%d(t, s, c, d, m, v, f, r) egt_cmp(egt_cube##m(t, s, c, d, v, f).x, r, tx[%d])\n"
+                                       "#define EG_SMG%d(t, s, c, d, f, h, v) egt_cube0(t, s, c, d, 0.0f, f)\n",
+                                       i, i, i, 2 * i + 1, i];
+-                } else if (sform[i] == SF_VOL) {
+-                    [src appendFormat:@"#define EG_TEX%d texture2d<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_vol##m(t, s, c, d, v, f, %uu)\n"
++                } else if (sform[i] == SF_VOL || sform[i] == SF_VOLA) {
++                    [src appendFormat:@"#define EG_TEX%d texture2d%s<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_vol##m(t, s, c, d, v, f, %uu)\n"
+                                       "#define EG_SMG%d(t, s, c, d, f, h, v) egt_vol0(t, s, c, d, 0.0f, f, %uu)\n",
+-                                      i, i, d->vol[i] & 0xfffff, i, d->vol[i] & 0xfffff];
++                                      i, sform[i] == SF_VOLA ? "_array" : "", i, d->vol[i] & 0xfffff, i, d->vol[i] & 0xfffff];
+                 } else if (sform[i] == SF_ARRMIP) {
+                     /* an array with its mip levels: a texture2d_array (slice = layer, level = the guest's
+                      * level, the level-major layer layout — mip_view); the layer count is bound rows /
+@@ -4077,7 +4195,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                            ((d->write_mask & 4) ? MTLColorWriteMaskBlue : 0) |
+                            ((d->write_mask & 8) ? MTLColorWriteMaskAlpha : 0);
+             /* CB_BLEND0_CONTROL (Mesa evergreend.h S_028780_*); a logic op replaces blending (GL) */
+-            if (!eg_mtl_blend(ca, 0, d->blend, d->rop != 0, rt_int || d->rt.fmt == EGM_NONE, why, why_len)) {
++            if (!eg_mtl_blend(ca, 0, d->blend, d->rop != 0, rt_int || d->rt.fmt == EGM_NONE || (sbm & 1), egm_alpha_at(d->rt.fmt, d->osw), why, why_len)) {
+                 return -1;
+             }
+             for (int i = 1; i < 8; i++) {      /* targets 1..7: their own CB_COLORn_INFO format, CB_BLENDn_CONTROL
+@@ -4090,7 +4208,8 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                 cn.pixelFormat = fmt_of_surf(&d->mrt[i]);
+                 cn.writeMask = ((wm & 1) ? MTLColorWriteMaskRed : 0) | ((wm & 2) ? MTLColorWriteMaskGreen : 0) |
+                                ((wm & 4) ? MTLColorWriteMaskBlue : 0) | ((wm & 8) ? MTLColorWriteMaskAlpha : 0);
+-                if (!eg_mtl_blend(cn, i, d->mrt_blend[i], d->rop != 0, egm_is_int(d->mrt[i].fmt), why, why_len)) {
++                if (!eg_mtl_blend(cn, i, d->mrt_blend[i], d->rop != 0, egm_is_int(d->mrt[i].fmt) || ((sbm >> i) & 1),
++                                  egm_alpha_at(d->mrt[i].fmt, d->mrt_osw[i]), why, why_len)) {
+                     return -1;
+                 }
+             }
+@@ -4473,8 +4592,9 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         }
+         /* (set on every draw: a draw that joins a pass must not inherit the previous draw's state) */
+         [enc setFrontFacingWinding:(d->cull & 4) ? MTLWindingClockwise : MTLWindingCounterClockwise];
+-        [enc setDepthBias:d->zbias[0] slopeScale:d->zbias[1] clamp:0.0f];
+-        [enc setCullMode:!(d->cull & 3) || (d->cull & 3) == 3 ? MTLCullModeNone : (d->cull & 1) ? MTLCullModeFront
++        const bool wl = d->lines == 1 && (d->wind[3] & 0x400);     /* lines as triangles (ati-evergreen-shader.c wide_lines) */
++        [enc setDepthBias:d->zbias[0] slopeScale:wl ? 0.0f : d->zbias[1] clamp:d->zbias[2]];
++        [enc setCullMode:wl || !(d->cull & 3) || (d->cull & 3) == 3 ? MTLCullModeNone : (d->cull & 1) ? MTLCullModeFront
+                                                                                                 : MTLCullModeBack];
+         NSUInteger cfo, rgo;
+         id<MTLBuffer> cfb = ring_put(m, d->cf, 512 * 16, &cfo), rgb;    /* (bound to the fragment stage too, below) */
+@@ -4548,6 +4668,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         if (d->vgds) {
+             eg_metal_gds(m);
+             [enc setVertexBuffer:m->gds offset:0 atIndex:14];
++            [enc setVertexBytes:gv0 length:sizeof(gv0) atIndex:19];
+         }
+         if (!d->gs) {
+             ds_bind(m, enc, d);
+@@ -4596,7 +4717,13 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             [enc setFragmentBytes:d->kcp_len ? d->kcp : zero length:d->kcp_len ? d->kcp_len : 16 atIndex:1];
+         }
+         [enc setFragmentBytes:d->tsw length:sizeof(d->tsw) atIndex:2];
+-        [enc setFragmentBytes:d->osw length:sizeof(d->osw) atIndex:3];
++        uint32_t osws[8][4];
++        memcpy(osws, d->mrt_osw, sizeof(osws));
++        memcpy(osws[0], d->osw, sizeof(d->osw));
++        [enc setFragmentBytes:osws length:d->mrt_mask ? sizeof(osws) : 16 atIndex:3];
++        if (sbm) {
++            [enc setFragmentBytes:d->blend_color length:16 atIndex:15];
++        }
+         [enc setFragmentBytes:d->alpha length:sizeof(d->alpha) + sizeof(d->msu) + sizeof(d->zr) atIndex:7];
+         [enc setFragmentBytes:d->tx length:sizeof(d->tx) atIndex:8];     /* LOD bias, border colour (eg_tex_extras) */
+         if (d->pvb_buf) {
+@@ -4641,28 +4768,69 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             [enc setVisibilityResultMode:MTLVisibilityResultModeCounting offset:(NSUInteger)(m->vis_n + 1) * 8];
+             m->vis_n++;
+         }
++        if (d->vgds && d->gvn && !d->ts && !d->gs && (uint64_t)d->gvn * MAX(d->ninst, 1) * d->gvk <= GV_MAX) {
++            /* Metal runs a vertex function once for each corner of the triangles made here, and one that writes once for
++             * each index, so a vertex would count several times: it counts in a run over the vertices, of which nothing
++             * is drawn, and the draw takes the values kept from that */
++            uint32_t gv[4] = { 1, d->gvn, d->gvk, d->gvb }, n = d->gvc;
++            EgxVArgs v1 = vav;
++            id<MTLBuffer> ub = nil;
++            const uint8_t *src = d->ds || !v1.idx[0] ? NULL : d->ix_buf ? (const uint8_t *)[(id<MTLBuffer>)d->ix_buf contents] :
++                                 d->ix_vram ? (const uint8_t *)[m->vram contents] : d->ix;
++            v1.prim[0] = v1.prim[2] = 1;
++            v1.prim[1] = v1.prim[3] = 0;
++            memset(v1.map, 0, sizeof(v1.map));
++            if (src) {      /* each index once */
++                g_autofree uint8_t *seen = g_malloc0(d->gvn);
++                g_autofree uint32_t *u = g_new(uint32_t, n);
++                uint32_t k = 0;
++                src += v1.idx[2];
++                for (uint32_t i = 0; i < n; i++) {
++                    uint32_t v = v1.idx[0] == 2 ? ((const uint32_t *)src)[i] : ((const uint16_t *)src)[i], at = v + v1.idx[1] - d->gvb;
++                    if (at < d->gvn && !seen[at]) {
++                        seen[at] = 1;
++                        u[k++] = v;
++                    }
++                }
++                ub = [[m->dev newBufferWithBytes:u length:MAX(k, 1) * 4 options:MTLResourceStorageModeShared] autorelease];
++                n = k;
++                v1.idx[0] = 2;
++                v1.idx[2] = 0;
++                [enc setVertexBuffer:ub offset:0 atIndex:4];
++            }
++            [enc setVertexBytes:&v1 length:sizeof(v1) atIndex:3];
++            [enc setVertexBytes:gv length:sizeof(gv) atIndex:19];
++            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:MTLRenderStageVertex beforeStages:MTLRenderStageVertex];
++            [enc setScissorRect:(MTLScissorRect){ 0, 0, 0, 0 }];
++            if (n) {
++                [enc drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:n instanceCount:MAX(d->ninst, 1)];
++            }
++            [enc setScissorRect:sr];
++            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:MTLRenderStageVertex beforeStages:MTLRenderStageVertex];
++            gv[0] = 2;
++            [enc setVertexBytes:gv length:sizeof(gv) atIndex:19];
++            [enc setVertexBytes:&vav length:sizeof(vav) atIndex:3];
++            if (ub) {
++                if (ixmb) {
++                    [enc setVertexBuffer:ixmb offset:ixo atIndex:4];
++                } else {
++                    [enc setVertexBytes:d->ix length:d->ix_len atIndex:4];
++                }
++            }
++        }
+         [enc setTriangleFillMode:d->plines ? MTLTriangleFillModeLines : MTLTriangleFillModeFill];
+         if (d->ts) {
+             [enc drawPatches:0 patchStart:0 patchCount:d->ta[4] patchIndexBuffer:nil patchIndexBufferOffset:0
+                  instanceCount:1 baseInstance:0];
+         } else if (ixf && ixmb) {
+-            if (d->ds_np && d->vgds) {
+-                /* Metal runs a vertex function that writes once an index: the counters count in a run over the points, of
+-                 * which nothing is drawn, and the draw's own go nowhere */
+-                [enc setScissorRect:(MTLScissorRect){ 0, 0, 0, 0 }];
+-                [enc drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:d->ds_np];
+-                [enc setScissorRect:sr];
+-                [enc setVertexBuffer:[[m->dev newBufferWithLength:m->gds.length options:MTLResourceStorageModePrivate] autorelease]
+-                              offset:0 atIndex:14];
+-            }
+             /* vmain_ix: the guest's indices drive Metal's vertex fetch; VGT_INDX_OFFSET is the base vertex */
+             [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:d->nverts
+                              indexType:d->va.idx[0] == 2 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
+                            indexBuffer:ixmb indexBufferOffset:ixo + d->va.idx[2] instanceCount:MAX(d->ninst, 1)
+                             baseVertex:(NSInteger)(int32_t)d->va.idx[1] baseInstance:0];
+         } else if (!d->xshift) {
+-            [enc drawPrimitives:d->lines == 2 ? MTLPrimitiveTypePoint : d->lines ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle vertexStart:0
+-                    vertexCount:d->nverts instanceCount:MAX(d->ninst, 1)];
++            [enc drawPrimitives:d->lines == 2 ? MTLPrimitiveTypePoint : d->lines && !wl ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle vertexStart:0
++                    vertexCount:wl ? d->nverts * 3 : d->nverts instanceCount:MAX(d->ninst, 1)];
+         } else {
+             /* a linear target starting xshift pixels into its first row (EgMetalDraw.xshift): the draw moved right
+              * by that much, then what passed the row's end moved to the start of the next row */
+@@ -4673,8 +4841,8 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                 MTLScissorRect s0 = { x0, sr.y, MIN(x1, rs.w) - x0, sr.height };
+                 [enc setScissorRect:s0];
+                 [enc setVertexBytes:&va length:sizeof(va) atIndex:3];
+-                [enc drawPrimitives:d->lines == 2 ? MTLPrimitiveTypePoint : d->lines ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle vertexStart:0
+-                        vertexCount:d->nverts instanceCount:MAX(d->ninst, 1)];
++                [enc drawPrimitives:d->lines == 2 ? MTLPrimitiveTypePoint : d->lines && !wl ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle vertexStart:0
++                        vertexCount:wl ? d->nverts * 3 : d->nverts instanceCount:MAX(d->ninst, 1)];
+             }
+             if (x1 > rs.w && sr.y + sr.height < rs.h) {
+                 uint32_t w0 = x0 > rs.w ? x0 - rs.w : 0, w1 = MIN(x1 - rs.w, rs.w);
+@@ -4683,8 +4851,8 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                 va.voff[1] += 1.0f;
+                 [enc setScissorRect:s1];
+                 [enc setVertexBytes:&va length:sizeof(va) atIndex:3];
+-                [enc drawPrimitives:d->lines == 2 ? MTLPrimitiveTypePoint : d->lines ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle vertexStart:0
+-                        vertexCount:d->nverts instanceCount:MAX(d->ninst, 1)];
++                [enc drawPrimitives:d->lines == 2 ? MTLPrimitiveTypePoint : d->lines && !wl ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle vertexStart:0
++                        vertexCount:wl ? d->nverts * 3 : d->nverts instanceCount:MAX(d->ninst, 1)];
+             }
+         }
+         if (d->zcount && m->vis) {
+@@ -5022,6 +5190,7 @@ int eg_metal_so(EgMetal *m, const EgMetalDraw *d, uint32_t count, void *so, uint
+         if (d->vgds) {
+             eg_metal_gds(m);
+             [enc setVertexBuffer:m->gds offset:0 atIndex:14];
++            [enc setVertexBytes:gv0 length:sizeof(gv0) atIndex:19];
+         }
+         if (d->gs) {        /* the copy shader's records: the GSVS ring and the GL-order list (egso's R0.x) */
+             if (!m->so_gsvs || (d->gsl_gpu ? !m->so_gsx : !d->gsl || !d->gsl_n)) {
+@@ -5440,7 +5609,7 @@ int eg_metal_present_read(EgMetal *m, uint8_t *dst, uint32_t w, uint32_t h)
+ uint32_t *eg_metal_gds(EgMetal *m)
+ {
+     if (!m->gds) {
+-        m->gds = [m->dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
++        m->gds = [m->dev newBufferWithLength:64 + GV_MAX * 4 options:MTLResourceStorageModeShared];
+         memset(m->gds.contents, 0, 64);
+     }
+     return m->gds.contents;
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 6676afff4..b8f7f6f46 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -28,6 +28,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <stdarg.h>
++#include <ctype.h>
+ #include "ati-evergreen-shader.h"
+ 
+ typedef struct Buf {
+@@ -168,7 +169,7 @@ static const Op OPS[] = {
+     { "DOT4", 0, 0xbe, 2, K_4V },
+     /* Mesa's compiler (sfn): DOT_IEEE (AF_PREV_NEXT: its product + the next slot's result), MAX4, one component of a
+      * parameter, half floats */
+-    { "DOT_IEEE", 0, 0xaf, 2, K_V }, { "MAX4", 0, 0xc1, 1, K_4V }, { "INTERP_X", 0, 0xd8, 2, K_4V },
++    { "DOT_IEEE", 0, 0xaf, 2, K_V }, { "DOT", 0, 0xd0, 2, K_V }, { "MAX4", 0, 0xc1, 1, K_4V }, { "INTERP_X", 0, 0xd8, 2, K_4V },
+     { "INTERP_Z", 0, 0xd9, 2, K_4V }, { "FLT32_TO_FLT16", 0, 0xa2, 1, K_V }, { "FLT16_TO_FLT32", 0, 0xa3, 1, K_V },
+     /* doubles (DP_PRELUDE): each takes two to four slots, see alu_clause */
+     { "ADD_64", 0, 0xcb, 2, K_V }, { "MUL_64", 0, 0xca, 2, K_V }, { "FRACT_64", 0, 0xc6, 1, K_V }, { "SETE_64", 0, 0xb8, 2, K_V },
+@@ -509,7 +510,7 @@ static void op_expr(Ctx *c, char *out, size_t n, const Op *op, const char *a, co
+     /* INTERP_LOAD_P0 (r600_isa.c 0xE0): the parameter's value at the provoking vertex, src0 = the parameter, one
+      * channel per slot (Mesa r600_shader.c evergreen_interp_flat) — the flat inputs (SPI FLAT_SHADE), which the
+      * MSL already declares [[flat]], so the parameter itself */
+-    else if (!strcmp(m, "DOT_IEEE")) E("(%s * %s)", a, b);      /* the next slot's result is added after the group */
++    else if (!strcmp(m, "DOT_IEEE") || !strcmp(m, "DOT")) E("(%s * %s)", a, b);      /* the next slot's result is added after the group */
+     /* a thread's place in its wavefront: Mesa makes from it where a RAT operation returns its value, which is a
+      * register here (rimm) */
+     else if (!strncmp(m, "MBCNT_", 6)) E("0.0f");
+@@ -915,7 +916,7 @@ static void alu_clause(Ctx *c, uint32_t addr, uint32_t count, const int kb[4], c
+         }
+         for (int sl = 3; sl >= 0; sl--) {
+             for (int i = 0; i < ng; i++) {
+-                if (slot_of[i] == sl && !strcmp(ops[i]->name, "DOT_IEEE")) {
++                if (slot_of[i] == sl && (!strcmp(ops[i]->name, "DOT_IEEE") || !strcmp(ops[i]->name, "DOT"))) {
+                     if (sl == 3) {
+                         fail(c, "DOT_IEEE in slot w");
+                         return;
+@@ -1111,6 +1112,10 @@ static int tex_slot(Ctx *c, int res, int samp, int unnorm, int cmp)
+     return c->bind->ntex++;
+ }
+ 
++/* FORMAT_COMP_ALL [30] with SRF_MODE_ALL [31] (Mesa evergreend.h): 0 unsigned, 1 signed and NORM is (2c + 1) / (2^n - 1)
++ * (NO_ZERO), 2 signed and NORM is c / (2^(n - 1) - 1), at least -1 (ZERO_CLAMP_MINUS_ONE) */
++#define FETCH_SG(w1) (((w1) >> 30) & 1 ? 2u - ((w1) >> 31) : 0u)
++
+ static int vb_slot(Ctx *c, int id)
+ {
+     EgxBind *b = c->stage == 0 && c->vbind ? c->vbind : c->bind;
+@@ -1127,6 +1132,15 @@ static int vb_slot(Ctx *c, int id)
+     return b->nvb++;
+ }
+ 
++/* how many buffers an index may reach from buf on: the uniform blocks up to 15, the buffer textures up to 33 as far as
++ * there are slots */
++static int vb_reach(Ctx *c, int buf)
++{
++    EgxBind *v = c->stage == 0 && c->vbind ? c->vbind : c->bind;
++    int n = buf < 16 ? 16 - buf : buf >= 18 && buf < 34 ? 34 - buf : 1;
++    return buf < 16 || n <= EGX_MAX_VB - v->nvb ? n : v->nvb < EGX_MAX_VB ? EGX_MAX_VB - v->nvb : 1;
++}
++
+ /* the slot of fetch buffer id under an index mode (1 / 2 add CF_IDX0 / 1), as an index expression: the n buffers from id on
+  * take slots one after another */
+ static const char *vb_at(Ctx *c, char *b, size_t len, int id, int n, int mode, int *first)
+@@ -1293,12 +1307,12 @@ static void vfetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         int kk;
+         if ((w2 >> 21) & 3) {
+             char at[48];
+-            vb_at(c, at, sizeof(at), buf, buf < 16 ? 16 - buf : 1, (w2 >> 21) & 3, &kk);
++            vb_at(c, at, sizeof(at), buf, vb_reach(c, buf), (w2 >> 21) & 3, &kk);
+             if (constf) {
+                 bp(c->o, "    { uint k_ = %s; float4 f = cs_fetch(vb, sm, va, k_, " FU("R[%d].%c") ", %du, va.vbf[k_]);\n", at, src, CH[sch], off);
+             } else {
+                 bp(c->o, "    { uint k_ = %s; float4 f = cs_fetch(vb, sm, va, k_, " FU("R[%d].%c") ", %du, %#xu);\n", at, src, CH[sch], off,
+-                   (unsigned)(fmt | num << 6 | 0x688 << 8 | ((w1 >> 30) & 1) << 20));
++                   (unsigned)(fmt | num << 6 | 0x688 << 8 | FETCH_SG(w1) << 20));
+             }
+             dst_swizzle(c, dst, sel, "f");
+             bp(c->o, "    }\n");
+@@ -1309,7 +1323,7 @@ static void vfetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+             bp(c->o, "    { float4 f = cs_fetch(vb, sm, va, %d, " FU("R[%d].%c") ", %du, va.vbf[%d]);\n", kk, src, CH[sch], off, kk);
+         } else {
+             bp(c->o, "    { float4 f = cs_fetch(vb, sm, va, %d, " FU("R[%d].%c") ", %du, %#xu);\n", kk, src, CH[sch], off,
+-               (unsigned)(fmt | num << 6 | 0x688 << 8 | ((w1 >> 30) & 1) << 20));
++               (unsigned)(fmt | num << 6 | 0x688 << 8 | FETCH_SG(w1) << 20));
+         }
+         dst_swizzle(c, dst, sel, "f");
+         bp(c->o, "    }\n");
+@@ -1319,7 +1333,7 @@ static void vfetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+     if (((w2 >> 21) & 3) && c->stage != 1) {
+         /* BUFFER_INDEX_MODE [22:21]: an array of uniform blocks indexed by an expression */
+         char at[48];
+-        int n = buf < 16 ? 16 - buf : 1, first;
++        int n = vb_reach(c, buf), first;
+         EgxBind *vb = c->stage == 0 && c->vbind ? c->vbind : c->bind;
+         vb_at(c, at, sizeof(at), vbid, n, (w2 >> 21) & 3, &first);
+         for (int i = 0; i < n && !c->err; i++) {
+@@ -1330,7 +1344,7 @@ static void vfetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         if (constf) {
+             bp(c->o, "va.vbf[k_]);\n");
+         } else {
+-            bp(c->o, "%#xu);\n", (unsigned)(fmt | num << 6 | 0x688 << 8 | ((w1 >> 30) & 1) << 20));
++            bp(c->o, "%#xu);\n", (unsigned)(fmt | num << 6 | 0x688 << 8 | FETCH_SG(w1) << 20));
+         }
+         dst_swizzle(c, dst, sel, "f");
+         bp(c->o, "    }\n");
+@@ -1398,7 +1412,7 @@ static void vfetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+     }
+     bp(c->o, "    { float4 f = vb_any(vb, va.vbo[%d] + " FU("R[%d].%c") " * va.vbs[%d] + %du, %#xu);\n",
+        k, src, CH[sch], k, off,
+-       fmt | num << 6 | (w1 >> 30 & 1) << 20 | (0u << 8) + (1u << 11) + (2u << 14) + (3u << 17));
++       fmt | num << 6 | FETCH_SG(w1) << 20 | (0u << 8) + (1u << 11) + (2u << 14) + (3u << 17));
+     dst_swizzle(c, dst, sel, "f");
+     bp(c->o, "    }\n");
+ }
+@@ -1574,12 +1588,16 @@ static void tex_fetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         bp(c->o, "    }\n");
+         return;
+     }
+-    if (op == 0x0e && c->stage == 0) {
++    if (op == 0x0e && (c->stage == 0 || c->stage == 2)) {
+         /* GET_BUFFER_RESINFO (r600_isa.c 0x0e, FF_VTX: textureSize of a samplerBuffer, Mesa TXQ on a buffer) in a
+          * vertex / GS / DS slot: the element count in x.  The host derives it from the buffer resource's words
+          * into vtdim.x (the hardware's arithmetic, stub.c), the slot otherwise a RESINFO-only one */
+         k = tex_slot(c, res, samp, unnorm, -1);
+-        bp(c->o, "    { float4 t = as_type<float4>(uint4(%s[%d].x, 0u, 0u, 0u));\n", dp, k);
++        if (c->stage == 2) {
++            bp(c->o, "    { float4 t = as_type<float4>(uint4(tdim[%d].x, 0u, 0u, 0u));\n", EGX_MAX_TEX + k);
++        } else {
++            bp(c->o, "    { float4 t = as_type<float4>(uint4(%s[%d].x, 0u, 0u, 0u));\n", dp, k);
++        }
+         dst_swizzle(c, dst, sel, "t");
+         bp(c->o, "    }\n");
+         return;
+@@ -1948,7 +1966,7 @@ static void export(Ctx *c, uint32_t w0, uint32_t w1)
+             }
+             bp(c->o, "    color%d = float4(%s, %s, %s, %s);\n", i, f[0], f[1], f[2], f[3]);
+         }
+-        c->ncol = burst;
++        c->ncol = burst > c->ncol ? burst : c->ncol;    /* (target 1's may have come first) */
+         c->nexp++;
+         return;
+     }
+@@ -2154,15 +2172,16 @@ static void gds_op(Ctx *c, const uint32_t m[3])
+         snprintf(v, sizeof(v), sy == 5 ? "0x3f800000u" : "0u");
+     }
+     c->bind->gds_used |= 1u << id;
++    int site = c->bind->gds_n++;
+     if (op == 0x32) {
+-        bp(c->o, "    if (st == 0u) { uint gv_ = atomic_load_explicit(&gds[%s], memory_order_relaxed);", is);
++        bp(c->o, "    if (st == 0u) { uint gv_; EG_GV(%d, atomic_load_explicit(&gds[%s], memory_order_relaxed))", site, is);
+     } else if (op == 0x10 || op == 0x30) {
+         int sx = (m[0] >> 20) & 7, sz = (m[0] >> 26) & 7;
+         char nv[48];
+         (void)sx;
+         /* (Mesa 25.0 names no channel for the new value: 0, SRC_SEL 4) */
+         snprintf(nv, sizeof(nv), sz < 4 ? "as_type<uint>(R[%d].%c)" : "0u", sg, CH[sz & 3]);
+-        bp(c->o, "    if (st == 0u) { uint gv_ = egx_dcas((device uint *)gds, %s, %s, %s);", is, v, nv);
++        bp(c->o, "    if (st == 0u) { uint gv_; EG_GV(%d, egx_dcas((device uint *)gds, %s, %s, %s))", site, is, v, nv);
+     } else {
+         for (k = 0; k < (int)(sizeof(G) / sizeof(G[0])) && G[k].op != (op & 0x1f); k++) {
+         }
+@@ -2171,7 +2190,7 @@ static void gds_op(Ctx *c, const uint32_t m[3])
+             return;
+         }
+         snprintf(vv, sizeof(vv), G[k].val, v);
+-        bp(c->o, "    if (st == 0u) { uint gv_ = egx_d%s((device uint *)gds, %s, %s);", G[k].fn, is, vv);
++        bp(c->o, "    if (st == 0u) { uint gv_; EG_GV(%d, egx_d%s((device uint *)gds, %s, %s))", site, G[k].fn, is, vv);
+     }
+     for (int i = 0; i < 4; i++) {
+         int s = (m[2] >> (3 * i)) & 7;
+@@ -3074,6 +3093,29 @@ static const char PRELUDE2[] =
+     "static float4 egt_vol1(texture2d<float> t, sampler s, float2 c, uint4 d, float v, float f, uint q) {\n"
+     "  return egt_vols(t, s, c, d, f, q, v, true);\n"
+     "}\n"
++    /* the same as a texture2d_array, a slice a slice (EgMetalDraw.cseam): more rows in all than a Metal texture has */
++    "static float4 egt_vasm(texture2d_array<float> t, sampler s, float2 c, uint4 d, float z, uint q, float v, bool b) {\n"
++    "  float n = float(q & 0x1fffu), h = float(d.y), my = 2.0f * fract(c.y * 0.5f);\n"
++    "  float y = (q & 0x8000u) != 0u ? fract(c.y) : (q & 0x40000u) != 0u ? (my > 1.0f ? 2.0f - my : my)\n"
++    "          : clamp((q & 0x10000u) != 0u ? fabs(c.y) : c.y, 0.0f, 1.0f);\n"
++    "  float zz = (q & 0x20000u) != 0u ? fabs(z) : z, mz = zz - 2.0f * n * floor(zz / (2.0f * n));\n"
++    "  zz = (q & 0x4000u) != 0u ? zz - n * floor(zz / n) : (q & 0x80000u) != 0u ? (mz > n ? 2.0f * n - mz : mz) : zz;\n"
++    "  uint k = uint(clamp(zz, 0.0f, n - 1.0f));\n"
++    "  float2 uv = float2(c.x, clamp(y * h, 0.5f, h - 0.5f) / h);\n"
++    "  return b ? t.sample(s, uv, k, bias(v)) : t.sample(s, uv, k, level(v));\n"
++    "}\n"
++    "static float4 egt_vols(texture2d_array<float> t, sampler s, float2 c, uint4 d, float r, uint q, float v, bool b) {\n"
++    "  float n = float(q & 0x1fffu);\n"
++    "  if ((q & 0x2000u) == 0u) return egt_vasm(t, s, c, d, floor(r * n), q, v, b);\n"
++    "  float z = r * n - 0.5f, z0 = floor(z);\n"
++    "  return mix(egt_vasm(t, s, c, d, z0, q, v, b), egt_vasm(t, s, c, d, z0 + 1.0f, q, v, b), z - z0);\n"
++    "}\n"
++    "static float4 egt_vol0(texture2d_array<float> t, sampler s, float2 c, uint4 d, float v, float f, uint q) {\n"
++    "  return egt_vols(t, s, c, d, f, q, v, false);\n"
++    "}\n"
++    "static float4 egt_vol1(texture2d_array<float> t, sampler s, float2 c, uint4 d, float v, float f, uint q) {\n"
++    "  return egt_vols(t, s, c, d, f, q, v, true);\n"
++    "}\n"
+     /* border colour (host eg_tex_extras): x = (fl.y bits) [0] s / [1] t axis in a border mode, [2] unnormalised;
+      * a coordinate outside [0, 1] on such an axis reads bc */
+     /* a point-sprite input (host pmap 0x2000): components by PNT_SPRITE_OVRD (0 zero, 1 one, 2 s, 3 t), t flipped
+@@ -3235,6 +3277,7 @@ static const char PRELUDE2[] =
+     "  float4 m = float4(1023.0f, 1023.0f, 1023.0f, 3.0f);\n"
+     "  if (nf == 1u) return sg != 0u ? as_type<float4>(s) : as_type<float4>(u);\n"
+     "  if (nf == 2u) return sg != 0u ? float4(s) : float4(u);\n"
++    "  if (sg == 2u) return max(float4(s) / float4(511.0f, 511.0f, 511.0f, 1.0f), float4(-1.0f));\n"
+     "  return sg != 0u ? max((2.0f * float4(s) + 1.0f) / m, float4(-1.0f)) : float4(u) / m;\n"
+     "}\n"
+     "static float4 vb_any(constant uchar *b, uint o, uint f) {\n"
+@@ -3573,6 +3616,8 @@ static const char OFS_PRELUDE[] =
+     "  return egt_gamarr0(t, s, egt_sh(c, d, false), d, f, h, v); }\n"
+     "EGO float4 egt_vol0(texture2d<float> t, sampler s, egt_co<X, Y> c, uint4 d, float v, float f, uint q) {\n"
+     "  return egt_vol0(t, s, egt_sh(c, d, false), d, v, f, q); }\n"
++    "EGO float4 egt_vol0(texture2d_array<float> t, sampler s, egt_co<X, Y> c, uint4 d, float v, float f, uint q) {\n"
++    "  return egt_vol0(t, s, egt_sh(c, d, false), d, v, f, q); }\n"
+     "EGO float4 egt_f1(texture2d<float> t, sampler s, egt_co<X, Y> c, uint4 d, float v, float4 fl) { (void)fl;\n"
+     "  return t.sample(s, c.c * float2(d.xy) / float2(d.zw), bias(v), int2(X, Y)); }\n"
+     "EGO float egt_d1(depth2d<float> t, sampler s, egt_co<X, Y> c, float v, float r) {\n"
+@@ -3582,6 +3627,8 @@ static const char OFS_PRELUDE[] =
+     "EGO float4 egt_amarr1(texture2d_array<float> t, sampler s, egt_co<X, Y> c, uint4 d, float v, float f) {\n"
+     "  return egt_amarr1(t, s, egt_sh(c, d, false), d, v, f); }\n"
+     "EGO float4 egt_vol1(texture2d<float> t, sampler s, egt_co<X, Y> c, uint4 d, float v, float f, uint q) {\n"
++    "  return egt_vol1(t, s, egt_sh(c, d, false), d, v, f, q); }\n"
++    "EGO float4 egt_vol1(texture2d_array<float> t, sampler s, egt_co<X, Y> c, uint4 d, float v, float f, uint q) {\n"
+     "  return egt_vol1(t, s, egt_sh(c, d, false), d, v, f, q); }\n";
+ 
+ /* writable resources (RATs), counters and shared variables: for the compute kernel, and a pixel shader that uses them.
+@@ -3604,7 +3651,9 @@ static const char ATOM_PRELUDE[] =
+     " static uint A##cas(P uint *p, uint i, uint c, uint v) { uint e = c;\\\n"
+     "  while (!atomic_compare_exchange_weak_explicit((P atomic_uint *)(p + i), &e, v, memory_order_relaxed, memory_order_relaxed) && e == c) { }\\\n"
+     "  return e; }\n"
+-    "EGX_ATOM(egx_d, device)\n";
++    "EGX_ATOM(egx_d, device)\n"
++    /* what counter instruction k gives gv_: the operation x, or (EgMetalDraw.gvn, egvs) its value kept for the vertex */
++    "#define EG_GV(k, ...) gv_ = __VA_ARGS__;\n";
+ 
+ static const char RAT_PRELUDE[] =
+     "struct EgxRat { uint off, pitch, slice, bpp, w, h, d, fmt, num, swap, sys, kind; };\n"
+@@ -3683,6 +3732,56 @@ static const char RAT_PRELUDE[] =
+     "  return vb_any((r.sys != 0u ? sm : vb), r.off + i * r.bpp + off, f);\n"
+     "}\n";
+ 
++/* Lines wider than a pixel (PA_SU_LINE_CNTL WIDTH; EgxBind.wind bit 3): Metal has none, so with pw.w bit 10 a segment is two
++ * triangles.  vmain, whose text is the last in o, becomes vline_, one end of a segment; the new vmain moves that by half the
++ * width along the axis the line runs less along, which is how a line without antialiasing is widened (GL 2.1, 3.4.2) */
++static void wide_lines(Buf *o)
++{
++    char *v = NULL, *t;
++    for (char *q = o->s; (q = strstr(q, "\nvertex VOC vmain(")); q++) {
++        v = q + 1;
++    }
++    char *end = v ? strstr(v, ") {\n") : NULL;
++    if (!end) {
++        return;
++    }
++    char *sig = strndup(v + strlen("vertex VOC vmain("), end - v - strlen("vertex VOC vmain(")), *body = strdup(end);
++    Buf ps = { 0 }, as = { 0 };
++    for (char *p = strtok_r(sig, ",", &t); p; p = strtok_r(NULL, ",", &t)) {
++        char *at = strstr(p, " [["), *nm;
++        char *one = strndup(p, at ? (size_t)(at - p) : strlen(p));
++        nm = one + strlen(one);
++        while (nm > one && (isalnum((unsigned char)nm[-1]) || nm[-1] == '_')) {
++            nm--;
++        }
++        bp(&ps, "%s%s", ps.n ? "," : "", one);
++        bp(&as, "%s%s", as.n ? ", " : "", as.n ? nm : "q_");
++        free(one);
++    }
++    free(sig);
++    char *full = strndup(v + strlen("vertex VOC vmain("), end - v - strlen("vertex VOC vmain("));
++    o->n = v - o->s;
++    o->s[o->n] = 0;
++    bp(o, "static VOC vline_(%s%s", ps.s, body);
++    bp(o, "vertex VOC vmain(%s) {\n"
++          "  if ((pw.w & 0x400u) == 0u) { uint q_ = vid; return vline_(%s); }\n"
++          "  uint c_ = vid %% 6u; c_ = c_ < 3u ? c_ : c_ == 3u ? 2u : c_ == 4u ? 1u : 3u;    /* (flat values are the first vertex's: the segment's first end) */\n"
++          "  uint q_ = vid / 6u * 2u; VOC r = vline_(%s); q_++; VOC b = vline_(%s);\n"
++          "  float4 pa = r.pos, pb = b.pos; const float e_ = 1e-6f;\n"
++          "  if (pa.w < e_ && pb.w > e_) pa = mix(pb, pa, (pb.w - e_) / (pb.w - pa.w));   /* (an end behind the eye) */\n"
++          "  else if (pb.w < e_ && pa.w > e_) pb = mix(pa, pb, (pa.w - e_) / (pa.w - pb.w));\n"
++          "  float2 d_ = fabs((pb.xy / pb.w - pa.xy / pa.w) * va.vprect.zw);\n"
++          "  float2 h_ = d_.x >= d_.y ? float2(0.0f, va.psize.z / va.vprect.w) : float2(va.psize.z / va.vprect.z, 0.0f);\n"
++          "  float4 p_ = (c_ & 1u) != 0u ? b.pos : r.pos;\n"
++          "  p_.xy += ((c_ & 2u) != 0u ? h_ : -h_) * p_.w;\n"
++          "  if ((c_ & 1u) != 0u) r = b;\n"
++          "  r.pos = p_;\n  return r;\n}\n", full, as.s, as.s, as.s);
++    free(full);
++    free(body);
++    free(ps.s);
++    free(as.s);
++}
++
+ /* a copy of text with every `a` a `b` */
+ static char *str_all(const char *s, const char *a, const char *b)
+ {
+@@ -3920,6 +4019,10 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+             memcpy(vsb->tex_cmp, g_tex_cmp, sizeof(g_tex_cmp));
+         }
+     }
++    if (!lshs && !c.err && c.npos == 0) {       /* (streamout or stores alone; what it draws is undefined: nothing) */
++        bp(&vbody, "    o.pos = float4(4.0f, 4.0f, 0.0f, 1.0f);\n");
++        c.npos = 1;
++    }
+     if (!lshs && !c.err && c.npos != 1) {
+         fail(&c, "vertex shader exports %d positions", c.npos);
+     }
+@@ -4082,11 +4185,12 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     bp(&o, " };\n");
+     }
+     /* line stipple (PA_SC_LINE_STIPPLE): lsd is the distance along the line's major axis in pixels from the
+-     * segment's first vertex; pattern bit (lsd / repeat) mod 16, first bit the lowest */
++     * segment's first vertex (a whole number where it runs from a pixel's centre, which the interpolation may miss by a little);
++     * pattern bit (lsd / repeat) mod 16, first bit the lowest */
+     if (nolsd) {
+         bp(&o, "#define EG_LINE_STIPPLE(i, v) do { } while (0)\n");
+     } else {
+-        bp(&o, "#define EG_LINE_STIPPLE(i, v) do { if ((v).lstip.x != 0u) { uint b_ = uint((i).lsd / float((v).lstip.z)) & 15u;"
++        bp(&o, "#define EG_LINE_STIPPLE(i, v) do { if ((v).lstip.x != 0u) { uint b_ = uint(((i).lsd + 0.03125f) / float((v).lstip.z)) & 15u;"
+                " if ((((v).lstip.y >> b_) & 1u) == 0u) discard_fragment(); } } while (0)\n");
+     }
+     /* vmain's output: VO plus the user clip distances (a clip_distance array is not allowed in a stage_in struct) */
+@@ -4120,11 +4224,11 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         bp(&vp, ", device const float4 *tco, constant uint4 *ta, device const uint *lds, constant uint *hb");
+         bp(&va_, ", tco, ta, lds, hb");
+     }
+-    const char *gdp = vsb->gds_used ? ", device atomic_uint *gds [[buffer(14)]]" : "";
++    const char *gdp = vsb->gds_used ? ", device atomic_uint *gds [[buffer(14)]], constant uint4 &gvr [[buffer(19)]]" : "";
+     if (vsb->gds_used) {
+         bp(&o, "%s", ATOM_PRELUDE);
+-        bp(&vp, ", device atomic_uint *gds");
+-        bp(&va_, ", gds");
++        bp(&vp, ", device atomic_uint *gds, constant uint4 &gvr");
++        bp(&va_, ", gds, gvr");
+     }
+     /* iid_: the instance (NUM_INSTANCES).  The vertex shader starts with R0 = (vertex, instance / STEP_RATE_0,
+      * instance / STEP_RATE_1, instance): the fetch shader's INSTANCE_DATA fetches index with R0.w for divisor 1
+@@ -4157,6 +4261,10 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+      * position arithmetic gave positions some last bits apart, and a colour pass drawn LEQUAL over its depth pass
+      * lost pixels in whole 32x32 tiles (3DMark Vantage's cloth test: 16 of 113 vertices, artifacts/invar/pair.m) */
+     bp(&o, "#pragma METAL fp math_mode(safe)\n#pragma METAL fp contract(off)\n");
++    if (vsb->gds_used) {    /* gvr: 1 a run that keeps the values, 2 one that uses them; vertices an instance, instructions, first vertex */
++        bp(&o, "#undef EG_GV\n#define EG_GV(k, ...) { device uint *gk_ = (device uint *)gds + 16u + (iid_ * gvr.y + vid - gvr.w) * gvr.z + k##u; \\\n"
++               " if (gvr.x == 2u) gv_ = *gk_; else { gv_ = __VA_ARGS__; if (gvr.x == 1u) *gk_ = gv_; } }\n");
++    }
+     bp(&o, "static VO egvs(uint vid, constant float4 *cf, constant float4 *kc, constant uchar *vb,"
+            " constant EgxVArgs &va%s) {\n"
+            "  VO o = {}; float4 R[128]; float4 pv = 0.0f; float ps = 0.0f;\n"
+@@ -4172,6 +4280,9 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+        : vsb->prid ? "R[0] = as_type<float4>(uint4(vid, iid_ / max(va.istep[0], 1u), prid_, iid_));"
+                     : "R[0] = as_type<float4>(uint4(vid, iid_ / max(va.istep[0], 1u), iid_ / max(va.istep[1], 1u), iid_));",
+        sor, vbody.s ? vbody.s : "", v_ar ? " (void)ar;" : "");
++    if (vsb->gds_used) {
++        bp(&o, "#undef EG_GV\n#define EG_GV(k, ...) gv_ = __VA_ARGS__;\n");
++    }
+     if (vsb->nso) {
+         /* the streamout pass: the vertex stage once per GUEST vertex (draw order, one record each), writing the
+          * captured dwords into buffer 7 (the staged streamout buffer; sop = x the record-0 dword offset, y the
+@@ -4462,9 +4573,6 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+                "   * TriFanVertsFirstPV marks 1 and 2), a strip's odd sub-triangle at vertex t, a POLYGON (kind 5)\n"
+                "   * and lists at corner 0 */\n"
+                "  if (va.prim.z >= 3u) { k = k / 3u * 3u + (k %% 3u + pvr) %% 3u; }\n"
+-               "  /* a flat line: GL's provoking end is the segment's second vertex by default, so the segment is drawn\n"
+-               "   * from that end (Metal's [[flat]] reads its first); a point has one vertex */\n"
+-               "  if (va.prim.z == 2u && va.pvfirst == 0u) { k ^= 1u; }\n"
+                "  uint corner = va.map[k], base = prim * va.prim.x;\n"
+                "  if (va.prim.w == 1u || va.prim.w == 5u) { base = 0u; corner = k == 0u ? 0u : prim + k; }   /* fan */\n"
+                "  if (va.prim.w == 2u) { base = 0u;   /* strip */\n"
+@@ -4500,8 +4608,20 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     }
+     bp(&o, "    }\n");
+     bp(&o, "  } else {\n"
+-           "    o = egvs(eg_ix(base + corner, ix, va), cf, kc, vb, va%s);\n"
+-           "  }\n", va_.s);
++           "    o = egvs(eg_ix(base + corner, ix, va), cf, kc, vb, va%s);\n", va_.s);
++    if (psb->flat) {
++        /* the segment is not turned round for that: a line has the pixel it starts in and not the one it ends in */
++        bp(&o, "    if (va.prim.z == 2u && va.pvfirst == 0u && k == 0u) {   /* a flat line: GL's provoking end is the second by default, Metal's the first */\n"
++               "      uint c_ = va.prim.w == 3u ? prim + 1u : va.prim.w == 4u ? (prim + 1u) %% va.prim.x : va.map[1];\n"
++               "      VO f_ = egvs(eg_ix(base + c_, ix, va), cf, kc, vb, va%s);\n     ", va_.s);
++        for (int i = 0; i < np; i++) {
++            if ((psb->flat >> i) & 1) {
++                bp(&o, " o.p%d = f_.p%d;", i, i);
++            }
++        }
++        bp(&o, "\n    }\n");
++    }
++    bp(&o, "  }\n");
+     }
+     if (ccd && !(g && g->tess)) {
+         /* CULL_DIST_ENA_n (PA_CL_VS_OUT_CNTL [15:8], ucpena.y): a primitive all of whose vertices have a negative distance n is
+@@ -4542,9 +4662,10 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         free(cs);
+     }
+     if ((vsb->wind & 4) && corner1 > corner0) {
+-        bp(&o, "  if (pw.x != 0u && (pw.w & 0x80u) == 0u) {   /* points of a polygon: flat values from its provoking vertex */\n"
+-               "    uint nc_ = pw.x, b = vid / nc_ * pw.y;\n"
+-               "    VO q_ = egvs(eg_ix(b + (va.pvfirst == 0u ? nc_ - 1u : (pw.w & 0x100u) != 0u ? 1u : 0u), ix, va), cf, kc, vb, va%s);\n", va_.s);
++        bp(&o, "  if (pw.x != 0u) {   /* points or edges of a polygon: flat values from its provoking vertex */\n"
++               "    uint nc_ = pw.y / pw.z, b = vid / pw.x * pw.y;\n"
++               "    uint pk_ = va.pvfirst != 0u ? ((pw.w & 0x100u) != 0u ? 1u : 0u) : (pw.w & 0x200u) != 0u ? 2u : nc_ - 1u;\n"
++               "    VO q_ = egvs(eg_ix(b + pk_ * pw.z, ix, va), cf, kc, vb, va%s);\n", va_.s);
+         for (int i = 0; i < np; i++) {
+             if ((psb->flat >> i) & 1) {
+                 bp(&o, "    o.p%d = q_.p%d;\n", i, i);
+@@ -4565,6 +4686,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+                " g2 = egvs(eg_ix(b + 2u * pw.z, ix, va), cf, kc, vb, va%s);\n"
+                "    float2 q0 = g0.pos.xy / g0.pos.w, q1 = g1.pos.xy / g1.pos.w, q2 = g2.pos.xy / g2.pos.w;\n"
+                "    float cr = (q1.x - q0.x) * (q2.y - q0.y) - (q1.y - q0.y) * (q2.x - q0.x);\n"
++               "    if ((va.vscale.x < 0.0f) == (va.vscale.y < 0.0f)) cr = -cr;    /* as the viewport turns it, y down the window */\n"
+                "    bool front = (cr > 0.0f) != ((pw.w & 32u) != 0u);   /* calibrated: cr > 0 is the front face\n"
+                "                                                            with FACE 0 (the fill side's Metal culling\n"
+                "                                                            keeps the same polygons) */\n"
+@@ -4668,6 +4790,9 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     }
+     }
+     bp(&o, "  return r;\n}\n");
++    if (vsb->wind & 8) {
++        wide_lines(&o);
++    }
+     if (!vsb->prid && !g && !vsb->wind && !psb->flat && !psb->exm && o.s && o.n > tail0) {
+         /* vmain_ix: the same vertex stage for a Metal indexed draw of a plain triangle list — vertex_id is the
+          * guest's index plus VGT_INDX_OFFSET (Metal's baseVertex), so the program runs once per distinct vertex
+@@ -4773,14 +4898,16 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         bp(&o, "#ifndef EG_SID\n#define EG_SID 0u\n#endif\n");
+     }
+     if (psb->early) {
+-        bp(&o, "[[early_fragment_tests]] ");
++        bp(&o, "#ifndef EG_SBP\n#define EG_SBP\n#endif\n[[early_fragment_tests]] ");
++    } else {    /* (what blending in the program takes besides: metal.m's eg_sb) */
++        bp(&o, "#ifndef EG_SBP\n#define EG_SBP\n#endif\n");
+     }
+     bp(&o, "fragment %s fmain(%s in [[stage_in]],%s bool eg_ff [[front_facing]], uint eg_cov [[sample_mask, function_constant(eg_ffon)]],"
+            " constant float4 *cf [[buffer(0)]],"
+-           " constant float4 *kc [[buffer(1)]], constant uint4 *tsw [[buffer(2)]], constant uint4 &osw [[buffer(3)]],"
++           " constant float4 *kc [[buffer(1)]], constant uint4 *tsw [[buffer(2)]], constant uint4 %s [[buffer(3)]],"
+            " constant uchar *vb [[buffer(4)]], constant EgxVArgs &va [[buffer(5)]], constant uint4 *tdim [[buffer(6)]],"
+            " constant uint4 &at [[buffer(7)]], constant float4 *tx [[buffer(8)]]", fstruct ? "EgFOut" : "EG_OUT",
+-           remap ? "VI" : "VO", nolsd ? "" : " float2 pcoord [[point_coord]],");
++           remap ? "VI" : "VO", nolsd ? "" : " float2 pcoord [[point_coord]],", ncol > 1 && !dual ? "*osws" : "&osw");
+     for (int i = 0; i < psb->ntex; i++) {
+         bp(&o, ", EG_TEX%d t%d [[texture(%d)]], sampler s%d [[sampler(%d)]]", i, i, i, i, i);
+     }
+@@ -4805,8 +4932,9 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     if (psb->fxp) {
+         snprintf(fxs, sizeof(fxs), "  R[%d].w = as_type<float>(EG_SID);\n", psb->fxp - 1);
+     }
+-    bp(&o, ") {\n"
+-           "  float4 R[128]; float4 pv = 0.0f; float ps = 0.0f; float4 color = 0.0f, color1 = 0.0f, color2 = 0.0f, color3 = 0.0f%s;"
++    /* (each target takes the channels its COMP_SWAP says: EgMetalDraw.osw, mrt_osw) */
++    bp(&o, " EG_SBP) {\n%s", ncol > 1 && !dual ? "  constant uint4 &osw = osws[0];\n" : "");
++    bp(&o, "  float4 R[128]; float4 pv = 0.0f; float ps = 0.0f; float4 color = 0.0f, color1 = 0.0f, color2 = 0.0f, color3 = 0.0f%s;"
+            " float fdepth = in.pos.z; uint fsten = 0u, fmask = 0xffffffffu; (void)fsten; (void)fmask;\n"
+            "  uint st = 0u; bool pred = false; uint stk[32]; int sp = 0;%s\n"
+            "  for (int i = 0; i < 128; i++) R[i] = 0.0f;\n"
+@@ -4815,7 +4943,8 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     "   * the CLIP w in the fourth component (Apple's gl_FragCoord.w programs are RECIP of it, piglit\n"
+     "   * fragcoord_w: w = 2.0 in the VS wants 0.5 out; glsl-fs-fragcoord-zw-perspective's colour probes) */\n"
+            "  if ((eg_ffinfo & 0x8000u) != 0u) { R[(eg_ffinfo >> 8) & 0x7fu][(eg_ffinfo >> 4) & 3u] ="
+-           " eg_ff ? 1.0f : -1.0f; }   /* SPI_PS_IN_CONTROL_1.FRONT_FACE_ENA: +1.0 front / -1.0 back */\n"
++           " ((eg_ffinfo & 3u) != 0u ? (eg_ffinfo & 3u) == 1u : eg_ff) ? 1.0f : -1.0f; }"
++           "   /* SPI_PS_IN_CONTROL_1.FRONT_FACE_ENA: +1.0 front / -1.0 back; 1, 2: that face, of a polygon drawn as lines or points */\n"
+            "%s%s  float4 vin[%d] = {", cols.s ? cols.s : "", nolsd ? (p_ar ? " int ar = 0; uint cfi[3] = { 0u, 0u, 0u }; (void)cfi; float2 pcoord = 0.0f;" : " float2 pcoord = 0.0f;")
+            : p_ar ? " int ar = 0; uint cfi[3] = { 0u, 0u, 0u }; (void)cfi;" : "",
+            psb->pull ? "  R[0] = in.pos.xyxy; R[1] = in.pos.xyxy; R[2] = in.pos.xyxy;     /* the barycentric pairs: see INTERP_* */\n" : "",
+@@ -4903,7 +5032,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+                               ncol > 1 ? "color1" : "float4(1.0f)");
+             }
+             for (int i = 1; i < ncol && !dual; i++) {
+-                k += snprintf(fret + k, sizeof(fret) - k, " fo_.c%d = EG_RET%d(tsw4(color%d, osw));", i, i, i);
++                k += snprintf(fret + k, sizeof(fret) - k, " fo_.c%d = EG_RET%d(tsw4(color%d, osws[%d]));", i, i, i, i);
+             }
+             snprintf(fret + k, sizeof(fret) - k, "%s return fo_;\n", zexp ? " EG_FZ(fo_) EG_FS(fo_) EG_FM(fo_)" : "");
+         }
+diff --git a/hw/display/ati-evergreen-shader.h b/hw/display/ati-evergreen-shader.h
+index 9f4747dc9..e76f0ec62 100644
+--- a/hw/display/ati-evergreen-shader.h
++++ b/hw/display/ati-evergreen-shader.h
+@@ -131,6 +131,7 @@ typedef struct EgxBind {
+     int nopc;                       /* the pixel shader has no point coordinate (a 31-input routed pair) */
+     int hs_nseg;                    /* VS only, tessellation draws: the HS's GROUP_BARRIERs - it runs as hs_nseg + 1
+                                      * passes, the registers kept in a device buffer between them (eghs seg_) */
++    int gds_n;                      /* VS: its counter instructions (EgMetalDraw.gvn) */
+     uint32_t rat_used, gds_used;    /* RAT ids and append counters the program uses (compute and pixel shaders) */
+     int pull;                       /* PS: the registers start as barycentric pairs (interpolateAt*) */
+     uint32_t vb_inst;               /* fetch buffers read per instance: SQ_VTX_START_INST_LOC counts in their index */
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 3580b7b63..b75ac85ae 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -42,6 +42,7 @@
+ #include "qapi/error.h"
+ #include "qemu/error-report.h"
+ #include "qapi/visitor.h"
++#include "hw/core/cpu.h"
+ #include "hw/pci/pci_device.h"
+ #include "hw/pci/pcie.h"
+ #include "hw/qdev-properties.h"
+@@ -79,6 +80,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(AtiEgStub, ATI_EG_STUB)
+ #define EG_17A4_UGA_GATE 0x4
+ #define EG_CNT27_LATCH  0x3f40  /* write 1: latch the 27 MHz reference counter into EG_CNT27 */
+ #define EG_CNT27        0x3f38
++/* the GPU's clock: 27 MHz of guest virtual time */
++static uint64_t eg_clock27(void)
++{
++    return muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), 27, 1000);
++}
++
+ #define SMC_SRAM_ADDR   0x200   /* [15:0] byte address; bit 16 SMC_SRAM_AUTO_INC_DIS */
+ #define SMC_SRAM_DATA   0x204
+ #define SMC_MSG         0x20c   /* [7:0] HOST_SMC_MSG, [15:8] HOST_SMC_RESP (1 = OK) */
+@@ -365,10 +372,12 @@ struct AtiEgStub {
+     int64_t vbl_due;                /* when the next vertical blank is due (virtual clock) */
+     uint32_t pflip;                 /* bit n: pipe n was given another front since the last blank (atomic) */
+     uint64_t sem_until;             /* a ring is run for the other one's sake, up to its signal of this semaphore ... */
++    uint64_t cb_done;               /* the GPU's progress when last looked at (eg_cb_room) */
+     bool sem_reached;               /* ... which it gave: it stops there */
+     bool dma_busy;                  /* eg_dma_run is under way (it and eg_cp_run call each other for a semaphore) */
+     bool cp_started, cp_quit, cp_pending;
+     int lock_waiters;
++    int lock_turn;                  /* of these, the ones that will have the BQL first (eg_lock_mmio) */
+     bool retire_req;
+     QEMUBH *irq_bh;
+     QEMUTimer *vbl_timer;           /* CRTC0 vertical blank */
+@@ -708,7 +717,9 @@ static void eg_reg_write(AtiEgStub *s, hwaddr off, uint64_t val, unsigned size,
+     if ((off & ~3) == EG_CNT27_LATCH && (val & 1)) {
+         /* latch the free-running 27 MHz counter (guest virtual time) into 0x3f38; CypLangur.efi's Delay(us) writes
+          * 1 here and polls 0x3f38 until it has advanced by us * 27 + 1 (32-bit wraparound handled by the driver) */
+-        stl_le_p(&s->regs[EG_CNT27], (uint32_t)muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), 27, 1000));
++        uint64_t t = eg_clock27();
++        stl_le_p(&s->regs[EG_CNT27], (uint32_t)t);
++        stl_le_p(&s->regs[EG_CNT27 + 4], t >> 32);
+     }
+     if ((off & ~3) == D1_VBLANK_STATUS) {
+         /* VBLANK_ACK clears VBLANK_OCCURRED and the display interrupt status bit; OCCURRED is not guest-writable */
+@@ -911,6 +922,22 @@ static void eg_wait_seq(AtiEgStub *s, uint64_t seq, int cause)
+ #endif
+ }
+ 
++#ifdef CONFIG_DARWIN
++/* Before a draw: a command queue holds 64 buffers and making another one waits for the GPU, with the device locked.  So
++ * that wait is done here, without (a program that keeps the GPU seconds behind stopped the whole machine) */
++static void eg_cb_room(AtiEgStub *s)
++{
++    if (!s->mtl || eg_metal_seq(s->mtl) - s->cb_done < 56) {
++        return;
++    }
++    s->cb_done = eg_metal_done(s->mtl);
++    if (eg_metal_seq(s->mtl) - s->cb_done >= 56) {
++        eg_wait_seq(s, eg_metal_seq(s->mtl) - 48, EG_SYNC_VRAM);
++        s->cb_done = eg_metal_done(s->mtl);
++    }
++}
++#endif
++
+ static void eg_prune(AtiEgStub *s)
+ {
+ #ifdef CONFIG_DARWIN
+@@ -1032,6 +1059,9 @@ static void eg_vram_written(AtiEgStub *s, uint64_t off, uint64_t len)
+     s->nwlog++;
+ }
+ 
++/* SQ_VTX_CONSTANT_WORD2 FORMAT_COMP_ALL [28], SRF_MODE_ALL [29], as the shader's FETCH_SG */
++#define EG_VB_SG(w2) (((w2) >> 28) & 1 ? 2u - (((w2) >> 29) & 1) : 0u)
++
+ static void eg_pend(AtiEgStub *s, uint64_t off, uint64_t len)
+ {
+     for (uint32_t i = 0; i < s->fc_n; i++) {
+@@ -1358,8 +1388,13 @@ static void eg_rq_apply(AtiEgStub *s, uint32_t i)
+         return;
+     }
+     uint32_t le[2] = { cpu_to_le32(s->rq[i].val), cpu_to_le32(s->rq[i].hi) };
+-    if (s->rq[i].dsel == 1 || s->rq[i].dsel == 2) {
+-        eg_mem_rw(s, s->rq[i].addr, le, s->rq[i].dsel == 2 ? 8 : 4, true);
++    if (s->rq[i].dsel == 3) {           /* the clock's value when the work was done (glQueryCounter, GL_TIME_ELAPSED) */
++        uint64_t t = eg_clock27();
++        le[0] = cpu_to_le32((uint32_t)t);
++        le[1] = cpu_to_le32(t >> 32);
++    }
++    if (s->rq[i].dsel >= 1 && s->rq[i].dsel <= 3) {
++        eg_mem_rw(s, s->rq[i].addr, le, s->rq[i].dsel >= 2 ? 8 : 4, true);
+     }
+     if (s->rq[i].irq && (smp_mb(), ldl_le_p(&s->regs[CP_INT_CNTL]) & TIME_STAMP_INT_ENABLE)) {
+         /* enabled now, not when the packet was read: Linux enables it when somebody starts to wait for the fence, then
+@@ -3091,7 +3126,9 @@ static int eg_ds_copy_to_staging(AtiEgStub *s)
+     uint64_t cb = (uint64_t)CTX(0x28c60) << 8;
+     uint32_t info = CTX(0x28c70), fmt = (info >> 2) & 0x3f;
+     uint32_t pitch = ((CTX(0x28c64) & 0x7ff) + 1) * 8, dim = CTX(0x28c78);
+-    uint32_t w = pitch, h = dim ? (dim >> 16) + 1 : ((CTX(0x28c68) & 0x3fffff) + 1);
++    /* (without a CB_COLOR0_DIM, Mesa: SLICE_TILE_MAX counts tiles of 64 texels.  Taken for rows, a copy of a plane that is
++     * larger than the staging buffer went on into the memory behind it, another program's) */
++    uint32_t w = pitch, h = dim ? (dim >> 16) + 1 : (uint32_t)(((uint64_t)(CTX(0x28c68) & 0x3fffff) + 1) * 64 / pitch);
+     int64_t off = eg_vram_off(s, cb);
+     float *d;
+     uint8_t *st;
+@@ -3119,7 +3156,8 @@ static int eg_ds_copy_to_staging(AtiEgStub *s)
+     w = MIN(dim ? (dim & 0xffff) + 1 : MIN(tw, pitch), MIN(tw, pitch));
+     h = MIN(h, th);
+     uint32_t bpp = fmt == 0x1c ? 8 : fmt == 0x05 ? 2 : 4;     /* COLOR_X24_8_32_FLOAT / COLOR_16 / the rest */
+-    g_autofree uint8_t *buf = g_malloc_n((size_t)pitch * h, bpp);
++    g_autofree uint8_t *buf = g_malloc0_n((size_t)pitch * h + 1, bpp);
++    ok = eg_mem_rw(s, cb, buf, pitch * h * bpp, false);         /* (right of the plane it stays as it is) */
+     uint16_t *w16 = (uint16_t *)(void *)buf;
+     uint32_t *w32 = (uint32_t *)(void *)buf;
+     for (y = 0; y < h; y++) {
+@@ -3177,8 +3215,8 @@ static int eg_ds_copy_to_staging(AtiEgStub *s)
+         }
+     }
+     len = pitch * h * bpp;
+-    g_autofree uint8_t *orig = g_malloc0(len);
+-    ok = eg_mem_rw(s, cb, orig, len, false);
++    g_autofree uint8_t *orig = g_malloc0(len + 1);
++    ok = ok && eg_mem_rw(s, cb, orig, len, false);
+     for (size_t a = 0; a < len; ) {
+         size_t b;
+ 
+@@ -3909,7 +3947,7 @@ static uint8_t *eg_gather_bufs(AtiEgStub *s, int res_base, const EgxBind *b, Egx
+                 const uint32_t *w = &s->st[4][(res_base + b->vb_id[i]) * 8];
+                 va->vbo[i] = lay[i] - wlo[i];
+                 va->vbs[i] = (w[2] >> 8) & 0x7ff;
+-                va->vbf[i] = ((w[2] >> 20) & 0x3f) | ((w[2] >> 26) & 3) << 6 | ((w[2] >> 28) & 1) << 20 |
++                va->vbf[i] = ((w[2] >> 20) & 0x3f) | ((w[2] >> 26) & 3) << 6 | EG_VB_SG(w[2]) << 20 |
+                    ((w[3] >> 3) & 0xfff) << 8;   /* + FORMAT_COMP_ALL (word2 [28]) for vb_int */
+             }
+             *in_vram = 0;
+@@ -3936,7 +3974,7 @@ static uint8_t *eg_gather_bufs(AtiEgStub *s, int res_base, const EgxBind *b, Egx
+         for (int i = 0; i < b->nvb; i++) {
+             const uint32_t *w = &s->st[4][(res_base + b->vb_id[i]) * 8];
+             va->vbs[i] = (w[2] >> 8) & 0x7ff;
+-            va->vbf[i] = ((w[2] >> 20) & 0x3f) | ((w[2] >> 26) & 3) << 6 | ((w[2] >> 28) & 1) << 20 |
++            va->vbf[i] = ((w[2] >> 20) & 0x3f) | ((w[2] >> 26) & 3) << 6 | EG_VB_SG(w[2]) << 20 |
+                    ((w[3] >> 3) & 0xfff) << 8;   /* + FORMAT_COMP_ALL (word2 [28]) for vb_int */
+         }
+         *len_out = 0;
+@@ -3960,7 +3998,7 @@ static uint8_t *eg_gather_bufs(AtiEgStub *s, int res_base, const EgxBind *b, Egx
+         eg_mem_rw(s, ga[i], buf + n, len, false);
+         va->vbo[i] = n - wlo[i];
+         va->vbs[i] = (w[2] >> 8) & 0x7ff;
+-        va->vbf[i] = ((w[2] >> 20) & 0x3f) | ((w[2] >> 26) & 3) << 6 | ((w[2] >> 28) & 1) << 20 |
++        va->vbf[i] = ((w[2] >> 20) & 0x3f) | ((w[2] >> 26) & 3) << 6 | EG_VB_SG(w[2]) << 20 |
+                    ((w[3] >> 3) & 0xfff) << 8;   /* + FORMAT_COMP_ALL (word2 [28]) for vb_int */
+         /* the DATA_FORMATs vb_any (ati-evergreen-shader.c) decodes; only pixel-shader fetches take the
+          * resource's format (Apple's ps 0x985e00), fetch shaders name theirs in the instruction */
+@@ -3996,6 +4034,16 @@ static uint8_t *eg_gather_bufs(AtiEgStub *s, int res_base, const EgxBind *b, Egx
+  * r600_translate_colorswap) and the bytes per pixel.  Returns -1 with why filled for a format this executor does
+  * not render.  Shared by target 0 and targets 1..7 (per-target formats: Apple programs each CB_COLORn_INFO when
+  * the GL formats differ — measured 2026-11-22, mrtdraw). */
++/* CB_TARGET_MASK names what the program exports; Metal's mask the channels these go to */
++static uint32_t eg_mask_osw(uint32_t mask, const uint32_t osw[4])
++{
++    uint32_t r = 0;
++    for (int m = 0; m < 4; m++) {
++        r |= ((mask >> osw[m]) & 1) << m;
++    }
++    return r;
++}
++
+ static int eg_cb_format(uint32_t info, uint32_t osw[4], uint32_t *bpp, char *why, size_t why_len)
+ {
+     uint32_t fmt = (info >> 2) & 0x3f, swap = (info >> 15) & 3, num = (info >> 12) & 7;
+@@ -4213,7 +4261,7 @@ typedef struct EgPolySub {
+     uint32_t wind[4];               /* the winding gate's parameters, vertex buffer 9: [0] vid / this = the
+                                      * polygon, [1] the corner block stride, [2] the corner step, [3] flags
+                                      * (1 on, 0x10 keep the back face, 0x20 the front face is CW, 0x40 none) */
+-    int lines, plines;
++    int lines, plines, face;        /* the face it draws, -1 both */
+ } EgPolySub;
+ 
+ static uint32_t eg_poly_count(uint32_t prim, uint32_t count, uint32_t *nc)
+@@ -4221,7 +4269,8 @@ static uint32_t eg_poly_count(uint32_t prim, uint32_t count, uint32_t *nc)
+     switch (prim) {
+     case 0x04: *nc = 3; return count / 3;                       /* TRILIST */
+     case 0x06: *nc = 3; return count >= 3 ? count - 2 : 0;      /* TRISTRIP */
+-    case 0x05: case 0x15: *nc = 3; return count >= 3 ? count - 2 : 0;   /* TRIFAN, POLYGON */
++    case 0x05: *nc = 3; return count >= 3 ? count - 2 : 0;  /* TRIFAN */
++    case 0x15: *nc = count; return count >= 3;              /* POLYGON: one, of all of them */
+     case 0x13: *nc = 4; return count / 4;                       /* QUADLIST */
+     case 0x14: *nc = 4; return count >= 4 ? (count - 2) / 2 : 0;        /* QUADSTRIP */
+     }
+@@ -4236,7 +4285,8 @@ static uint32_t eg_poly_gix(uint32_t j, uint32_t k, uint32_t prim, uint32_t coun
+     switch (prim) {
+     case 0x04: c = j * 3 + k; break;
+     case 0x06: c = j + k; break;
+-    case 0x05: case 0x15: c = k ? j + k : 0; break;     /* fan: 0, j+1, j+2 */
++    case 0x05: c = k ? j + k : 0; break;                /* fan: 0, j+1, j+2 */
++    case 0x15: c = k; break;
+     case 0x13: c = j * 4 + k; break;
+     default: { static const uint32_t qsc[4] = { 0, 1, 3, 2 }; c = j * 2 + qsc[k]; break; }  /* 0x14 */
+     }
+@@ -4700,6 +4750,13 @@ static uint32_t eg_cb_bpp(uint32_t fmt)
+     return 0;
+ }
+ 
++/* DB_STENCIL_WRITE_BASE (or READ), 0 for a depth buffer without stencil (DB_STENCIL_INFO FORMAT [0]): the register then
++ * still has an older surface's, whose memory may be this one's */
++static uint64_t eg_stencil_base(AtiEgStub *s)
++{
++    return CTX(0x28044) & 1 ? (uint64_t)(CTX(0x28054) ? CTX(0x28054) : CTX(0x2804c)) << 8 : 0;
++}
++
+ static void eg_ds_forget(AtiEgStub *s, uint64_t at, uint64_t len);
+ static void eg_z_mark(AtiEgStub *s, uint64_t zb, uint64_t sb, uint32_t zinfo, uint32_t zsize);
+ static void eg_s_mark(AtiEgStub *s, uint64_t sb, uint64_t zb, uint32_t zsize);
+@@ -5200,13 +5257,64 @@ static uint32_t eg_ps_in_route(AtiEgStub *s, int i)
+  * to be degenerated from their post-transform winding.  The fill side, the plines wireframe (flat, or a
+  * triangle-class primitive whose line side stays triangles) and equal modes with no cull (every polygon drawn on
+  * purpose) need no gate.  lines: the primitive itself is a line or point, so polygon mode does not apply. */
+-static uint32_t eg_pwind1(uint32_t sc, uint32_t prim, uint32_t lines, uint32_t flat)
++/* Polygon offset.  PA_SU_SC_MODE_CNTL [11] POLY_OFFSET_FRONT_ENABLE, [12] _BACK_ENABLE, [13] _PARA_ENABLE (points and lines, as
++ * opposed to polygons drawn so; Mesa evergreend.h).  The scale register holds the GL factor times 16 (measured:
++ * glPolygonOffset(-1, -2) wrote FRONT_SCALE c1800000, OFFSET c0000000).  Metal has one bias for both faces: face says which
++ * is drawn (-1 either).  PA_SU_POLY_OFFSET_CLAMP limits units and slope together (0 none).
++ * The units with a fixed-point depth buffer are steps of one size at any depth (PA_SU_POLY_OFFSET_DB_FMT_CNTL:
++ * POLY_OFFSET_NEG_NUM_DB_BITS [7:0], their exponent; DB_IS_FLOAT_FMT [8]), for lines and points too.  Metal's shrink with the
++ * depth where 24 bits are a float texture here, and are for triangles alone, so the viewport's range zn..zf is moved. */
++static void eg_poly_offset(AtiEgStub *s, EgMetalDraw *md, uint32_t prim, float zn, float zf, int face)
++{
++    const uint32_t sc = CTX(0x28814), fc = CTX(0x28b78), cw = CTX(0x28b7c);
++    /* what is drawn, not what comes in: a geometry program makes triangles from points (VGT_GS_OUT_PRIM_TYPE: 0 points, 1 line
++     * strip, 2 triangle strip), a tessellator from patches (VGT_TF_PARAM TOPOLOGY [7:5]: 0 points, 1 lines, 2 / 3 triangles) */
++    const bool para = md->gs ? (CTX(0x28a6c) & 0x3f) < 2 : md->ts ? ((CTX(0x28b6c) >> 5) & 7) < 2 :
++                      prim == 1 || prim == 2 || prim == 3 || prim == 0xa || prim == 0xb || prim == 0x12;
++    const uint32_t en = para ? (sc >> 13) & 1 : (sc >> 11) & (face < 0 ? 3 : 1u << face);
++
++    md->zn = zn;
++    md->zf = zf;
++    memset(md->zbias, 0, sizeof(md->zbias));
++    if (!en) {
++        return;
++    }
++    const uint32_t r = para || (en & 1) ? 0 : 8, sw = CTX(0x28b80 + r), uw = CTX(0x28b84 + r);
++    float sl, un, cl;
++    memcpy(&sl, &sw, 4);
++    memcpy(&un, &uw, 4);
++    memcpy(&cl, &cw, 4);
++    sl /= 16.0f;
++    if (!(fc & 0x100) && (fc & 0xff)) {
++        float b = ldexpf(un, (int8_t)(fc & 0xff));
++        if (cl != 0.0f && (cl > 0.0f ? b >= cl : b <= cl)) {
++            b = cl;                 /* at the clamp already (a slope the other way is lost) */
++            sl = cl = 0.0f;
++        } else if (cl != 0.0f) {
++            cl -= b;                /* what is left of it for the slope */
++        }
++        md->zn += b;
++        md->zf += b;
++        un = 0.0f;
++    }
++    md->zbias[0] = un;
++    md->zbias[1] = sl;
++    md->zbias[2] = cl;
++}
++
++/* primitives whose triangles have edges that are not the polygon's: QUADLIST, QUADSTRIP, POLYGON */
++static bool eg_inner_edges(uint32_t prim)
++{
++    return prim >= 0x13 && prim <= 0x15;
++}
++
++static uint32_t eg_pwind1(uint32_t sc, uint32_t prim, uint32_t lines, uint32_t flat, bool wide, bool face)
+ {
+     if (((sc >> 3) & 3) != 1 || lines || prim == 0x11) {
+         return 0;
+     }
+     uint32_t m[2] = { (sc >> 5) & 7, (sc >> 8) & 7 };
+-    bool mixed = m[0] != m[1];
++    bool mixed = m[0] != m[1] || (face && m[0] < 2);
+     if (!mixed && !(sc & 3)) {
+         return 0;
+     }
+@@ -5214,7 +5322,7 @@ static uint32_t eg_pwind1(uint32_t sc, uint32_t prim, uint32_t lines, uint32_t f
+         if (m[f] != 0 && m[f] != 1) {
+             continue;   /* fill: Metal culls it */
+         }
+-        if (m[f] == 1 && (flat || (mixed && (prim == 0x04 || prim == 0x06 || prim == 0x05 || prim == 0x15)))) {
++        if (m[f] == 1 && !eg_inner_edges(prim) && !wide && (flat || (mixed && (prim == 0x04 || prim == 0x06 || prim == 0x05)))) {
+             continue;   /* the line side is wireframe triangles (plines): Metal culls it */
+         }
+         return 1;
+@@ -5223,20 +5331,26 @@ static uint32_t eg_pwind1(uint32_t sc, uint32_t prim, uint32_t lines, uint32_t f
+ }
+ 
+ /* and of the vertex stage besides (EgxBind.wind): 1 that gate, 2 the edge flags (PA_CL_VS_OUT_CNTL USE_VTX_EDGE_FLAG [17]) of
+- * line and point sides, 4 flat values of a point side, which are the polygon's provoking vertex's */
+-static uint32_t eg_pwind(uint32_t sc, uint32_t prim, uint32_t lines, uint32_t flat, uint32_t vsout)
++ * line and point sides, 4 flat values of a point side, or of the edges of quads and
++ * polygons, which are the polygon's provoking vertex's, 8 lines wider than a pixel (PA_SU_LINE_CNTL WIDTH [15:0], in eighths).
++ * face: the pixel program asks which face it is of, so each is drawn by itself */
++static uint32_t eg_pwind(uint32_t sc, uint32_t prim, uint32_t lines, uint32_t flat, uint32_t vsout, bool wide,
++                         bool face)
+ {
+-    uint32_t w = eg_pwind1(sc, prim, lines, flat), f = (sc >> 5) & 7, b = (sc >> 8) & 7;
++    uint32_t w = eg_pwind1(sc, prim, lines, flat, wide, face), f = (sc >> 5) & 7, b = (sc >> 8) & 7;
+ 
+     if (((sc >> 3) & 3) != 1 || lines || prim == 0x11) {
+-        return 0;
++        return wide && lines == 1 ? 8 : 0;
+     }
+     if ((f < 2 || b < 2) && ((vsout >> 17) & 1) && ((vsout >> 21) & 1)) {
+         w |= 2;
+     }
+-    if ((f == 0 || b == 0) && flat) {
++    if ((f == 0 || b == 0 || ((f == 1 || b == 1) && (wide || eg_inner_edges(prim)))) && flat) {
+         w |= 4;
+     }
++    if (wide && (f == 1 || b == 1)) {
++        w |= 8;
++    }
+     return w;
+ }
+ 
+@@ -5488,7 +5602,8 @@ static bool eg_vtex_setup(AtiEgStub *s, EgProg *pg, EgMetalDraw *md, uint8_t **v
+         bool d24 = false;
+         {
+             const uint32_t zf = w[7] & 0x3f;
+-            if (tf < 0 && zf == 0x11 && ((w[4] >> 8) & 3) != 1 && gonly) {
++            if (tf < 0 && zf == 0x11 && ((w[4] >> 8) & 3) != 1 &&
++                (gonly || g_hash_table_contains(s->zbases, GSIZE_TO_POINTER((gsize)w[2] << 8)))) {
+                 /* FMT_8_24: the depth as floats where a draw made it (eg_depth_to_vram), else the packed words, which egt_gt
+                  * takes apart */
+                 d24 = !g_hash_table_contains(s->zbases, GSIZE_TO_POINTER((gsize)w[2] << 8));
+@@ -5853,7 +5968,7 @@ static void eg_dispatch(AtiEgStub *s, const uint32_t *b)
+         vat[i] = (uint64_t)(w[2] & 0xff) << 32 | w[0];
+         vlen[i] = (w[7] >> 30) == 3 ? (uint64_t)w[1] + 1 : 0;
+         a.vbs[i] = (w[2] >> 8) & 0x7ff;
+-        a.vbf[i] = ((w[2] >> 20) & 0x3f) | ((w[2] >> 26) & 3) << 6 | ((w[2] >> 28) & 1) << 20 | ((w[3] >> 3) & 0xfff) << 8;
++        a.vbf[i] = ((w[2] >> 20) & 0x3f) | ((w[2] >> 26) & 3) << 6 | EG_VB_SG(w[2]) << 20 | ((w[3] >> 3) & 0xfff) << 8;
+         a.vbn[i] = vlen[i];
+         int64_t o = vlen[i] ? eg_vram_flat(s, vat[i], vlen[i]) : 0;
+         if (o >= 0) {
+@@ -6662,6 +6777,7 @@ static void eg_draw_one(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+     if (eg_restart(s, d, ndw)) {
+         return;
+     }
++    eg_cb_room(s);
+     const bool patch = (ldl_le_p(&s->regs[0x8958]) & 0x3f) == 0x09 && (CTX(0x28b54) & 7) == 5;
+ split:
+     if (patch && (s->ts_split || s->pst_open ||
+@@ -7033,7 +7149,7 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         {
+             uint32_t zinfo = CTX(0x28040);
+             uint64_t zbase = (uint64_t)CTX(0x28050) << 8;
+-            uint64_t sbase = (uint64_t)(CTX(0x28054) ? CTX(0x28054) : CTX(0x2804c)) << 8;
++            uint64_t sbase = eg_stencil_base(s);
+             g_hash_table_add(s->zbases, GSIZE_TO_POINTER((gsize)zbase));
+             if (CTX(0x28048)) {
+                 g_hash_table_add(s->zbases, GSIZE_TO_POINTER((gsize)CTX(0x28048) << 8));
+@@ -7111,7 +7227,8 @@ static void eg_draw_exec1(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+     /* the polygon-mode winding gate: whether this draw needs it (a line or point side of a dual-mode draw
+      * that Metal cannot cull) — it rides the key and the pattern entry like flat does, and EgxBind.wind
+      * turns it into a distinct MSL.  Computed from the same state the polygon-mode split below reads. */
+-    uint32_t pwind = eg_pwind(CTX(0x28814), prim, md.lines, flat, CTX(0x2881c));
++    const bool wide = (CTX(0x28a08) & 0xffff) > 8 && !md.ts;
++    uint32_t pwind = eg_pwind(CTX(0x28814), prim, md.lines, flat, CTX(0x2881c), wide, (CTX(0x286d0) >> 8) & 1);
+     /* dual-source blending: CB_BLEND0_CONTROL (0x28780) enabled with a SRC1 factor (15..18, evergreend.h) makes
+      * the PS's export 1 colour 0's second source — EgxBind.dual, carried by the key like flat */
+     uint32_t pdual = ((CTX(0x28a40) & 3) == 1 && !s->tsp ? 1u << 12 : 0) | (uint32_t)s->tsp << 16;     /* VGT_GS_MODE scenario A: the vertex shader reads the primitive id */
+@@ -7522,17 +7639,6 @@ have_programs:
+      * query sets 2 for its draws and 0 after; only the query window (2) is counted, so draws after it do not pay
+      * for counting */
+     md.zcount = (CTX(0x28004) & 3) == 2 || (s->pst_open && !s->pst_off);
+-    /* PA_SU_SC_MODE_CNTL [11] POLY_OFFSET_FRONT_ENABLE, [12] _BACK_ENABLE (Mesa evergreend.h); the scale register
+-     * holds the GL factor times 16 (measured: glPolygonOffset(-1, -2) wrote FRONT_SCALE c1800000, OFFSET c0000000);
+-     * Metal has one bias for both faces */
+-    if (CTX(0x28814) & (3u << 11)) {
+-        uint32_t b = (CTX(0x28814) & (1u << 11)) ? 0 : 8, sc = CTX(0x28b80 + b), of = CTX(0x28b84 + b);
+-        float fsc, fof;
+-        memcpy(&fsc, &sc, 4);
+-        memcpy(&fof, &of, 4);
+-        md.zbias[0] = fof;
+-        md.zbias[1] = fsc / 16.0f;
+-    }
+     if (s->cull_flip) {     /* PA_SU_SC_MODE_CNTL.FACE as Metal winding: see the cull-flip property */
+         md.cull ^= 4;
+     }
+@@ -7542,7 +7648,7 @@ have_programs:
+     if (CTX(0x28048)) {
+         g_hash_table_add(s->zbases, GSIZE_TO_POINTER((gsize)CTX(0x28048) << 8));
+     }
+-    uint64_t sbase = (uint64_t)(CTX(0x28054) ? CTX(0x28054) : CTX(0x2804c)) << 8;
++    uint64_t sbase = eg_stencil_base(s);
+     if (md.zkey && md.zwrite && CTX(0x28050) && !(CTX(0x28c04) & 3)) {
+         eg_z_mark(s, (uint64_t)CTX(0x28050) << 8, sbase, zinfo, zsize);
+     }
+@@ -7945,7 +8051,7 @@ have_programs:
+             rt_orig = g_memdup2(rt_host, len);
+         }
+     }
+-    md.write_mask = CTX(0x28238) & 0xf;
++    md.write_mask = md.rt.fmt == EGM_NONE ? CTX(0x28238) & 0xf : eg_mask_osw(CTX(0x28238) & 0xf, md.osw);
+     md.blend = CTX(0x28780);
+     /* several render targets (GL draw buffers): the pixel shader's export burst writes targets 1..n too.  CB_COLORn_*
+      * are CB_COLOR0_* + 0x3c n (Mesa evergreend.h); a target with a CB_TARGET_MASK nibble set is drawn when it lies
+@@ -7994,13 +8100,7 @@ have_programs:
+             eg_refuse(s, why);
+             return;
+         }
+-        if (memcmp(osw2, md.osw, sizeof(osw2))) {   /* one output channel selection per draw (the shader's osw) */
+-            snprintf(why, sizeof(why), "colour target %d: INFO %08x output channel selection %u%u%u%u unlike target "
+-                     "0's %u%u%u%u", n, CTX(0x28c70 + r), osw2[0], osw2[1], osw2[2], osw2[3],
+-                     md.osw[0], md.osw[1], md.osw[2], md.osw[3]);
+-            eg_refuse(s, why);
+-            return;
+-        }
++        memcpy(md.mrt_osw[n], osw2, sizeof(osw2));
+         uint32_t dim2 = CTX(0x28c78 + r);
+         uint32_t w2 = (dim2 & 0xffff) + 1, h2 = (dim2 >> 16) + 1;
+         uint32_t pitch2 = ((CTX(0x28c64 + r) & 0x7ff) + 1) * 8 * bpp2;
+@@ -8030,7 +8130,7 @@ have_programs:
+             md.mrt[n].h = (uint32_t)(((uint64_t)s->vram_mb * MiB - o2) / pitch2);
+         }
+         md.mrt_blend[n] = CTX(0x28780 + 4 * n);      /* CB_BLENDn_CONTROL, n = 0 at 0x28780 */
+-        md.mrt_mask |= msk << (4 * n);
++        md.mrt_mask |= eg_mask_osw(msk, osw2) << (4 * n);
+     }
+     /* stencil: DB_DEPTH_CONTROL [0] STENCIL_ENABLE, [7] BACKFACE_ENABLE, STENCILFUNC [10:8], STENCILFAIL [13:11],
+      * STENCILZPASS [16:14], STENCILZFAIL [19:17], the _BF set at [22:20] [25:23] [28:26] [31:29] (Mesa
+@@ -8146,6 +8246,8 @@ have_programs:
+         md.zr[0] = md.zn;
+         md.zr[1] = md.zf;
+     }
++    const float vzn = md.zn, vzf = md.zf;
++    eg_poly_offset(s, &md, prim, vzn, vzf, -1);
+     /* user clip planes: PA_CL_CLIP_CNTL [5:0] UCP_ENA_n, planes PA_CL_UCP_n_{X,Y,Z,W} at 0x285bc + 16 n (clip space;
+      * measured: glClipPlane (-1, 0, 0, 64) under the 128-pixel ortho wrote UCP_0 (-64, 0, 0, 0)) */
+     md.va.ucpena[0] = CTX(0x28810) & 0x3f;
+@@ -8159,6 +8261,10 @@ have_programs:
+     /* PA_SU_POINT_SIZE [31:16] WIDTH: the size times 8 (Mesa r600 state: point_size * 8; measured: glPointSize 1
+      * left 00080008) */
+     md.va.psize[0] = (float)(CTX(0x28a00) >> 16) / 8.0f;
++    md.va.psize[2] = (float)(CTX(0x28a08) & 0xffff) / 8.0f;     /* PA_SU_LINE_CNTL WIDTH */
++    if (md.lines == 1 && (pg->vsb.wind & 8)) {
++        md.wind[3] = 0x400;
++    }
+     md.va.psize[1] = (CTX(0x2881c) >> 16) & 1 ? 1.0f : 0.0f;   /* PA_CL_VS_OUT_CNTL USE_VTX_POINT_SIZE [16] */
+     /* line stipple: PA_SC_MODE_CNTL_0 [2] LINE_STIPPLE_ENABLE, PA_SC_LINE_STIPPLE [15:0] LINE_PATTERN, [23:16]
+      * REPEAT_COUNT (the GL factor - 1; Mesa evergreen_state.c; measured: glLineStipple(1, 0x00ff) wrote 200000ff),
+@@ -8333,8 +8439,10 @@ have_programs:
+          * pmap: 0x2000 | OVRD fields << 1 | TOP_1 (the shader's egx_pcoord).  The flag moved off bit 9
+          * (2026-11-29): 0x200 used to OR into the Z selector's top bit, so an OVRD_Z of s or t read as 6/7
+          * and egx_pcoord gave 0 — invisible while Apple's gl_PointCoord path sets OVRD_Z 0, fatal for the
+-         * PARAM_GEN sprite whose .z is s. */
+-        if (((cntl >> 17) & 1) && ((CTX(0x286d4) >> 1) & 1)) {
++         * PARAM_GEN sprite whose .z is s.  For points alone: a triangle keeps its own values (piglit
++         * arb_point_sprite-interactions). */
++        if (((cntl >> 17) & 1) && ((CTX(0x286d4) >> 1) & 1) &&
++            (md.lines == 2 || (((CTX(0x28814) >> 3) & 3) == 1 && (!((CTX(0x28814) >> 5) & 7) || !((CTX(0x28814) >> 8) & 7))))) {
+             *pm = 0x2000 | (((CTX(0x286d4) >> 2) & 0xfff) << 1) | ((CTX(0x286d4) >> 14) & 1);
+             if (pg->psb.nopc && ((pg->psb.pread >> i) & 1)) {
+                 /* a 31-input routed pair has no [[point_coord]] (Metal's 124 varying components; EgxBind.nopc) */
+@@ -8356,6 +8464,12 @@ have_programs:
+     md.dbsh = CTX(0x2880c);     /* DB_SHADER_CONTROL */
+     md.exb = pg->psb.exm != 0;
+     md.ds_np = md.ds && !md.gs && md.vgds ? s->ts_n[0] : 0;
++    if (md.vgds && !md.gs && !md.ts) {
++        md.gvn = md.ds ? md.ds_np : vr[0] && vr[2] - vr[1] < (1u << 20) ? vr[2] - vr[1] + 1 : 0;
++        md.gvb = md.ds ? 0 : vr[1];
++        md.gvc = md.ds ? md.ds_np : count;
++        md.gvk = MAX(pg->vsb.gds_n, 1);
++    }
+     md.va.idx[3] = s->lay_sel;
+     md.va.idx[1] = CTX(0x28408);
+     /* index buffer: count indices of 2 or 4 bytes from the packet's base (VRAM or GART) */
+@@ -8481,12 +8595,13 @@ have_programs:
+         if (((sc >> 3) & 3) == 1 && !md.lines && prim != 0x11) {
+             uint32_t fm = (sc >> 5) & 7, bm = (sc >> 8) & 7, gc = sc & 7;
+             uint32_t modes[2] = { fm, bm }, culls[2];
+-            int nf = fm == bm ? 1 : 2;
++            int nf = fm == bm && !(((CTX(0x286d0) >> 8) & 1) && fm < 2) ? 1 : 2;
+             culls[0] = nf == 1 ? gc : gc | 2u;      /* equal modes: one draw for both faces */
+             culls[1] = gc | 1u;
+             for (int f = 0; f < nf; f++) {
+                 EgPolySub *p = &psub[np];
+                 memset(p, 0, sizeof *p);
++                p->face = nf == 1 ? -1 : f;
+                 p->cull = culls[f];
+                 p->nverts = md.nverts;               /* the geometry as decoded (fill) */
+                 memcpy(p->prim, md.va.prim, sizeof p->prim);
+@@ -8498,9 +8613,13 @@ have_programs:
+                  * winding), 0x40 the guest's cull takes the whole sub-draw */
+                 uint32_t wfl = 0;
+                 if (modes[f] == 1) {
+-                    wfl = 0x80;                  /* a line side */
+-                } else if (prim == 0x05) {
+-                    wfl = 0x100;
++                    wfl = 0x80 | (wide ? 0x400 : 0);        /* a line side */
++                }
++                if (prim == 0x05) {
++                    wfl |= 0x100;
++                }
++                if (prim == 0x14) {
++                    wfl |= 0x200;                /* (its last vertex is corner 2) */
+                 }
+                 if (nf == 2 || (gc & 3) != 0) {
+                     wfl |= 1u | (((sc >> 2) & 1u) ? 0x20u : 0u);
+@@ -8523,7 +8642,7 @@ have_programs:
+                     continue;
+                 }
+                 if (modes[f] == 1) {
+-                    if (flat && !(pwind & 2)) {   /* flat: wireframe TRIANGLES (plines) so the provoking vertex's
++                    if (flat && !(pwind & 2) && !wide && !eg_inner_edges(prim)) {   /* flat: wireframe TRIANGLES (plines) so the provoking vertex's
+                                                   * colour reaches every edge — Metal reads [[flat]] from the
+                                                   * line's own first vertex, and the flat rotation's 3-groups do
+                                                   * not fit the 6- or 8-vertex line lists or the synthesized edge
+@@ -8533,7 +8652,7 @@ have_programs:
+                         continue;
+                     }
+                     if (nf == 1) {                   /* both faces line: the list primitives' edges, a quad's four */
+-                        if (prim == 0x13) {
++                        if (prim == 0x13 && !flat) {
+                             p->lines = 1;            /* Metal line list */
+                             memcpy(p->map, qedge, sizeof qedge);
+                             p->prim[0] = 4; p->prim[2] = 8;
+@@ -8542,7 +8661,7 @@ have_programs:
+                             np++;
+                             continue;
+                         }
+-                        if (prim == 0x04) {
++                        if (prim == 0x04 && !flat) {
+                             p->lines = 1;            /* Metal line list */
+                             memcpy(p->map, tedge, sizeof tedge);
+                             p->prim[0] = 3; p->prim[2] = 6;
+@@ -8551,7 +8670,7 @@ have_programs:
+                             np++;
+                             continue;
+                         }
+-                    } else if (!(pwind & 2) && (prim == 0x04 || prim == 0x06 || prim == 0x05 || prim == 0x15)) {
++                    } else if (!(pwind & 2) && !wide && (prim == 0x04 || prim == 0x06 || prim == 0x05)) {
+                         /* mixed faces, triangle class: wireframe triangles, the culling still applies */
+                         p->plines = 1;
+                         np++;
+@@ -8682,7 +8801,7 @@ have_programs:
+             tf = EGM_RGBA32F;
+             tb = 4;
+         }
+-        if (tf < 0 && (w[7] & 0x3f) == 0x02 && (w[0] & 7) != 2 && (w[0] & 7) < 6) {     /* FMT_4_4: unpacked there too */
++        if (tf < 0 && (w[7] & 0x3f) == 0x02 && (w[0] & 7) < 6) {     /* FMT_4_4: unpacked there too, 3D as well */
+             tf = EGM_RGBA32F;
+             tb = 1;
+         }
+@@ -8694,7 +8813,7 @@ have_programs:
+          * there would send the normal path into an RGBA32F view of 8-byte words (bytesPerRow 2048 < 4096),
+          * which Metal asserts on and takes QEMU down (measured: the fbo-clear-formats D32FS8 sweep crashed
+          * exactly there, boot 6). */
+-        if (tf < 0 && (w[7] & 0x3f) == 0x1c && (w[0] & 7) < 2 &&
++        if (tf < 0 && (w[7] & 0x3f) == 0x1c && (w[0] & 7) != 2 && (w[0] & 7) < 6 &&
+             !g_hash_table_contains(s->zbases, GSIZE_TO_POINTER((gsize)w[2] << 8))) {
+             tf = EGM_RGBA32F;
+             tb = 8;
+@@ -8727,7 +8846,11 @@ have_programs:
+          * handled */
+         bool cube = (w[0] & 7) == 3, vol = (w[0] & 7) == 2;   /* DIM 2: 3D, slices one under the other */
+         uint32_t bcf0 = w[7] & 0x3f;
+-        if ((w[7] >> 30) == 0) {
++        if ((w[7] >> 30) == 3) {        /* a buffer, asked for its size alone (GET_BUFFER_RESINFO): as in the vertex stages */
++            uint32_t stride = (w[2] >> 8) & 0x7ff;
++            md.tdim[EGX_MAX_TEX + i][0] = stride ? (w[1] + 1) / stride : 0;
++        }
++        if ((w[7] >> 30) == 0 || (w[7] >> 30) == 3) {
+             /* WORD7 TYPE 0: no resource set (Apple's depth upload samples its stencil source, res 1, with nothing
+              * bound: words all zero, glfeat depth_tex_read): a 1x1 zero texture, x y z w = 0 */
+             md.tex[i].fmt = EGM_RGBA8;
+@@ -9250,7 +9373,7 @@ have_programs:
+             eg_border_invert(md.tx[2 * i], md.tsw[i]);
+             continue;
+         }
+-        if ((bcf == 0x11 || bcf == 0x1c || bcf == 0x02) && !vol &&
++        if ((bcf == 0x11 || bcf == 0x1c || bcf == 0x02) && (!vol || bcf == 0x02) &&
+             (zint || bcf == 0x02 || !g_hash_table_contains(s->zbases, GSIZE_TO_POINTER((gsize)w[2] << 8)))) {
+             /* FMT_24_8 (GL_DEPTH24_STENCIL8, bcf 0x11) or FMT_X24_8_32_FLOAT (GL_DEPTH32F_STENCIL8, bcf 0x1c)
+              * as a texture whose base this device keeps no D/S image at (not in zbases — the readback
+@@ -9275,6 +9398,12 @@ have_programs:
+                     md.cwrap |= 1u << i;
+                 }
+             }
++            if (vol) {                                  /* and the slices */
++                uint32_t depth = ((w[1] >> 14) & 0x1fff) + 1;
++                rows = depth * eg_cube_rows(s, w, md.tex[i].h);
++                md.tex[i].h = rows;
++                md.vol[i] = eg_vol_bits(depth, s->st[5][pg->psb.tex_samp[i] * 3]);
++            }
+             uint64_t len = (uint64_t)md.tex[i].pitch * rows;
+             g_autofree uint8_t *src = g_malloc(len);
+             if (len > (64 << 20) || !eg_mem_rw(s, (uint64_t)w[2] << 8, src, len, false)) {
+@@ -9339,7 +9468,7 @@ have_programs:
+             md.samp[i] = s->st[5][pg->psb.tex_samp[i] * 3];
+             md.samp1[i] = s->st[5][pg->psb.tex_samp[i] * 3 + 1];
+             eg_cap_mem(s, "TEXR", (uint64_t)w[2] << 8, len, false);     /* the words as gathered */
+-            eg_tex_extras(s, &md, i, pg->psb.tex_samp[i], cube ? 3 : 1, pg->psb.tex_unnorm[i], w[4]);
++            eg_tex_extras(s, &md, i, pg->psb.tex_samp[i], cube ? 3 : vol ? 2 : 1, pg->psb.tex_unnorm[i], w[4]);
+             md.unnorm[i] = pg->psb.tex_unnorm[i];
+             for (int k = 0; k < 4; k++) {
+                 md.tsw[i][k] = (w[4] >> (16 + 3 * k)) & 7;   /* RGBA32F: Metal r = X, g = Y — the sel as set */
+@@ -9589,6 +9718,19 @@ have_programs:
+             md.tex[i].mip_fresh = 0;
+             md.cseam |= 1u << i;
+         }
++        /* and a 3D texture's slices */
++        if (vol && md.tex[i].nlev < 2 && md.tex[i].h > 16384 && !md.tex[i].host && !md.tex[i].gram) {
++            md.tex[i].nlev = 1;
++            md.tex[i].lw = md.tdim[i][0];
++            md.tex[i].lh = md.tdim[i][1];
++            md.tex[i].tarr = md.vol[i] & 0x1fff;
++            md.tex[i].mip_off = md.tex[i].off;
++            if (qatomic_read(&s->dirty_log)) {
++                eg_cpu_scan_batch(s);
++            }
++            md.tex[i].mip_fresh = eg_mip_fresh(s, &md.tex[i], tb);
++            md.cseam |= 1u << i;
++        }
+         if (eg_on(s, EGD_TEX)) {
+             const uint32_t *sw = &s->st[5][pg->psb.tex_samp[i] * 3];
+             uint32_t h = 2166136261u;
+@@ -9841,9 +9983,14 @@ have_programs:
+                 }
+                 md.lines = psub[f].lines;
+                 md.plines = psub[f].plines;
++                eg_poly_offset(s, &md, prim, vzn, vzf, psub[f].face);
++                md.pva.pos[2] = (md.pva.pos[2] & ~3u) | ((psub[f].lines || psub[f].plines) && md.pva.pos[2] ? psub[f].face + 1 : 0);
+                 md.ix = psub[f].sxi ? psub[f].sxi : ix0;    /* faces without synthesized indices keep the draw's own */
+                 md.ix_len = psub[f].sxi ? (size_t)psub[f].nverts * 4 : ix0_len;
+             }
++            if ((md.cull & 3) == 3 && !md.lines && prim != 0x11 && !md.vgds) {
++                continue;                           /* neither face */
++            }
+             if (ncr > 1) {      /* one pass per clip rectangle (disjoint, so blending sees each pixel once) */
+                 uint32_t bb[4];
+                 memcpy(bb, md.scissor, sizeof(bb));
+@@ -9995,6 +10142,11 @@ have_programs:
+         }
+         eg_pend(s, md.rt.off + lo, hi - lo);
+     }
++    for (int n = 1; n < 8 && md.mrt_mask >> 4 && !md.rt.samples; n++) {     /* the other targets were written too */
++        if ((md.mrt_mask >> (4 * n)) & 0xf) {
++            eg_pend(s, md.mrt[n].off, (uint64_t)md.mrt[n].pitch * md.mrt[n].h);
++        }
++    }
+     {   /* the scanout rows this draw wrote, for the viewer's partial refresh */
+         uint64_t fb_end = s->fb_off + (uint64_t)s->fb_pitch * s->fb_h;
+         uint64_t r1 = md.rt.off + (uint64_t)md.rt.pitch * md.rt.h;
+@@ -10191,6 +10343,23 @@ static void eg_cp_dma(AtiEgStub *s, const uint32_t *b)
+ static void eg_cp_run(AtiEgStub *s);
+ static void eg_dma_run(AtiEgStub *s);
+ 
++/* CP thread, between two packets: a waiting vCPU or the main loop gets the device (the mutex is not fair: give the woken
++ * waiter the CPU before taking it back) */
++static void eg_handover(AtiEgStub *s)
++{
++    if (s->cp_started && qatomic_read(&s->lock_waiters)) {
++        qemu_mutex_unlock(&s->lock);
++        sched_yield();
++        if (qatomic_read(&s->lock_turn)) {      /* it comes back with the BQL; not for ever: who has that may wait for us */
++            int64_t end = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + 2 * SCALE_MS;
++            while (qatomic_read(&s->lock_turn) && qemu_clock_get_ns(QEMU_CLOCK_REALTIME) < end) {
++                sched_yield();
++            }
++        }
++        qemu_mutex_lock(&s->lock);
++    }
++}
++
+ /*
+  * Semaphores between the CP's ring and the DMA ring: a 64-bit count in memory (the driver sets it to 0), one up for a signal
+  * and one down for a wait.  Both rings are run by one thread, so a wait for a signal not given yet runs the other ring, and
+@@ -10467,6 +10636,11 @@ static void eg_cp_type3(AtiEgStub *s, const uint32_t *d, uint32_t cnt, int depth
+             if (dsel == 2) {
+                 eg_mem_w32(s, a + 4, b[4]);
+             }
++            if (dsel == 3) {
++                uint64_t t = eg_clock27();
++                eg_mem_w32(s, a, (uint32_t)t);
++                eg_mem_w32(s, a + 4, t >> 32);
++            }
+             if (isel && (ldl_le_p(&s->regs[CP_INT_CNTL]) & TIME_STAMP_INT_ENABLE)) {
+                 eg_ih_push(s, IH_SRC_CP_EOP, 0);
+             }
+@@ -10791,13 +10965,7 @@ static uint32_t eg_cp_buffer(AtiEgStub *s, const uint32_t *d, uint32_t n, uint64
+             qatomic_set(&s->retire_req, false);
+             eg_retire(s, false);
+         }
+-        if (s->cp_started && qatomic_read(&s->lock_waiters)) {
+-            /* CP thread: between packets a waiting vCPU or the main loop gets the device (the mutex is not fair:
+-             * give the woken waiter the CPU before taking it back) */
+-            qemu_mutex_unlock(&s->lock);
+-            sched_yield();
+-            qemu_mutex_lock(&s->lock);
+-        }
++        eg_handover(s);
+         int64_t t0 = eg_on(s, EGD_PERF) ? get_clock_realtime() : 0;
+         if (t == 0) {
+             for (uint32_t k = 1; k < len; k++) {
+@@ -10936,6 +11104,7 @@ static uint32_t eg_dma_buffer(AtiEgStub *s, const uint32_t *d, uint32_t n, int d
+         uint32_t cmd = p[0] >> 28, sub = (p[0] >> 20) & 0xff, count = p[0] & 0xfffff, len = 1;
+         char note[120];
+ 
++        eg_handover(s);
+         switch (cmd) {
+         case 0x2:       /* WRITE: linear: addr lo, hi, COUNT dwords */
+             len = sub & 8 ? count + 7 : count + 3;
+@@ -11143,6 +11312,33 @@ static void eg_lock(AtiEgStub *s)
+     }
+ }
+ 
++/* A vCPU's register access, the BQL (when it came without) and the device: while the CP is at a long packet it waits
++ * without the BQL, which the other vCPUs and the main loop need for the disk, the sound and the mouse */
++static void eg_lock_mmio(AtiEgStub *s, bool bql)
++{
++    if (bql) {
++        bql_lock();
++    } else if (!current_cpu) {
++        eg_lock(s);
++        return;
++    }
++    if (!s->cp_started || !qemu_mutex_trylock(&s->lock)) {
++        return;
++    }
++    bql_unlock();
++    int64_t t0 = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++    qatomic_inc(&s->lock_turn);
++    qatomic_inc(&s->lock_waiters);
++    qemu_mutex_lock(&s->lock);
++    qemu_mutex_unlock(&s->lock);
++    bql_lock();
++    qemu_mutex_lock(&s->lock);
++    qatomic_dec(&s->lock_waiters);
++    qatomic_dec(&s->lock_turn);
++    s->st_lockwait_ns += qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - t0;
++    s->st_lockwaits++;
++}
++
+ static void eg_unlock(AtiEgStub *s)
+ {
+     if (s->cp_started) {
+@@ -11214,10 +11410,7 @@ static uint64_t eg_mmio_read(void *opaque, hwaddr off, unsigned size)
+     }
+     bool bql = !bql_locked();
+ 
+-    if (bql) {
+-        bql_lock();
+-    }
+-    eg_lock(s);
++    eg_lock_mmio(s, bql);
+     if ((off & ~3) == MM_INDEX) {
+         v = extract64(s->mm_index, (off & 3) * 8, size * 8);
+     } else if ((off & ~3) == MM_DATA) {
+@@ -11294,16 +11487,16 @@ static void eg_mmio_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+         return;
+     }
+     bool bql = !bql_locked();
+-    if (bql) {
+-        bql_lock();
+-    }
+     if (s->cp_started && off == CP_RB_WPTR && size == 4) {
++        if (bql) {
++            bql_lock();
++        }
+         /* the guest's submission (thousands a second): store and wake the CP without the device lock, so the vCPU
+          * does not wait (holding the BQL) for the CP thread to reach a packet boundary */
+         qatomic_set((uint32_t *)&s->regs[CP_RB_WPTR], cpu_to_le32(val));
+         eg_cp_kick(s);
+     } else {
+-        eg_lock(s);
++        eg_lock_mmio(s, bql);
+         if ((off & ~3) == MM_INDEX) {
+             s->mm_index = deposit32(s->mm_index, (off & 3) * 8, size * 8, val);
+         } else if ((off & ~3) == MM_DATA) {
+-- 
+2.50.1 (Apple Git-155)
+

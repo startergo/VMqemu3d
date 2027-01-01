@@ -1,0 +1,716 @@
+From 2f3d557c7da973b015f7df509fa0706e65069fbc Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 10:36:13 -0500
+Subject: [PATCH] ati-evergreen: a mesh's vertices are shaded once, and frames
+ overlap on the GPU
+
+VMvoodooW98's 0080.
+
+- A triangle list drawn without indices runs the vertex program for each corner of each triangle.  When such a mesh is
+  drawn again and again from the vb-copy cache, an index list of its distinct vertices is made once and used from then on
+  (eg_share_vertices).  Only for programs that take nothing from the vertex's number; the work of making lists is bounded
+  by what the lists have drawn.
+- The clear of a depth plane is put off until a pass draws there, one for each plane.  Only one was kept before: the
+  window's became a pass of its own as soon as another target was cleared, and that pass held back the vertex work of the
+  whole frame until the frame before was through.
+- Plain triangles run a vertex stage without the clip distances, the point size and the line stipple; plain lists without
+  indices take the short vertex function too.
+
+The shaders' text changes: each is compiled once more after this.
+
+glmark2 at 800x600 under KDE Plasma, M4 Pro: terrain 928 -> 1150 FPS, refract 1675 -> 2290.
+---
+ hw/display/ati-evergreen-metal.h  |   1 +
+ hw/display/ati-evergreen-metal.m  | 175 +++++++++++++++++++++++-------
+ hw/display/ati-evergreen-shader.c |  31 +++++-
+ hw/display/ati-evergreen-shader.h |   1 +
+ hw/display/ati-evergreen-stub.c   | 170 ++++++++++++++++++++++++++++-
+ 5 files changed, 331 insertions(+), 47 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index fe26db5b1..7deff0f7e 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -395,6 +395,7 @@ void eg_metal_dcache_stats(EgMetal *m, uint64_t *hit, uint64_t *miss, uint64_t *
+ /* a shared Metal buffer of len bytes for a texture gathered from guest memory (its CPU address in *contents);
+  * released with eg_metal_buf_free once the draw is encoded (the texture made from it keeps it alive) */
+ void *eg_metal_buf_new(EgMetal *m, size_t len, void **contents);
++const void *eg_metal_buf_contents(void *b, size_t *len);
+ /* true when the executor keeps a compare (depth) texture for surface s's host_key: the bytes need not be read */
+ bool eg_metal_depth_kept(EgMetal *m, const EgMetalSurface *s);
+ /* true when the executor keeps the plain (view) texture for surface s's host_key */
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index 179be87c6..95d67df2b 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -76,7 +76,7 @@ static uint64_t eg_hosttex_limit(void)
+     uint64_t st_rt_load, st_rt_store, st_rt_priv_new;   /* Route B instrumentation */
+     /* a depth / stencil clear put off (eg_metal_clear_depth): the next draw's pass begins with it when it has the same
+      * planes, else pend_emit makes it a pass of its own before any other encoder and before a commit */
+-    struct { id<MTLTexture> z, st; int what; float value; uint32_t sval, slice; } pend;
++    struct { id<MTLTexture> z, st; int what; float value; uint32_t sval, slice; } pend[4];     /* one a plane (slice) */
+     /* the same of a colour target's fast clear (eg_metal_fast_clear): its bytes in VRAM */
+     struct { bool on; uint64_t off; uint32_t pitch, h, bpp, w[4]; } cpend;
+     id<MTLBuffer> snap_buf;       /* display snapshot: the private scanout face, GPU-blitted (never VRAM) */
+@@ -164,6 +164,7 @@ static uint64_t eg_hosttex_limit(void)
+     id<MTLBuffer> vis;
+     uint32_t vis_n;
+     uint64_t vis_total;
++    bool plane_tex;                 /* a texture of the draw being made is a depth plane */
+     id<MTLFence> fence[2];         /* encoder n waits for fence[n & 1] and updates fence[~n & 1] */
+     uint64_t nenc;
+     id<MTLSharedEvent> ev;          /* shared: the CPU side reads how far the GPU got (eg_metal_done) */
+@@ -451,6 +452,12 @@ bool eg_metal_set_guest_ram(EgMetal *m, void *base, uint64_t len)
+     }
+ }
+ 
++const void *eg_metal_buf_contents(void *b, size_t *len)
++{
++    *len = [(id<MTLBuffer>)b length];
++    return [(id<MTLBuffer>)b contents];
++}
++
+ void eg_metal_buf_free(void *b)
+ {
+     [(id<MTLBuffer>)b release];
+@@ -975,6 +982,7 @@ static NSUInteger bpp_of_pf(MTLPixelFormat pf)
+         id<MTLTexture> zt = depth_tex_single(m, s->zplane);
+         if (zt && zt.width == s->w && zt.height == s->h) {
+             m->st_zplane_bind++;
++            m->plane_tex = true;
+             return [zt retain];
+         }
+     }
+@@ -1049,6 +1057,8 @@ static uint32_t pow2_at_least(uint32_t v, uint32_t lo)
+ 
+ static id<MTLLibrary> compile_lib(EgMetal *m, NSString *src, NSError **err);
+ static id<MTLCommandBuffer> cb_begin(EgMetal *m);
++static id<MTLCommandBuffer> cb_begin_c(EgMetal *m);
++static id<MTLCommandBuffer> cb_begin_x(EgMetal *m, id<MTLTexture> z, uint64_t a, uint64_t b);
+ static void cb_end(EgMetal *m, id<MTLCommandBuffer> cb);
+ 
+ static id<MTLTexture> slice_mip_view(EgMetal *m, const EgMetalSurface *s, uint32_t ns, char *why, size_t n);
+@@ -1372,7 +1382,12 @@ static void host_tex_keep(EgMetal *m, const EgMetalSurface *s, int kind, uint32_
+         m->st_mip_reuse++;
+         return [t retain];  /* filled earlier, nothing written over it since (ati-evergreen-stub.c eg_mip_fresh) */
+     }
+-    id<MTLCommandBuffer> cb = cb_begin(m);      /* (ends any open pass) */
++    uint64_t va = s->off, ve = s->off + (uint64_t)s->pitch * s->h;
++    for (l = 1; l < nlev; l++) {
++        va = MIN(va, lo[l]);
++        ve = MAX(ve, lo[l] + (uint64_t)lp[l] * MAX(1u, s->lh >> l));
++    }
++    id<MTLCommandBuffer> cb = cb_begin_x(m, nil, va, ve);      /* (ends any open pass) */
+     id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+     if (!atomic_load(&m->no_fence)) [be waitForFence:m->fence[m->nenc & 1]];
+     /* level 0: the rows that exist (s->h may be cut shorter than lh) */
+@@ -1726,19 +1741,25 @@ static void enc_close(EgMetal *m)
+ 
+ static void fclear_fill(EgMetal *m, uint64_t off, uint32_t pitch, uint32_t h, uint32_t bpp, uint64_t cmask, const uint32_t word[4]);
+ 
+-static void pend_emit(EgMetal *m)
++static void cpend_emit(EgMetal *m)
+ {
+     if (m->cpend.on) {
+         m->cpend.on = false;
+         fclear_fill(m, m->cpend.off, m->cpend.pitch, m->cpend.h, m->cpend.bpp, UINT32_MAX, m->cpend.w);
+     }
+-    __typeof__(m->pend) p = m->pend;
++}
+ 
+-    if (p.what) {
+-        m->pend.what = 0;       /* (first: depth_fill_slice comes back here through cb_begin) */
+-        depth_fill_slice(m, p.z, p.st, p.what, p.value, p.sval, p.slice);
+-        [p.z release];
+-        [p.st release];
++static void pend_emit(EgMetal *m)
++{
++    cpend_emit(m);
++    for (int i = 0; i < ARRAY_SIZE(m->pend); i++) {
++        __typeof__(m->pend[0]) p = m->pend[i];
++        if (p.what) {
++            m->pend[i].what = 0;        /* (first: depth_fill_slice comes back here through cb_begin) */
++            depth_fill_slice(m, p.z, p.st, p.what, p.value, p.sval, p.slice);
++            [p.z release];
++            [p.st release];
++        }
+     }
+ }
+ 
+@@ -1769,6 +1790,32 @@ static void pend_emit(EgMetal *m)
+     return cb_open(m);
+ }
+ 
++/* cb_begin for an encoder that touches no depth or stencil plane: their clears stay put off, each for the pass that draws
++ * there.  (One clear alone was put off before: the window's, at the start of a frame, became a pass of its own when the first
++ * target that the frame draws to was cleared) */
++static id<MTLCommandBuffer> cb_begin_c(EgMetal *m)
++{
++    enc_close(m);
++    cpend_emit(m);
++    return cb_open(m);
++}
++
++/* and for one that uses plane z (or none) and VRAM bytes [a, b) alone */
++static id<MTLCommandBuffer> cb_begin_x(EgMetal *m, id<MTLTexture> z, uint64_t a, uint64_t b)
++{
++    enc_close(m);
++    if (m->cpend.on && a < m->cpend.off + (uint64_t)m->cpend.pitch * m->cpend.h && m->cpend.off < b) {
++        cpend_emit(m);
++    }
++    for (int i = 0; z && i < ARRAY_SIZE(m->pend); i++) {
++        if (m->pend[i].what && m->pend[i].z == z) {
++            pend_emit(m);
++            break;
++        }
++    }
++    return cb_open(m);
++}
++
+ /* commit the open command buffer, signalling the next value; the last one is kept for eg_metal_sync */
+ static void cap_service(EgMetal *m);
+ static void flush_body(EgMetal *m);
+@@ -2152,7 +2199,7 @@ int eg_metal_depth_to_vram(EgMetal *m, uint64_t zkey, int f32, uint64_t off, uin
+         *pw = (uint32_t)t.width;
+         *ph = (uint32_t)t.height;
+         uint32_t p[4] = { w, h, (uint32_t)off, pitch };
+-        id<MTLCommandBuffer> cb = cb_begin(m);
++        id<MTLCommandBuffer> cb = cb_begin_x(m, t, off, off + (uint64_t)pitch * h);
+         id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+         if (!atomic_load(&m->no_fence)) [ce waitForFence:m->fence[m->nenc & 1]];
+         [ce setComputePipelineState:m->zcopy[f32]];
+@@ -2330,16 +2377,33 @@ int eg_metal_clear_depth(EgMetal *m, uint64_t zkey, uint32_t zw, uint32_t zh, in
+         }
+         ds_ensure(m, zkey, zw, zh, samples, z16, layer);
+         if (ms_per(samples) == 1) {
+-            if (m->pend.what) {
++            int k = -1;
++            cb_open(m);         /* ends the open pass, and has a command buffer that will be waited for */
++            for (int i = 0; i < ARRAY_SIZE(m->pend); i++) {
++                if (!m->pend[i].what) {
++                    k = k < 0 ? i : k;
++                } else if (m->pend[i].z == m->ds_depth && m->pend[i].st == m->ds_stencil && m->pend[i].slice == layer) {
++                    k = i;      /* cleared again, or its other aspect */
++                    break;
++                }
++            }
++            if (k < 0) {
+                 pend_emit(m);
++                cb_open(m);
++                k = 0;
+             }
+-            cb_open(m);         /* ends the open pass, and has a command buffer that will be waited for */
+-            m->pend.z = [m->ds_depth retain];
+-            m->pend.st = [m->ds_stencil retain];
+-            m->pend.value = value;
+-            m->pend.sval = sval;
+-            m->pend.slice = layer;
+-            m->pend.what = what & 3;
++            if (!m->pend[k].what) {
++                m->pend[k].z = [m->ds_depth retain];
++                m->pend[k].st = [m->ds_stencil retain];
++                m->pend[k].slice = layer;
++            }
++            if (what & 1) {
++                m->pend[k].value = value;
++            }
++            if (what & 2) {
++                m->pend[k].sval = sval;
++            }
++            m->pend[k].what |= what & 3;
+             return 0;
+         }
+         for (uint32_t i = 0; i < ms_per(samples); i++) {
+@@ -2613,7 +2677,7 @@ static void fclear_fill(EgMetal *m, uint64_t off, uint32_t pitch, uint32_t h, ui
+         struct { uint32_t off, pitch, cmask, bpp, w[4]; } p = {
+             (uint32_t)off, pitch, (uint32_t)cmask, bpp, { word[0], word[1], word[2], word[3] }
+         };
+-        id<MTLCommandBuffer> cb = cb_begin(m);
++        id<MTLCommandBuffer> cb = cb_begin_c(m);
+         id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+         if (!atomic_load(&m->no_fence)) [ce waitForFence:m->fence[m->nenc & 1]];
+         [ce setBuffer:m->vram offset:0 atIndex:0];
+@@ -3885,6 +3949,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         eg_metal_zpass_total(m);    /* every slot used: fold them (waits for the queued draws) */
+     }
+     @autoreleasepool {
++        m->plane_tex = false;
+         NSError *err = nil;
+         /* integer render target / textures: the same translation compiled with integer types (EG_OUT, EG_TEXn).
+          * Each pixel slot's form, one of nine and a nibble each in the library and pipeline keys (16 slots x 4 bits:
+@@ -4020,18 +4085,22 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         /* what the program's export 61 writes: the depth (1: not), the stencil value, the sample mask */
+         const bool st_on = (d->st_ctl & 7) != 7 || (d->st_ctl >> 28) != 7 || (d->st_ctl & 0x07777770) != 0;
+         const int xz = (d->zkey && (d->dbsh & 1) ? 0 : 1) | (d->zkey && st_on && (d->dbsh & 2) ? 2 : 0) | (d->dbsh & 0x100 ? 4 : 0);
+-        const uint64_t lkb[6] = { 2 | (uint64_t)rt_int << 4 | (uint64_t)xz << 24 | (uint64_t)nobc << 8 | vkk2 << 32, d->key, imask, volk,
++        /* EG_PL: triangles without clip or cull distances and without the line stipple: the vertex stage then has no clip
++         * distances and no point size to give (glmark2 terrain, 393216 vertices: ati-evergreen-shader.c) */
++        const bool pl = !d->lines && !d->va.lstip[0] && !d->va.ucpena[0] && !d->va.ucpena[1] && !d->gs && !d->ts && !d->ds;
++        const uint64_t lkb[6] = { 2 | (uint64_t)rt_int << 4 | (uint64_t)pl << 28 | (uint64_t)xz << 24 | (uint64_t)nobc << 8 | vkk2 << 32, d->key, imask, volk,
+                                   d->npmask, vkk };
+         NSString *lk = kstr(lkb, ^{ return [NSString stringWithFormat:@"%llx/%llx/%llx/%x/%llx/bc%x/i%d%@", (unsigned long long)d->key,
+                                                                     (unsigned long long)imask,
+                                                                        (unsigned long long)volk, d->npmask,
+-                                                                       (unsigned long long)vkk, nobc, rt_int | xz << 4,
++                                                                       (unsigned long long)vkk, nobc, rt_int | xz << 4 | pl << 8,
+                                                                        vkk2 ? [NSString stringWithFormat:@"/v%llx",
+                                                                                (unsigned long long)vkk2] : @""]; });
+-        const bool ixw = (d->va.idx[0] == 1 || d->va.idx[0] == 2) && d->va.prim[0] == 3 && d->va.prim[1] == 0 &&
++        const bool ixn = !d->va.idx[0] && !(d->va.idx[1] >> 31) && !d->ds && !d->vgds;     /* without indices: its first vertex */
++        const bool ixw = (d->va.idx[0] == 1 || d->va.idx[0] == 2 || ixn) && d->va.prim[0] == 3 && d->va.prim[1] == 0 &&
+                    d->va.prim[2] == 3 && d->va.prim[3] == 0 && d->va.map[0] == 0 && d->va.map[1] == 1 &&
+                    d->va.map[2] == 2 && !d->va.lstip[0] && !d->lines && !d->plines && !d->gs && !d->ts &&
+-                   !d->xshift && !(d->va.ucpena[1] >> 8) && (d->ix_buf || d->ix_vram || d->ix_len) && (d->va.idx[2] & 3) == 0;
++                   !d->xshift && !(d->va.ucpena[1] >> 8) && (ixn || ((d->ix_buf || d->ix_vram || d->ix_len) && (d->va.idx[2] & 3) == 0));
+         bool whole = false;     /* compile the pair as one: a draw needs the vertex function that its library lacks */
+         id<MTLLibrary> lib = d->key ? [m->libs objectForKey:lk] : nil;
+         /* the function constants (eg_posaddr, eg_ffinfo in the translation), here for the disk key too */
+@@ -4048,6 +4117,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+     again:
+         if (!lib || whole) {
+             NSMutableString *src = [NSMutableString string];
++            [src appendString:pl ? @"#define EG_PL\n" : @""];
+             vtex_defs(src, d);
+             [src appendString:xz & 1 ? @"#define EG_NOZ\n" : @""];
+             [src appendString:xz & 2 ? @"#define EG_SX\n" : @""];
+@@ -4283,7 +4353,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+          * other kinds of vertex textures or write other parts of the depth export */
+         uint64_t lvar = d->npmask;
+         lvar = (lvar ^ vkk) * 0x9e3779b97f4a7c15ull;
+-        lvar = ((lvar ^ lvar >> 29) ^ vkk2 << 8 ^ (uint32_t)(rt_int | xz << 4)) * 0x9e3779b97f4a7c15ull;
++        lvar = ((lvar ^ lvar >> 29) ^ vkk2 << 8 ^ (uint32_t)(rt_int | xz << 4 | pl << 7)) * 0x9e3779b97f4a7c15ull;
+         lvar ^= lvar >> 31;
+         const uint64_t pkb[6] = { 3 | (volk ^ lvar) << 8, d->key, (uint64_t)(uint32_t)d->rt.fmt << 32 | (uint32_t)d->blend |
+                                       (uint64_t)nobc << 40 |                   /* 40: the library's EG_BCn */
+@@ -4701,31 +4771,52 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+             }
+             join = false;
+         }
++        bool zread = false;     /* a plane that has a clear put off may be read by this draw */
++        for (int i = 0; i < ARRAY_SIZE(m->pend); i++) {
++            zread |= m->pend[i].what != 0;
++        }
++        if (zread) {
++            zread = m->plane_tex;
++            for (int i = 0; i < d->ntex; i++) {
++                zread |= d->tex[i].ms_src > 1;
++            }
++            for (int i = 0; i < d->nvtex; i++) {
++                zread |= d->vtex[i].ms_src > 1;
++            }
++            join = join && !zread;
++        }
+         id<MTLRenderCommandEncoder> enc;
+         if (join) {
+             enc = m->enc;
+         } else {
+-            if (m->pend.what && d->zkey && rp.depthAttachment.texture == m->pend.z && rp.depthAttachment.slice == m->pend.slice &&
+-                (!(m->pend.what & 2) || rp.stencilAttachment.texture == m->pend.st)) {
++            bool zemit = zread;         /* a clear that this pass cannot make itself goes ahead of it */
++            for (int k = 0; k < ARRAY_SIZE(m->pend); k++) {
++                __typeof__(&m->pend[0]) p = &m->pend[k];
++                if (!p->what || (rp.depthAttachment.texture != p->z && rp.stencilAttachment.texture != p->st)) {
++                    continue;
++                }
+                 /* a pass clears no more than its smallest attachment */
+-                bool whole = true;
++                bool whole = d->zkey && rp.depthAttachment.texture == p->z && rp.depthAttachment.slice == p->slice &&
++                             (!(p->what & 2) || rp.stencilAttachment.texture == p->st);
+                 for (int i = 0; i < 8; i++) {
+                     id<MTLTexture> c = rp.colorAttachments[i].texture;
+-                    whole &= !c || (c.width >= m->pend.z.width && c.height >= m->pend.z.height);
++                    whole &= !c || (c.width >= p->z.width && c.height >= p->z.height);
+                 }
+-                if (whole) {
+-                    if (m->pend.what & 1) {
+-                        rp.depthAttachment.loadAction = MTLLoadActionClear;
+-                        rp.depthAttachment.clearDepth = m->pend.value;
+-                    }
+-                    if (m->pend.what & 2) {
+-                        rp.stencilAttachment.loadAction = MTLLoadActionClear;
+-                        rp.stencilAttachment.clearStencil = m->pend.sval & 0xff;
+-                    }
+-                    m->pend.what = 0;
+-                    [m->pend.z release];
+-                    [m->pend.st release];
++                if (!whole) {
++                    zemit = true;
++                    continue;
++                }
++                if (p->what & 1) {
++                    rp.depthAttachment.loadAction = MTLLoadActionClear;
++                    rp.depthAttachment.clearDepth = p->value;
++                }
++                if (p->what & 2) {
++                    rp.stencilAttachment.loadAction = MTLLoadActionClear;
++                    rp.stencilAttachment.clearStencil = p->sval & 0xff;
+                 }
++                p->what = 0;
++                [p->z release];
++                [p->st release];
+             }
+             bool cclear = false;
+             if (m->cpend.on && !d->rt_host && samples == 1 && d->rt.off == m->cpend.off && d->rt.pitch == m->cpend.pitch &&
+@@ -4754,7 +4845,7 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                     m->cpend.on = false;
+                 }
+             }
+-            id<MTLCommandBuffer> cb = cb_begin(m);      /* (ends any open pass) */
++            id<MTLCommandBuffer> cb = zemit ? cb_begin(m) : cb_begin_c(m);      /* (ends any open pass) */
+             if (rt.storageMode == MTLStorageModePrivate && m->enc_vram && !cclear) {
+                 rt_blit(m, cb, rt, m->enc_vram, 0, d->rt.h);    /* load: pick up CPU writes since the last close, in the pass's own buffer (Route B) */
+             }
+@@ -5032,6 +5123,8 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+         if (d->ts) {
+             [enc drawPatches:0 patchStart:0 patchCount:d->ta[4] patchIndexBuffer:nil patchIndexBufferOffset:0
+                  instanceCount:1 baseInstance:0];
++        } else if (ixf && ixn) {
++            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:d->va.idx[1] vertexCount:d->nverts instanceCount:MAX(d->ninst, 1)];
+         } else if (ixf && ixmb) {
+             /* vmain_ix: the guest's indices drive Metal's vertex fetch; VGT_INDX_OFFSET is the base vertex */
+             [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:d->nverts
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index b8f7f6f46..1d864c13e 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -1351,6 +1351,13 @@ static void vfetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+         return;
+     }
+     int k = vb_slot(c, vbid);
++    {
++        static const uint8_t fb[64] = { [0x23] = 16, [0x30] = 12, [0x1e] = 8, [0x0e] = 4, [0x06] = 2, [0x10] = 4, [0x2e] = 6,
++                                        [0x20] = 8, [0x01] = 1, [0x07] = 2, [0x2c] = 3, [0x1a] = 4 };
++        EgxBind *vb = c->stage == 0 && c->vbind ? c->vbind : c->bind;
++        uint32_t e = (uint32_t)off + (constf || !fb[fmt & 63] ? 16u : fb[fmt & 63]);
++        vb->vb_got[k] = e > vb->vb_got[k] ? e : vb->vb_got[k];
++    }
+     {   /* the index source and extent (EgxBind.vb_ix / vb_end): the fetch shader (stage 1) starts with R0 = (vertex,
+          * instance / STEP_RATE_0, instance / STEP_RATE_1, instance) */
+         EgxBind *vb = c->stage == 0 && c->vbind ? c->vbind : c->bind;
+@@ -4037,6 +4044,8 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     vsb->drawp = fsb.drawp;
+     vsb->vb_inst = fsb.vb_inst;
+     memcpy(vsb->vb_end, fsb.vb_end, sizeof(fsb.vb_end));
++    memcpy(vsb->vb_got, fsb.vb_got, sizeof(fsb.vb_got));
++    vsb->fs_r0w = fsb.fs_r0w;
+     int ccd = c.ccd;                   /* survives the PS stage's memset below */
+ 
+     memset(&c, 0, sizeof(c));
+@@ -4190,17 +4199,21 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     if (nolsd) {
+         bp(&o, "#define EG_LINE_STIPPLE(i, v) do { } while (0)\n");
+     } else {
++        bp(&o, "#ifdef EG_PL\n#define EG_LINE_STIPPLE(i, v) do { } while (0)\n#else\n");
+         bp(&o, "#define EG_LINE_STIPPLE(i, v) do { if ((v).lstip.x != 0u) { uint b_ = uint(((i).lsd + 0.03125f) / float((v).lstip.z)) & 15u;"
+                " if ((((v).lstip.y >> b_) & 1u) == 0u) discard_fragment(); } } while (0)\n");
++        bp(&o, "#endif\n");
+     }
+-    /* vmain's output: VO plus the user clip distances (a clip_distance array is not allowed in a stage_in struct) */
++    /* vmain's output: VO plus the user clip distances (a clip_distance array is not allowed in a stage_in struct).  EG_PL,
++     * the host's: triangles without clip or cull distances (ati-evergreen-metal.m); clip distances and a point size that
++     * say nothing still cost every vertex and every triangle */
+     bp(&o, "struct VOC { float4 pos [[position]];");
+     for (int i = 0; i < (remap ? npi : np); i++) {
+         if (!remap || (((psb->pread & ~psb->exm) >> i) & 1)) {
+             bp(&o, remap ? " float4 q%d [[user(p%d)]];" : " float4 p%d [[user(p%d)]];", i, i);
+         }
+     }
+-    bp(&o, "%s float cd [[clip_distance]] [%d]; float psz [[point_size]]; };\n",
++    bp(&o, "%s\n#ifndef EG_PL\n float cd [[clip_distance]] [%d]; float psz [[point_size]];\n#endif\n};\n",
+        !remap ? " float lsd [[user(lsd)]]; float vpsz [[user(vpsz)]];" : psb->exm ? " uint eb_ [[user(eb)]];" : nolsd ? "" : " float lsd [[user(lsd)]];", ccd ? 8 : 6);
+     /* where vmain puts the line-stipple distance: VOC.lsd, or a local the routed 31-input interface drops */
+     const char *lsdv = nolsd ? "lsd_" : "r.lsd";
+@@ -4731,10 +4744,14 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         const char *b1 = ccd & 2 ? "o.c62" : a1;                    /* CCDIST1 without it */
+         bp(&o, "  float4 ccd0 = va.ucpena.z != 0u ? %s : %s;   /* CCDIST0 */\n", a0, b0);
+         bp(&o, "  float4 ccd1 = va.ucpena.z != 0u ? %s : %s;   /* CCDIST1 */\n", a1, b1);
++        bp(&o, "#ifndef EG_PL\n");
+         bp(&o, "  for (uint i = 0u; i < 8u; i++) r.cd[i] = i < 6u && ((va.ucpena.x >> i) & 1u) != 0u ? dot(va.ucp[i], o.pos)"
+                " : (((va.ucpena.y >> i) & 1u) != 0u ? (i < 4u ? ccd0[i] : ccd1[i - 4u]) : 1.0f);\n");
++        bp(&o, "#endif\n");
+     } else {
++        bp(&o, "#ifndef EG_PL\n");
+         bp(&o, "  for (uint i = 0u; i < 6u; i++) r.cd[i] = ((va.ucpena.x >> i) & 1u) != 0u ? dot(va.ucp[i], o.pos) : 1.0f;\n");
++        bp(&o, "#endif\n");
+     }
+     bp(&o,
+            "  /* PA viewport transform to window coordinates, then window -> Metal NDC over the draw's viewport\n"
+@@ -4754,7 +4771,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+            "  float4 vk = float4(va.vscale.xy, va.voff.xy - va.vprect.xy) * 2.0f / va.vprect.zwzw;\n"
+            "  o.pos = float4(o.pos.x * vk.x + w * (vk.z - 1.0f), w * (1.0f - vk.w) - o.pos.y * vk.y,"
+            " o.pos.z * va.vscale.z + w * va.voff.z, w);\n"
+-           "  r.pos = o.pos;\n  r.psz = va.psize.y != 0.0f ? clamp(o.vpsz, 1.0f, 511.0f) : va.psize.x;\n%s",
++           "  r.pos = o.pos;\n#ifndef EG_PL\n  r.psz = va.psize.y != 0.0f ? clamp(o.vpsz, 1.0f, 511.0f) : va.psize.x;\n#endif\n%s",
+            remap ? "" : "  r.vpsz = 0.0f;\n");
+     if (remap) {
+         bp(&o, "  float4 vo_[%d] = {", np);
+@@ -4794,7 +4811,7 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         wide_lines(&o);
+     }
+     if (!vsb->prid && !g && !vsb->wind && !psb->flat && !psb->exm && o.s && o.n > tail0) {
+-        /* vmain_ix: the same vertex stage for a Metal indexed draw of a plain triangle list — vertex_id is the
++        /* vmain_ix: the same vertex stage for a Metal draw of a plain triangle list, indexed or not — vertex_id is the
+          * guest's index plus VGT_INDX_OFFSET (Metal's baseVertex), so the program runs once per distinct vertex
+          * and Metal's post-transform cache reuses it, instead of once per corner through eg_ix (GpuTest GiMark:
+          * 600 indices x 100000 instances per draw, vertex stage 872 ms / s of GPU time).  The host takes it only
+@@ -4805,6 +4822,12 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+         char *tail = malloc(tn + 1);
+         memcpy(tail, o.s + tail0, tn);
+         tail[tn] = 0;
++        /* (nor the line stipple, which runs the program for other vertices: taken out here) */
++        char *ls = strstr(tail, "  if (va.lstip.x != 0u && va.prim.w >= 3u) {"),
++             *le = ls ? strstr(ls, ccd ? "  float4 ccd0 = " : "#ifndef EG_PL\n") : NULL;
++        if (le) {
++            memmove(ls, le, strlen(le) + 1);
++        }
+         bp(&o, "vertex VOC vmain_ix(uint vid [[vertex_id]], uint iid_ [[instance_id]], constant float4 *cf [[buffer(0)]],"
+                " constant float4 *kc [[buffer(1)]], constant uchar *vb [[buffer(2)]],"
+                " constant EgxVArgs &va [[buffer(3)]], constant uchar *ix [[buffer(4)]]%s) {\n"
+diff --git a/hw/display/ati-evergreen-shader.h b/hw/display/ati-evergreen-shader.h
+index e76f0ec62..7fe30752f 100644
+--- a/hw/display/ati-evergreen-shader.h
++++ b/hw/display/ati-evergreen-shader.h
+@@ -70,6 +70,7 @@ typedef struct EgxBind {
+                                      * condition), bit 2 anything else.  Only 1 lets the host copy the vertex range
+                                      * a draw reads instead of the whole resource (eg_gather_bufs) */
+     uint32_t vb_end[EGX_MAX_VB];    /* the furthest byte a fetch reads past its record start: max OFFSET + 16 */
++    uint32_t vb_got[EGX_MAX_VB];    /* the furthest byte a fetch takes: max OFFSET + the format's size (16: from the resource) */
+     uint8_t fs_r0w;                 /* fetch shader: R0 has been written (a fetch into R0, or any ALU clause) */
+     int nparam;                     /* VS: parameters exported; PS: parameters read */
+     uint32_t pread;                 /* PS: bit i = input i read (the routed interface carries only these) */
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index d1fe0661a..823320f2a 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -3307,11 +3307,15 @@ static struct {
+     uint32_t len[EGX_MAX_VB], lay[EGX_MAX_VB];
+     uint64_t gen, used;
+     void *buf;
++    /* the list of a non-indexed draw's shared vertices (eg_share_vertices), of the draw of these words */
++    void *shr;
++    uint32_t shr_k[3 + 2 * EGX_MAX_VB], shr_n;  /* draws of it seen; UINT32_MAX: not worth it */
+ } eg_vbc[EG_VBC_N];
++static int eg_vbc_at;               /* the entry of the last lookup */
+ static uint64_t eg_vbc_tick;
+ /* evicted buffers, released when the next draw starts (a later lookup of the same draw must not release a buffer
+  * an earlier lookup returned before the draw is encoded) */
+-static void *eg_vbc_dead[3 * EGX_MAX_VB + EGX_MAX_TEX];
++static void *eg_vbc_dead[2 * (3 * EGX_MAX_VB + EGX_MAX_TEX)];
+ static int eg_vbc_ndead;
+ 
+ static void eg_vbc_reap(AtiEgStub *s)
+@@ -3376,6 +3380,7 @@ static void *eg_vbc_get(AtiEgStub *s, int n, const uint64_t *addr, const uint64_
+         }
+         if (fresh) {
+             memcpy(lay, eg_vbc[i].lay, n * sizeof(*lay));
++            eg_vbc_at = i;
+             eg_vbc_hit++;
+             eg_vbc_miss_stale--;
+             return eg_vbc[i].buf;
+@@ -3403,12 +3408,18 @@ static void *eg_vbc_get(AtiEgStub *s, int n, const uint64_t *addr, const uint64_
+     }
+     eg_vbc[i].used = ++eg_vbc_tick;
+     if (eg_vbc[i].buf) {
+-        if (eg_vbc_ndead == ARRAY_SIZE(eg_vbc_dead)) {
++        if (eg_vbc_ndead + 2 > ARRAY_SIZE(eg_vbc_dead)) {
+             eg_metal_buf_free(mb);      /* (cannot happen: at most 3 + EGX_MAX_TEX lookups per draw) */
+             return NULL;
+         }
+         eg_vbc_dead[eg_vbc_ndead++] = eg_vbc[i].buf;
+     }
++    if (eg_vbc[i].shr) {
++        eg_vbc_dead[eg_vbc_ndead++] = eg_vbc[i].shr;
++        eg_vbc[i].shr = NULL;
++    }
++    eg_vbc[i].shr_n = 0;
++    eg_vbc_at = i;
+     eg_vbc[i].n = n;
+     memcpy(eg_vbc[i].addr, addr, n * sizeof(*addr));
+     memcpy(eg_vbc[i].off, off, n * sizeof(*off));
+@@ -3794,6 +3805,153 @@ static void eg_texc(AtiEgStub *s, EgMetalDraw *md, const uint32_t *w, uint32_t s
+ #endif
+ }
+ 
++#ifdef CONFIG_DARWIN
++/*
++ * A triangle list drawn without indices runs the vertex program for each corner of each triangle, and a mesh has a vertex in
++ * about six of them.  With an index list the GPU runs it once: glmark2 terrain's 393216 corners took 265 us, by index 96
++ * (M4 Pro).  For a mesh whose copy in the vb-copy cache is drawn again and again the list is made here, once: corners whose
++ * fetched bytes are the same are the same vertex.  The program must take nothing else that differs between corners, which is
++ * the vertex's number: EgxBind.vb_ix (every fetch by it) and eg_reads_vid (nothing after the fetches).
++ */
++static bool eg_reads_vid(const char *msl)
++{
++    const char *a = strstr(msl, "\nstatic VO egvs("), *e = a ? strstr(a, "\n}\n") : NULL,
++               *l = "R0_.x = as_type<float>(as_type<uint>(R0_.x) - va.lstip.w);", *p = a ? strstr(a, l) : NULL;
++
++    if (!p || !e || p > e || g_strstr_len(a, e - a, "R[") || g_strstr_len(p, e - p, "vid") || g_strstr_len(p, e - p, "va.istep")) {
++        return true;
++    }
++    for (p += strlen(l); p < e; p++) {
++        if (g_str_has_prefix(p, "stk[") || g_str_has_prefix(p, "pred")) {
++            return true;            /* (a branch before the first use: not followed) */
++        }
++        if (g_str_has_prefix(p, "R0_") && !g_ascii_isalnum(p[-1])) {
++            if (p[3] == '.' && (p[4] == 'y' || p[4] == 'z' || p[4] == 'w') && !g_ascii_isalpha(p[5])) {
++                continue;
++            }
++            return !(p[3] == '.' && p[4] == 'x' && p[5] == ' ' && p[6] == '=' && p[7] == ' ');     /* written first: free */
++        }
++    }
++    return false;
++}
++
++static uint64_t eg_shr_drawn, eg_shr_looked;     /* corners drawn by such lists, and looked at to make them */
++
++static void eg_share_vertices(AtiEgStub *s, EgMetalDraw *md, const EgxBind *b, const uint32_t *vr, int at)
++{
++    static GHashTable *vid;         /* program key -> 1 reads the vertex's number, 2 does not */
++    const uint32_t n = md->nverts;
++    uint32_t k[3 + 2 * EGX_MAX_VB] = { n, vr[1], b->nvb };
++
++    if (at < 0 || !md->vb_buf || eg_vbc[at].buf != md->vb_buf || md->va.idx[0] || !vr[0] || n < 3000 || n > 3000000 ||
++        md->va.prim[0] != 3 || md->va.prim[1] || md->va.prim[2] != 3 || md->va.prim[3] || md->lines || md->plines || md->gs ||
++        md->ts || md->ds || md->vgds || md->exb || md->xshift || b->fs_r0w || b->drawp || b->prid || b->wind || !b->nvb || !md->key) {
++        return;
++    }
++    for (int i = 0; i < b->nvb; i++) {
++        if (b->vb_ix[i] != 1 || !b->vb_got[i]) {
++            return;
++        }
++        k[3 + 2 * i] = md->va.vbs[i];
++        k[4 + 2 * i] = md->va.vbo[i] ^ b->vb_got[i] << 24;
++    }
++    if (memcmp(k, eg_vbc[at].shr_k, sizeof(k))) {       /* another draw of this copy: it has the entry now */
++        if (eg_vbc[at].shr) {
++            if (eg_vbc[at].shr_n++ % 64) {              /* (not back and forth between two) */
++                return;
++            }
++            eg_metal_buf_recycle(s->mtl, eg_vbc[at].shr);
++            eg_vbc[at].shr = NULL;
++        }
++        memcpy(eg_vbc[at].shr_k, k, sizeof(k));
++        eg_vbc[at].shr_n = 0;
++    }
++    if (!eg_vbc[at].shr) {
++        if (eg_vbc[at].shr_n == UINT32_MAX || ++eg_vbc[at].shr_n < 8) {
++            return;                 /* (what changes with every frame never gets there) */
++        }
++        if (!vid) {
++            vid = g_hash_table_new(g_direct_hash, g_direct_equal);
++        }
++        gpointer v = g_hash_table_lookup(vid, (gpointer)(uintptr_t)md->key);
++        if (!v) {
++            v = GINT_TO_POINTER(!md->msl || eg_reads_vid(md->msl) ? 1 : 2);
++            g_hash_table_insert(vid, (gpointer)(uintptr_t)md->key, v);
++        }
++        if (eg_shr_looked > 16000000 + eg_shr_drawn / 16) {
++            eg_vbc[at].shr_n = 0;   /* the lists made so far did not pay for themselves: meshes that change too often */
++            return;
++        }
++        eg_vbc[at].shr_n = UINT32_MAX;
++        size_t len = 0;
++        const uint8_t *p = eg_metal_buf_contents(md->vb_buf, &len);
++        if (GPOINTER_TO_INT(v) == 1 || !p) {
++            return;
++        }
++        for (int i = 0; i < b->nvb; i++) {
++            uint64_t e = (uint64_t)(uint32_t)(md->va.vbo[i] + vr[1] * md->va.vbs[i]) + (uint64_t)(n - 1) * md->va.vbs[i] + b->vb_got[i];
++            if (e > len) {
++                return;
++            }
++        }
++        uint32_t cap = pow2ceil(n) * 2, u = 0;
++        g_autofree uint32_t *h = g_new(uint32_t, cap);
++        void *ip = NULL, *ib = eg_metal_buf_new(s->mtl, (size_t)n * 4, &ip);
++        if (!ib || !ip) {
++            if (ib) {
++                eg_metal_buf_free(ib);
++            }
++            return;
++        }
++        memset(h, 0xff, (size_t)cap * 4);
++        for (uint32_t c = 0; c < n; c++) {
++            uint64_t x = 0x9e3779b97f4a7c15ull;
++            for (int i = 0; i < b->nvb; i++) {
++                const uint8_t *q = p + (uint32_t)(md->va.vbo[i] + vr[1] * md->va.vbs[i]) + (uint64_t)c * md->va.vbs[i];
++                uint32_t j = 0;
++                for (; j + 4 <= b->vb_got[i]; j += 4) {
++                    x = (x ^ ldl_he_p(q + j)) * 0xff51afd7ed558ccdull;
++                    x ^= x >> 32;
++                }
++                for (; j < b->vb_got[i]; j++) {
++                    x = (x ^ q[j]) * 0x100000001b3ull;
++                }
++            }
++            uint32_t j = (uint32_t)(x ^ x >> 29) & (cap - 1);
++            for (;; j = (j + 1) & (cap - 1)) {
++                uint32_t o = h[j];
++                if (o == UINT32_MAX) {
++                    h[j] = c;
++                    ((uint32_t *)ip)[c] = c;
++                    u++;
++                    break;
++                }
++                bool same = true;
++                for (int i = 0; i < b->nvb && same; i++) {
++                    const uint8_t *q = p + (uint32_t)(md->va.vbo[i] + vr[1] * md->va.vbs[i]);
++                    same = !memcmp(q + (uint64_t)c * md->va.vbs[i], q + (uint64_t)o * md->va.vbs[i], b->vb_got[i]);
++                }
++                if (same) {
++                    ((uint32_t *)ip)[c] = o;
++                    break;
++                }
++            }
++        }
++        eg_shr_looked += n;
++        if (u > n / 2) {            /* few are shared */
++            eg_metal_buf_free(ib);
++            return;
++        }
++        eg_vbc[at].shr = ib;
++        eg_vbc[at].shr_n = 1;
++    }
++    eg_shr_drawn += n;
++    md->ix_buf = eg_vbc[at].shr;
++    md->va.idx[0] = 2;              /* 4-byte indices, VGT_INDX_OFFSET added as before */
++    md->va.idx[2] = 0;
++}
++#endif
++
+ /* the bytes of fetch buffer i a draw reads: the whole resource (word 1 size, at most 16 MiB), or — when the draw's
+  * vertex range is known (vr: valid, first, last vertex index as the fetch shader sees it, VGT_INDX_OFFSET included)
+  * and every fetch of the buffer is indexed by the vertex (EgxBind.vb_ix 1) — the records of that range: from
+@@ -8407,7 +8565,9 @@ have_programs:
+         }
+         eg_vbw_draws += vr[0];
+     }
++    eg_vbc_at = -1;
+     g_autofree uint8_t *vb = eg_gather_bufs(s, 992, &pg->vsb, &md.va, &md.vb_len, &md.vb_vram, &md.vb_buf, vr);
++    const int vb_at = eg_vbc_at;    /* its entry in the vb-copy cache */
+     for (int i = 0; i < pg->vsb.nvb && s->st[6][1]; i++) {      /* the base instance: SQ_VTX_START_INST_LOC 0x3cff4 */
+         if ((pg->vsb.vb_inst >> i) & 1) {
+             md.va.vbo[i] += s->st[6][1] * md.va.vbs[i];
+@@ -9986,6 +10146,9 @@ have_programs:
+             }
+         }
+         const void *ix0 = md.ix;                    /* md as decoded (the synthesized indices swap these) */
++        if (!np && op == 0x2d) {
++            eg_share_vertices(s, &md, &pg->vsb, vr, vb_at);
++        }
+         size_t ix0_len = md.ix_len;
+         for (int f = 0; f < (np ? np : 1); f++) {
+             if (np) {                               /* one Metal draw per polygon-mode face */
+@@ -10036,6 +10199,9 @@ have_programs:
+         md.plines = psv.plines;
+         md.ix = ix0;
+         md.ix_len = ix0_len;
++        if (op == 0x2d && !md.ds) {
++            md.ix_buf = NULL;
++        }
+     }
+     if (rt_host) {
+         /* Only the bytes the draw changed go back.  The target is declared larger than what the driver maps for it
+-- 
+2.50.1 (Apple Git-155)
+

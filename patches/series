@@ -279,3 +279,19 @@
 0149-qemu-evergreen-depth-stencil-layers.patch
 # 0150 2026-12-30: QEMU b4f3b1c8d: texelFetch of 1D textures — applies after 0149
 0150-qemu-evergreen-fetch-1d-textures.patch
+# 0151 2027-01-01: QEMU 957a39b33: BC6H, BC7, compressed arrays and 3D textures — applies after 0150
+0151-qemu-evergreen-bc6-bc7-compressed-arrays.patch
+# 0152 2027-01-01: QEMU 6b77d2c33: NaN in views, two vertex formats, 3D mip generation — applies after 0151
+0152-qemu-evergreen-nan-views-vertex-formats.patch
+# 0153 2027-01-01: QEMU b90983de4: image loads and stores, long loops, early depth tests — applies after 0152
+0153-qemu-evergreen-image-loads-long-loops.patch
+# 0154 2027-01-01: QEMU a81a2fc06: depth read-back overrun, colour targets of their own, lines, polygon offset, timers — applies after 0153
+0154-qemu-evergreen-targets-lines-timers.patch
+# 0155 2027-01-01: QEMU 3c123c395: less work and waiting per frame, a lost ring kick — applies after 0154
+0155-qemu-evergreen-less-waiting-ring-kick.patch
+# 0156 2027-01-01: QEMU 29a497b20: clears begin the pass that draws over them — applies after 0155
+0156-qemu-evergreen-clears-in-the-pass.patch
+# 0157 2027-01-01: QEMU 86ad186dd: a draw makes nothing it has already — applies after 0156
+0157-qemu-evergreen-less-per-draw.patch
+# 0158 2027-01-01: QEMU 2f3d557c7: shared vertices, put-off depth clears — applies after 0157
+0158-qemu-evergreen-shared-vertices.patch

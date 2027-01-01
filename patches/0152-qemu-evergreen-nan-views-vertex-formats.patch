@@ -1,0 +1,137 @@
+From 6b77d2c331242d6306bf85a8513700a3a910726a Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 10:36:11 -0500
+Subject: [PATCH] ati-evergreen: NaN in views of another format, two vertex
+ formats, 3D mip generation, image layers
+
+VMvoodooW98's 0072.
+
+Programs that depend on NaN choose and swizzle texels bit by bit, so a texture viewed in another format keeps every bit
+pattern; the fast maths of the helper functions dropped NaNs.
+
+Vertex data in FMT_2_10_10_10 and FMT_10_11_11_FLOAT is read, normalised, scaled or as integers.
+
+A 3D texture's Z filter of 0 follows the XY filter, so the mip levels made from it average the slices.
+
+The layer count a shader asks of an array is that of the view.  A draw to several layers leaves the image slots alone, whose
+layer ranges it reset.
+---
+ hw/display/ati-evergreen-shader.c | 25 ++++++++++++++++++++++---
+ hw/display/ati-evergreen-stub.c   | 17 +++++++++++++----
+ 2 files changed, 35 insertions(+), 7 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index 738180bb3..95a9c824c 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -1364,10 +1364,10 @@ static void vfetch(Ctx *c, uint32_t w0, uint32_t w1, uint32_t w2)
+      * the integer-channel formats that read it; float and half channels ignore NUM_FORMAT (Apple programs num 2
+      * on float fetches, corpus). */
+     switch (fmt) {
+-    case 0x23: case 0x30: case 0x1e: case 0x0e: case 0x06: case 0x10: case 0x2e: case 0x20:
++    case 0x23: case 0x30: case 0x1e: case 0x0e: case 0x06: case 0x10: case 0x2e: case 0x20: case 0x16:
+         break;
+     case 0x01: case 0x07: case 0x2c: case 0x1a: case 0x05: case 0x0f: case 0x2d: case 0x1f:
+-    case 0x0d: case 0x1d: case 0x2f: case 0x22:
++    case 0x0d: case 0x1d: case 0x2f: case 0x22: case 0x19:
+         if (num == 3) {
+             fail(c, "vertex NUM_FORMAT_ALL %d fmt %#x", num, fmt);
+             return;
+@@ -3203,6 +3203,16 @@ static const char PRELUDE2[] =
+      * notes those; the instruction path refuses before emitting.  Mesa's r600_vertex_data_type never emits the
+      * 3-component 8_8_8 / 16_16_16 formats (it maps them to the 4-component one and masks with DST_SEL), but
+      * the hardware has them. */
++    /* FMT_2_10_10_10: X [9:0], Y [19:10], Z [29:20], W [31:30], by the rules of vb_int */
++    "static float4 vb_1010102(constant uchar *b, uint o, uint sg, uint nf) {\n"
++    "  uint e = uint(b[o]) | uint(b[o + 1u]) << 8 | uint(b[o + 2u]) << 16 | uint(b[o + 3u]) << 24;\n"
++    "  uint4 u = uint4(e & 1023u, (e >> 10) & 1023u, (e >> 20) & 1023u, e >> 30);\n"
++    "  int4 s = int4(u << uint4(22u, 22u, 22u, 30u)) >> int4(22, 22, 22, 30);\n"
++    "  float4 m = float4(1023.0f, 1023.0f, 1023.0f, 3.0f);\n"
++    "  if (nf == 1u) return sg != 0u ? as_type<float4>(s) : as_type<float4>(u);\n"
++    "  if (nf == 2u) return sg != 0u ? float4(s) : float4(u);\n"
++    "  return sg != 0u ? max((2.0f * float4(s) + 1.0f) / m, float4(-1.0f)) : float4(u) / m;\n"
++    "}\n"
+     "static float4 vb_any(constant uchar *b, uint o, uint f) {\n"
+     "  float4 v;\n"
+     "  uint nf = (f >> 6) & 3u, sg = (f >> 20) & 1u, o1 = 5u;     /* o1: a selected 1, the integer 1 for integers */\n"
+@@ -3227,6 +3237,10 @@ static const char PRELUDE2[] =
+     "  case 0x1du: v = vb_int(b, o, 4u, 2u, sg, nf); break;\n"
+     "  case 0x2fu: v = vb_int(b, o, 4u, 3u, sg, nf); break;\n"
+     "  case 0x22u: v = vb_int(b, o, 4u, 4u, sg, nf); break;\n"
++    "  case 0x19u: v = vb_1010102(b, o, sg, nf); break;\n"
++    "  case 0x16u: { uint e = uint(b[o]) | uint(b[o + 1u]) << 8 | uint(b[o + 2u]) << 16 | uint(b[o + 3u]) << 24;\n"
++    "    v = float4(float3(as_type<half>(ushort((e & 0x7ffu) << 4)), as_type<half>(ushort(((e >> 11) & 0x7ffu) << 4)),"
++    " as_type<half>(ushort((e >> 22) << 5))), 1.0f); break; }   /* FMT_10_11_11_FLOAT */\n"
+     "  default: v = float4(0.0f, 0.0f, 0.0f, 1.0f);\n"
+     "  }\n"
+     "  uint d = f & 0x3fu;\n"
+@@ -4651,7 +4665,12 @@ char *egx_translate_gs(const uint8_t *vs, size_t vs_len, const uint8_t *fs, size
+     free(vp.s); free(va_.s); free(ve.s);
+     bp(&o, "#pragma METAL fp math_mode(fast)\n#pragma METAL fp contract(fast)\n");     /* the pixel stage: Metal's default */
+     if (psb->nan) {     /* ... which takes it for granted that there are no NaNs (x != x is false; so it is under relaxed) */
+-        bp(&o, "#pragma METAL fp math_mode(safe)\n");
++        bp(&o, "#pragma METAL fp math_mode(safe)\n"
++               /* and the selection of what a texture read, which stands above in the fast part: chosen as bits */
++               "static uint tselb(uint4 v, uint s) { return s < 4u ? v[s] : s == 5u ? 0x3f800000u : s == 6u ? 1u : 0u; }\n"
++               "static float4 tsw4n(float4 f, uint4 s) { uint4 v = as_type<uint4>(f);"
++               " return as_type<float4>(uint4(tselb(v, s.x), tselb(v, s.y), tselb(v, s.z), tselb(v, s.w))); }\n"
++               "#define tsw4 tsw4n\n");
+     }
+     if (fx) {
+         char *dev = vb_space(PRELUDE2, "device"), *thr = vb_space(PRELUDE2, "thread");
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index ac1156b90..9542b57f2 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -4716,12 +4716,15 @@ static void eg_draw_layers(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+     for (int i = 0; i < 8; i++) {
+         sv[i] = REG(0x28c6c + 0x3c * i);
+         cb[i] = REG(0x28c60 + 0x3c * i);
+-        c0 |= (REG(0x28c70 + 0x3c * i) >> 8) & 0xf ? sv[i] & 0x7ff : 0;     /* (LINEAR_GENERAL: a byte offset) */
++        const uint32_t inf = REG(0x28c70 + 0x3c * i);
++        c0 |= (inf >> 8) & 0xf && !(inf & (1u << 26)) ? sv[i] & 0x7ff : 0;  /* (LINEAR_GENERAL: a byte offset; RAT: an
++                                                                             * image, its layers are eg_rat_setup's) */
+     }
+     if ((oc >> 21) & 1) {
+         if ((oc >> 18) & 1) {
+             for (int i = 0; i < 8; i++) {
+-                if (((REG(0x28238) >> (4 * i)) & 0xf) && ((REG(0x28c70 + 0x3c * i) >> 2) & 0x3f)) {
++                if (((REG(0x28238) >> (4 * i)) & 0xf) && ((REG(0x28c70 + 0x3c * i) >> 2) & 0x3f) &&
++                    !(REG(0x28c70 + 0x3c * i) & (1u << 26))) {
+                     nl = MAX(nl, ((sv[i] >> 13) & 0x7ff) + 1 - MIN(sv[i] & 0x7ff, (sv[i] >> 13) & 0x7ff));
+                 }
+             }
+@@ -4774,7 +4777,7 @@ static void eg_draw_layers(AtiEgStub *s, const uint32_t *d, uint32_t ndw)
+         for (uint32_t l = 0; l < nl; l++) {
+             for (int i = 0; i < 8; i++) {
+                 uint32_t inf = REG(0x28c70 + 0x3c * i), st = (sv[i] & 0x7ff) + l, bpp = eg_cb_bpp((inf >> 2) & 0x3f);
+-                if (!((inf >> 8) & 0xf)) {
++                if (!((inf >> 8) & 0xf) || (inf & (1u << 26))) {
+                     continue;
+                 }
+                 if (ms && !(res && i == 1)) {
+@@ -4926,7 +4929,10 @@ static uint32_t eg_vol_bits(uint32_t depth, uint32_t sw0)
+ {
+     uint32_t cy = (sw0 >> 3) & 7, cz = (sw0 >> 6) & 7;
+ 
+-    return depth | (((sw0 >> 13) & 3) == 2 ? 1u << 13 : 0) | (cz == 0 ? 1u << 14 : 0) | (cy == 0 ? 1u << 15 : 0) |
++    /* Z_FILTER [14:13]: 0 as XY_MAG_FILTER [10:9] has it (Mesa sets no other), 1 point, 2 linear */
++    const bool lin = ((sw0 >> 13) & 3) == 2 || (!((sw0 >> 13) & 3) && ((sw0 >> 9) & 1));
++
++    return depth | (lin ? 1u << 13 : 0) | (cz == 0 ? 1u << 14 : 0) | (cy == 0 ? 1u << 15 : 0) |
+            ((cy == 3 || (cy & 5) == 5) ? 1u << 16 : 0) | ((cz == 3 || (cz & 5) == 5) ? 1u << 17 : 0) |
+            (cy == 1 ? 1u << 18 : 0) | (cz == 1 ? 1u << 19 : 0);
+ }
+@@ -8623,6 +8629,9 @@ have_programs:
+         md.tdim[EGX_MAX_TEX + i][0] = ((w[0] >> 18) & 0x3fff) + 1;
+         md.tdim[EGX_MAX_TEX + i][1] = (w[1] & 0x3fff) + 1;
+         md.tdim[EGX_MAX_TEX + i][2] = ((w[1] >> 14) & 0x1fff) + 1;
++        if (((w[0] & 7) == 4 || (w[0] & 7) == 5) && ((w[5] >> 17) & 0x1fff) >= ((w[5] >> 4) & 0x1fff)) {
++            md.tdim[EGX_MAX_TEX + i][2] = ((w[5] >> 17) & 0x1fff) - ((w[5] >> 4) & 0x1fff) + 1;     /* (a view's layers) */
++        }
+         md.tdim[EGX_MAX_TEX + i][3] = (w[0] & 7) | eg_levels(w) << 8 | ((s->st[5][pg->psb.tex_samp[i] * 3] >> 15) & 3) << 13 |
+                                       ((w[0] & 7) < 6 ? w[4] >> 28 : 0) << 16 |
+                                       ((w[7] & 0x3f) == 0x05 || (w[7] & 0x3f) == 0x11 || (w[7] & 0x3f) == 0x13 ? 1u << 20 : 0);
+-- 
+2.50.1 (Apple Git-155)
+

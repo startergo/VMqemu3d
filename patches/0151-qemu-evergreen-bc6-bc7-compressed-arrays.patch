@@ -1,0 +1,541 @@
+From 957a39b335b7d476282e4b9404a98bb17063fa6a Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 10:36:11 -0500
+Subject: [PATCH] ati-evergreen: BC6H, BC7 and FMT_4_4 textures, compressed
+ arrays and 3D textures, mip levels of cube arrays
+
+VMvoodooW98's 0071.
+
+BC6H and BC7 textures were refused; the Mac's GPU reads both.  Compressed arrays, cube arrays and 3D textures are taken with
+all their layers, one level each; 3D ones were refused and arrays read their first layer.  FMT_4_4 is unpacked.
+
+Arrays of cube maps are bound as such, with their mip levels and filtered across the edges.  Small cube maps, copied from
+memory for a draw, are filtered across the edges too.
+
+The mip levels of layered textures of 8 and 16 bits a texel have rows of 32 bytes at least, and all layers of a level count
+when it is asked whether the texture changed.
+
+A depth surface cleared where an older, smaller one was is written to memory whole.
+---
+ hw/display/ati-evergreen-metal.h  |  24 +++----
+ hw/display/ati-evergreen-metal.m  |  38 ++++++++---
+ hw/display/ati-evergreen-shader.c |  13 ++++
+ hw/display/ati-evergreen-stub.c   | 103 +++++++++++++++++++-----------
+ 4 files changed, 120 insertions(+), 58 deletions(-)
+
+diff --git a/hw/display/ati-evergreen-metal.h b/hw/display/ati-evergreen-metal.h
+index 565d22555..e0e02589a 100644
+--- a/hw/display/ati-evergreen-metal.h
++++ b/hw/display/ati-evergreen-metal.h
+@@ -24,7 +24,7 @@ enum { EGM_BGRA8, EGM_RGBA8, EGM_R16, EGM_R8, EGM_RG8, EGM_B5G6R5, EGM_R32F, EGM
+        EGM_NONE /* no colour output (depth-only draw): a private dummy target, nothing written */,
+        /* the compressed formats' own blocks (FORMAT 0x31-0x35), uploaded as they are when the device samples BC
+         * (eg_metal_bc_native): host bytes are block rows, pitch = blocks per row x block bytes */
+-       EGM_BC1, EGM_BC2, EGM_BC3, EGM_BC4, EGM_BC4S, EGM_BC5, EGM_BC5S,
++       EGM_BC1, EGM_BC2, EGM_BC3, EGM_BC4, EGM_BC4S, EGM_BC5, EGM_BC5S, EGM_BC6, EGM_BC6S, EGM_BC7,
+        /* signed normalised (CB_COLORn_INFO NUMBER_TYPE 1, SQ_TEX_RESOURCE WORD4 FORMAT_COMP_* 1) */
+        EGM_RGBA8S, EGM_RG8S, EGM_R8S, EGM_RGBA16S, EGM_RG16S, EGM_R16S,
+        EGM_RG32UI,
+@@ -152,7 +152,7 @@ static inline uint64_t egm_mip_bytes(uint32_t lw, uint32_t lh, uint32_t nlev, ui
+  * 2D chain follows (the only part not measured — the driver's mip generation has to run to see them). */
+ static inline uint64_t egm_arr_mip_bytes(uint32_t lw, uint32_t lh, uint32_t nlev, uint32_t bpp, uint32_t nl)
+ {
+-    return egm_mip_bytes(lw, lh, nlev, bpp) * nl;
++    return egm_mip_bytes(lw, lh, nlev, bpp) * egm_pow2_at_least(nl, 1);     /* (a level's layers: a power of two, mip_levels) */
+ }
+ 
+ /* A cube map's mip chain (EgMetalSurface.cube), measured 2026-11-22 from the bytes Apple's driver stores for
+@@ -163,29 +163,31 @@ static inline uint64_t egm_arr_mip_bytes(uint32_t lw, uint32_t lh, uint32_t nlev
+  * 0x800 on (6 x a power of two rounds up to 8 x it).  Level 0 is not part of the chain: the faces sit at the
+  * resource base, pad8(height) rows apart, and MIP_ADDRESS (WORD3) points at level 1. */
+ /* row pitch / face stride / level block of cube mip level l (l >= 1) of lw x lh faces at bpp bytes a texel */
++/* (a row of 32 bytes at least, as egm_mip_level_off has it for plain textures: 16 texels of 16 bits) */
++static inline uint32_t egm_mip_min_w(uint32_t bpp)
++{
++    return bpp && bpp < 4 ? 32 / bpp : 8;
++}
+ static inline uint32_t egm_cube_mip_pitch(uint32_t lw, uint32_t l, uint32_t bpp)
+ {
+-    return egm_pow2_at_least(lw >> l ? lw >> l : 1, 8) * bpp;
++    return egm_pow2_at_least(lw >> l ? lw >> l : 1, egm_mip_min_w(bpp)) * bpp;
+ }
+ static inline uint32_t egm_cube_mip_stride(uint32_t lw, uint32_t lh, uint32_t l, uint32_t bpp)
+ {
+     return egm_pow2_at_least(lh >> l ? lh >> l : 1, 8) * egm_cube_mip_pitch(lw, l, bpp);
+ }
+ /* the level's block: its 6 faces padded to a power of two bytes (8 x the face stride when the stride is one) */
+-static inline uint64_t egm_cube_mip_block(uint32_t lw, uint32_t lh, uint32_t l, uint32_t bpp)
++static inline uint64_t egm_cube_mip_block(uint32_t lw, uint32_t lh, uint32_t l, uint32_t bpp, uint32_t cubes)
+ {
+-    uint64_t n = 6 * (uint64_t)egm_cube_mip_stride(lw, lh, l, bpp), p = 1;
+-    while (p < n) {
+-        p <<= 1;
+-    }
+-    return p;
++    /* (an array of cubes: all their faces, that many slices rounded up to a power of two as an array's layers are) */
++    return (uint64_t)egm_pow2_at_least(6 * (cubes ? cubes : 1), 8) * egm_cube_mip_stride(lw, lh, l, bpp);
+ }
+ /* bytes of mip levels 1..nlev-1 of a cube chain from mip_off */
+-static inline uint64_t egm_cube_mip_bytes(uint32_t lw, uint32_t lh, uint32_t nlev, uint32_t bpp)
++static inline uint64_t egm_cube_mip_bytes(uint32_t lw, uint32_t lh, uint32_t nlev, uint32_t bpp, uint32_t cubes)
+ {
+     uint64_t n = 0;
+     for (uint32_t l = 1; l < nlev && l < 15; l++) {
+-        n += egm_cube_mip_block(lw, lh, l, bpp);
++        n += egm_cube_mip_block(lw, lh, l, bpp, cubes);
+     }
+     return n;
+ }
+diff --git a/hw/display/ati-evergreen-metal.m b/hw/display/ati-evergreen-metal.m
+index d47d53dab..944a4a357 100644
+--- a/hw/display/ati-evergreen-metal.m
++++ b/hw/display/ati-evergreen-metal.m
+@@ -256,6 +256,9 @@ static MTLPixelFormat fmt_of(int f)
+     case EGM_BC4S: return MTLPixelFormatBC4_RSnorm;
+     case EGM_BC5: return MTLPixelFormatBC5_RGUnorm;
+     case EGM_BC5S: return MTLPixelFormatBC5_RGSnorm;
++    case EGM_BC6: return MTLPixelFormatBC6H_RGBUfloat;
++    case EGM_BC6S: return MTLPixelFormatBC6H_RGBFloat;
++    case EGM_BC7: return MTLPixelFormatBC7_RGBAUnorm;
+     case EGM_RGBA8S: return MTLPixelFormatRGBA8Snorm;
+     case EGM_RG8S: return MTLPixelFormatRG8Snorm;
+     case EGM_R8S: return MTLPixelFormatR8Snorm;
+@@ -285,6 +288,7 @@ static MTLPixelFormat fmt_of_surf(const EgMetalSurface *s)
+         case MTLPixelFormatBC1_RGBA: return MTLPixelFormatBC1_RGBA_sRGB;
+         case MTLPixelFormatBC2_RGBA: return MTLPixelFormatBC2_RGBA_sRGB;
+         case MTLPixelFormatBC3_RGBA: return MTLPixelFormatBC3_RGBA_sRGB;
++        case MTLPixelFormatBC7_RGBAUnorm: return MTLPixelFormatBC7_RGBAUnorm_sRGB;
+         default: break;
+         }
+     }
+@@ -300,6 +304,8 @@ static NSUInteger bc_block_of(MTLPixelFormat pf)
+         return 8;
+     case MTLPixelFormatBC2_RGBA: case MTLPixelFormatBC2_RGBA_sRGB: case MTLPixelFormatBC3_RGBA:
+     case MTLPixelFormatBC3_RGBA_sRGB: case MTLPixelFormatBC5_RGUnorm: case MTLPixelFormatBC5_RGSnorm:
++    case MTLPixelFormatBC6H_RGBUfloat: case MTLPixelFormatBC6H_RGBFloat: case MTLPixelFormatBC7_RGBAUnorm:
++    case MTLPixelFormatBC7_RGBAUnorm_sRGB:
+         return 16;
+     default:
+         return 0;
+@@ -953,12 +959,12 @@ static uint32_t mip_levels(EgMetal *m, const EgMetalSurface *s, uint64_t *lo, ui
+         } else if (s->cube) {
+             lp[l] = egm_cube_mip_pitch(s->lw, l, (uint32_t)bpp);
+             sl[l] = egm_cube_mip_stride(s->lw, s->lh, l, (uint32_t)bpp);
+-            sz = egm_cube_mip_block(s->lw, s->lh, l, (uint32_t)bpp);
++            sz = egm_cube_mip_block(s->lw, s->lh, l, (uint32_t)bpp, s->cube);
+         } else if (s->tarr > 1) {
+             /* an array's chain: level l holds all the layers one after the other, each the micro-tile slice
+              * of (lw >> l) x (lh >> l) — the plain 2D level layout, a layer a slice (egm_arr_mip_bytes) */
+             uint32_t w = MAX(1u, s->lw >> l), h = MAX(1u, s->lh >> l);
+-            uint32_t pw = pow2_at_least(w, 8), ph = pow2_at_least(h, 8);
++            uint32_t pw = pow2_at_least(w, egm_mip_min_w((uint32_t)bpp)), ph = pow2_at_least(h, 8);
+             lp[l] = pw * bpp;
+             sl[l] = (uint32_t)pw * ph * bpp;
+             /* the level holds the layer count rounded up to a power of two (an inference from piglit texelFetch
+@@ -1020,12 +1026,12 @@ static uint32_t mip_levels(EgMetal *m, const EgMetalSurface *s, uint64_t *lo, ui
+     const uint64_t k[6] = { 1, s->off, s->mip_off, s->lw, s->lh,
+                             (uint64_t)(uint32_t)s->fmt << 32 | (uint32_t)s->srgb << 28 |
+                                 (uint64_t)(uint32_t)!!s->cube << 27 | nlev |
+-                                (uint64_t)s->tarr << 5 };    /* an array's layer count: same bytes, other
++                                (uint64_t)(s->cube > 1 ? (uint32_t)s->cube : s->tarr) << 5 };    /* an array's layer count: same bytes, other
+                                                               * slice count; bits 5..13, nlev sits at 0..3 */
+     return kstr(k, ^{
+         return [NSString stringWithFormat:@"%llx/%llx/%u/%u/%d/%d/%u/%d/%u", (unsigned long long)s->off,
+                                           (unsigned long long)s->mip_off, s->lw, s->lh, s->fmt, s->srgb, nlev,
+-                                          !!s->cube, s->tarr];
++                                          s->cube, s->tarr];
+     });
+ }
+ 
+@@ -1146,7 +1152,7 @@ static void host_tex_keep(EgMetal *m, const EgMetalSurface *s, int kind, uint32_
+     uint32_t lp[16], sl[16];
+ 
+     if (s->cube) {
+-        return slice_mip_view(m, s, 6, why, n);
++        return slice_mip_view(m, s, 6 * s->cube, why, n);
+     }
+     if (s->tarr > 1) {
+         return slice_mip_view(m, s, s->tarr, why, n);
+@@ -1312,9 +1318,12 @@ static void host_tex_keep(EgMetal *m, const EgMetalSurface *s, int kind, uint32_
+     uint32_t nlev = MIN(s->nlev, 15u);
+     uint64_t lo[16];
+     uint32_t lp[16], sl[16];
++    /* (one level may come from a copy of the bytes, as view() takes them) */
++    id<MTLBuffer> hb = s->nlev < 2 ? (id<MTLBuffer>)s->hostbuf : nil;
++    const uint64_t at = hb ? 0 : s->off;
+ 
+-    if (!bpp || s->host || s->gram || s->hostbuf || !s->lw || !s->lh || !s->h ||
+-        s->pitch < s->w * bpp || s->off + (uint64_t)s->pitch * s->h > m->vram_size) {
++    if (!bpp || s->host || s->gram || (s->hostbuf && !hb) || !s->lw || !s->lh || !s->h ||
++        s->pitch < s->w * bpp || at + (uint64_t)s->pitch * (s->h - 1) + s->w * bpp > (hb ? [hb length] : m->vram_size)) {
+         snprintf(why, n, "slice mip texture %#" PRIx64 " fmt %d not copyable", s->off, s->fmt);
+         return nil;
+     }
+@@ -1329,11 +1338,11 @@ static void host_tex_keep(EgMetal *m, const EgMetalSurface *s, int kind, uint32_
+     if (!t) {
+         MTLTextureDescriptor *td = [[MTLTextureDescriptor alloc] init];   /* (no 2D-array convenience
+                                     * initializer in this SDK: the type, then the fields) */
+-        td.textureType = s->cube ? MTLTextureTypeCube : MTLTextureType2DArray;
++        td.textureType = s->cube > 1 ? MTLTextureTypeCubeArray : s->cube ? MTLTextureTypeCube : MTLTextureType2DArray;
+         td.pixelFormat = pf;
+         td.width = s->lw;
+         td.height = s->lh;
+-        td.arrayLength = s->cube ? 1 : ns;   /* a cube's faces are its 6 slices: arrayLength stays 1 */
++        td.arrayLength = s->cube ? s->cube : ns;     /* (a cube's faces are 6 slices of one) */
+         td.mipmapLevelCount = nlev;
+         td.usage = MTLTextureUsageShaderRead;
+         td.storageMode = MTLStorageModePrivate;
+@@ -1356,7 +1365,7 @@ static void host_tex_keep(EgMetal *m, const EgMetalSurface *s, int kind, uint32_
+     id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+     if (!atomic_load(&m->no_fence)) [be waitForFence:m->fence[m->nenc & 1]];
+     for (f = 0; f < ns; f++) {
+-        [be copyFromBuffer:m->vram sourceOffset:s->off + (uint64_t)f * fs sourceBytesPerRow:s->pitch
++        [be copyFromBuffer:hb ? hb : m->vram sourceOffset:at + (uint64_t)f * fs sourceBytesPerRow:s->pitch
+               sourceBytesPerImage:(NSUInteger)s->pitch * s->lh
+                     sourceSize:MTLSizeMake(MIN(s->w, s->lw), MIN(s->h / ns, s->lh), 1)
+                         toTexture:t destinationSlice:f destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+@@ -2097,6 +2106,10 @@ int eg_metal_ds_plane_get(EgMetal *m, uint64_t key, int stencil, uint32_t *w, ui
+         }
+         *w = (uint32_t)t.width;
+         *h = (uint32_t)t.height;
++        /* (a clear since: the surface is as large as that was, and the planes grow when they are read, ds_whole) */
++        uint64_t c = [[m->zclsize objectForKey:@(key)] unsignedLongLongValue];
++        *w = MAX(*w, (uint32_t)(c >> 32));
++        *h = MAX(*h, (uint32_t)c);
+     }
+     return 0;
+ }
+@@ -3849,6 +3862,11 @@ int eg_metal_draw(EgMetal *m, const EgMetalDraw *d, char *why, size_t why_len, u
+                         [src appendFormat:@"#define EG_SMP%d(t, s, c, d, m, v, f) egt_u(t, c, d, %s)\n"
+                                           "#define EG_SMG%d(t, s, c, d, f, h, v) egt_u(t, c, d, %s)\n", i, un, i, un];
+                     }
++                } else if (sform[i] == SF_CUBEMIP && d->cubl[i] > 1) {
++                    [src appendFormat:@"#define EG_TEX%d texturecube_array<float>\n#define EG_SMP%d(t, s, c, d, m, v, f) egt_cubeca##m(t, s, c, d, v, f)\n"
++                                      "#define EG_SMC%d(t, s, c, d, m, v, f, r) egt_cmp(egt_cubeca##m(t, s, c, d, v, f).x, r, tx[%d])\n"
++                                      "#define EG_SMG%d(t, s, c, d, f, h, v) egt_gcubeca(t, s, c, d, f, h, v)\n",
++                                      i, i, i, 2 * i + 1, i];
+                 } else if (sform[i] == SF_CUBEMIP) {
+                     /* a cube with its mip levels: a texturecube (a face a slice, a level a guest level — the
+                      * measured layout, mip_view's cube branch) sampled through the DIRECTION reconstructed
+diff --git a/hw/display/ati-evergreen-shader.c b/hw/display/ati-evergreen-shader.c
+index b4d6171d7..738180bb3 100644
+--- a/hw/display/ati-evergreen-shader.c
++++ b/hw/display/ati-evergreen-shader.c
+@@ -3007,6 +3007,19 @@ static const char PRELUDE2[] =
+     "  default: return float3(-st.x, -st.y,  0.0f);\n"
+     "  }\n"
+     "}\n"
++    /* an array of cubes: the face argument is 8 x the cube + the face */
++    "static uint egt_cai(float f, uint n) { return min(uint(max(rint(f), 0.0f)) >> 3, n - 1u); }\n"
++    "static float egt_caf(float f) { return float(min(uint(max(rint(f), 0.0f)) & 7u, 5u)); }\n"
++    "static float4 egt_cubeca0(texturecube_array<float> t, sampler s, float2 c, uint4 d, float v, float f) {\n"
++    "  return t.sample(s, egt_cdir(c, egt_caf(f)), egt_cai(f, t.get_array_size()), level(v));\n"
++    "}\n"
++    "static float4 egt_cubeca1(texturecube_array<float> t, sampler s, float2 c, uint4 d, float v, float f) {\n"
++    "  return t.sample(s, egt_cdir(c, egt_caf(f)), egt_cai(f, t.get_array_size()), bias(v));\n"
++    "}\n"
++    "static float4 egt_gcubeca(texturecube_array<float> t, sampler s, float2 c, uint4 d, float f, float2 h, float2 v) {\n"
++    "  float fc = egt_caf(f);\n"
++    "  return t.sample(s, egt_cdir(c, fc), egt_cai(f, t.get_array_size()), gradientcube(egt_cgdir(h, fc), egt_cgdir(v, fc)));\n"
++    "}\n"
+     "static float4 egt_gcubec(texturecube<float> t, sampler s, float2 c, uint4 d, float f, float2 h, float2 v) {\n"
+     "  return t.sample(s, egt_cdir(c, f), gradientcube(egt_cgdir(h, f), egt_cgdir(v, f)));\n"
+     "}\n"
+diff --git a/hw/display/ati-evergreen-stub.c b/hw/display/ati-evergreen-stub.c
+index 25015e1a1..ac1156b90 100644
+--- a/hw/display/ati-evergreen-stub.c
++++ b/hw/display/ati-evergreen-stub.c
+@@ -2241,7 +2241,7 @@ static bool eg_mip_fresh(AtiEgStub *s, const EgMetalSurface *t, uint32_t bpp)
+ {
+     uint64_t l0 = (uint64_t)t->pitch * t->h;      /* (a cube's level 0 is the whole 6-face stack, an array's
+                                                    * the whole layer stack: pitch x stacked rows) */
+-    uint64_t lm = t->cube ? egm_cube_mip_bytes(t->lw, t->lh, t->nlev, bpp)
++    uint64_t lm = t->cube ? egm_cube_mip_bytes(t->lw, t->lh, t->nlev, bpp, t->cube)
+                           : t->tarr > 1 ? egm_arr_mip_bytes(t->lw, t->lh, t->nlev, bpp, t->tarr)
+                                         : egm_mip_bytes(t->lw, t->lh, t->nlev, bpp);
+     uint32_t i, n = ARRAY_SIZE(s->mipc);
+@@ -2249,7 +2249,7 @@ static bool eg_mip_fresh(AtiEgStub *s, const EgMetalSurface *t, uint32_t bpp)
+     for (i = 0; i < n; i++) {
+         if (s->mipc[i].off == t->off && s->mipc[i].mip == t->mip_off && s->mipc[i].lw == t->lw &&
+             s->mipc[i].lh == t->lh && s->mipc[i].nlev == t->nlev && s->mipc[i].fmt == (uint32_t)t->fmt &&
+-            s->mipc[i].cube == (uint32_t)!!t->cube && s->mipc[i].tarr == t->tarr) {
++            s->mipc[i].cube == (uint32_t)t->cube && s->mipc[i].tarr == t->tarr) {
+             break;
+         }
+     }
+@@ -2265,7 +2265,7 @@ static bool eg_mip_fresh(AtiEgStub *s, const EgMetalSurface *t, uint32_t bpp)
+         s->mipc[i].lh = t->lh;
+         s->mipc[i].nlev = t->nlev;
+         s->mipc[i].fmt = t->fmt;
+-        s->mipc[i].cube = !!t->cube;
++        s->mipc[i].cube = t->cube;
+         s->mipc[i].tarr = t->tarr;
+     }
+     s->mipc[i].gen = s->wgen;
+@@ -2589,7 +2589,7 @@ static void eg_tex_extras(AtiEgStub *s, EgMetalDraw *md, int i, int samp, uint32
+      * keeps the shader's decode after the sample (flag 11 below, exact for point sampling) */
+     if ((w4 >> 11) & 1) {
+         if (md->tex[i].fmt == EGM_RGBA8 || md->tex[i].fmt == EGM_R8 || md->tex[i].fmt == EGM_RG8 || md->tex[i].fmt == EGM_BC1 || md->tex[i].fmt == EGM_BC2 ||
+-            md->tex[i].fmt == EGM_BC3) {
++            md->tex[i].fmt == EGM_BC3 || md->tex[i].fmt == EGM_BC7) {
+             md->tex[i].srgb = 1;
+         } else {
+             f |= 1u << 11;
+@@ -2669,6 +2669,7 @@ static int eg_tex_fmt_u(uint32_t f, uint32_t num, uint32_t *bpp)
+     case 0x0b: *bpp = 2; return EGM_ABGR4;      /* FMT_4_4_4_4 */
+     case 0x0c: *bpp = 2; return EGM_A1BGR5;     /* FMT_5_5_5_1 */
+     case 0x1f: *bpp = 8; return EGM_RGBA16;     /* FMT_16_16_16_16 */
++    case 0x36: case 0x37: *bpp = 4; return EGM_RGBA8;   /* BC6H, BC7: the host's own formats */
+     case 0x31: case 0x32: case 0x33: *bpp = 4; return EGM_RGBA8;   /* BC1-3, decoded on the CPU (eg_bc_decode) */
+     }
+     return -1;
+@@ -4920,6 +4921,16 @@ static uint32_t eg_cube_rows(AtiEgStub *s, const uint32_t *w, uint32_t h)
+     return h;
+ }
+ 
++/* EgMetalDraw.vol of a 3D texture of `depth` slices with SQ_TEX_SAMPLER_WORD0 `sw0` */
++static uint32_t eg_vol_bits(uint32_t depth, uint32_t sw0)
++{
++    uint32_t cy = (sw0 >> 3) & 7, cz = (sw0 >> 6) & 7;
++
++    return depth | (((sw0 >> 13) & 3) == 2 ? 1u << 13 : 0) | (cz == 0 ? 1u << 14 : 0) | (cy == 0 ? 1u << 15 : 0) |
++           ((cy == 3 || (cy & 5) == 5) ? 1u << 16 : 0) | ((cz == 3 || (cz & 5) == 5) ? 1u << 17 : 0) |
++           (cy == 1 ? 1u << 18 : 0) | (cz == 1 ? 1u << 19 : 0);
++}
++
+ /* WORD5 BASE_ARRAY / LAST_ARRAY: a view of some layers (faces) of a cube map or an array.  One level of them is a texture
+  * that starts at the first; a mip chain's levels hold all layers each, and stay as they are */
+ static const uint32_t *eg_layer_view(AtiEgStub *s, const uint32_t *w, uint32_t *wl)
+@@ -4929,11 +4940,13 @@ static const uint32_t *eg_layer_view(AtiEgStub *s, const uint32_t *w, uint32_t *
+     uint32_t tb = 0;
+ 
+     if ((w[7] >> 30) != 2 || (dim != 3 && dim != 4 && dim != 5) || (w[5] & 0xf) || last < first ||
+-        (!first && (dim == 3 || last == all - 1)) || ((w[7] & 0x3f) >= 0x31 && (w[7] & 0x3f) <= 0x35)) {
++        (!first && (dim == 3 || last == all - 1)) || ((w[7] & 0x3f) >= 0x31 && (w[7] & 0x3f) <= 0x37)) {
+         return w;
+     }
+     if ((w[7] & 0x3f) == 0x11 || (w[7] & 0x3f) == 0x13 || (w[7] & 0x3f) == 0x1c) {
+         tb = (w[7] & 0x3f) == 0x1c ? 8 : 4;
++    } else if ((w[7] & 0x3f) == 0x02) {
++        tb = 1;
+     } else if (eg_tex_fmt(w[7] & 0x3f, w[4], &tb) < 0) {
+         return w;
+     }
+@@ -5339,11 +5352,11 @@ static const uint32_t *eg_level_view(AtiEgStub *s, const uint32_t *w, uint32_t s
+ 
+     s->lvl_rows = 0;
+     if (!b || (w[7] >> 30) != 2 || dim > 5 || b > (w[5] & 0xf) || (b < (w[5] & 0xf) && ((samp0 >> 15) & 3)) ||
+-        (f >= 0x31 && f <= 0x35)) {
++        (f >= 0x31 && f <= 0x37)) {
+         return w;
+     }
+     if (eg_tex_fmt(f, w[4], &tb) < 0) {
+-        tb = f == 0x11 || f == 0x13 ? 4 : f == 0x1c ? 8 : 0;
++        tb = f == 0x11 || f == 0x13 ? 4 : f == 0x1c ? 8 : f == 0x02 ? 1 : 0;
+     }
+     if (!tb) {
+         return w;
+@@ -5351,7 +5364,7 @@ static const uint32_t *eg_level_view(AtiEgStub *s, const uint32_t *w, uint32_t s
+     uint64_t off = 0;
+     uint32_t pw = 0, ph = 0;
+     for (uint32_t k = 1; k <= b; k++) {
+-        uint32_t nz = dim == 2 ? pow2ceil(MAX(ld >> k, 1u)) : dim == 3 ? 8 : dim >= 4 ? pow2ceil(ld) : 1;
++        uint32_t nz = dim == 2 ? pow2ceil(MAX(ld >> k, 1u)) : dim == 3 ? pow2ceil(6 * ld) : dim >= 4 ? pow2ceil(ld) : 1;
+         pw = pow2ceil(MAX(lw >> k, 1u));
+         ph = pow2ceil(MAX(lh >> k, 1u));
+         pw = MAX(pw, mode < 2 ? MAX(64u, 256u / tb) : MAX(8u, 32u / tb));
+@@ -8656,6 +8669,10 @@ have_programs:
+             tf = EGM_RGBA32F;
+             tb = 4;
+         }
++        if (tf < 0 && (w[7] & 0x3f) == 0x02 && (w[0] & 7) != 2 && (w[0] & 7) < 6) {     /* FMT_4_4: unpacked there too */
++            tf = EGM_RGBA32F;
++            tb = 1;
++        }
+         /* FMT_X24_8_32_FLOAT: a DEPTH32F_STENCIL8 texture — 8 bytes per texel (the 32F depth in bits [31:0],
+          * the stencil in [39:32]); the words are gathered and decoded by the same branch (its sel is
+          * (0,1,4,5) on the staged upload source — X = the depth, Y = the stencil — and (0,0,0,5) on the
+@@ -8738,8 +8755,7 @@ have_programs:
+                 goto out;
+             }
+         }
+-        if ((w[7] >> 30) != 2 || ((w[0] & 7) > 3 && !arr) || tf < 0 ||
+-            (vol && bcf0 >= 0x31 && bcf0 <= 0x35)) {   /* (3D: not compressed) */
++        if ((w[7] >> 30) != 2 || ((w[0] & 7) > 3 && !arr) || tf < 0) {
+             snprintf(why, sizeof(why), "texture res %d: type %u dim %u format %#x num %u", pg->psb.tex_res[i],
+                      w[7] >> 30, w[0] & 7, w[7] & 0x3f, (w[4] >> 8) & 3);
+             eg_refuse(s, why);
+@@ -8895,14 +8911,14 @@ have_programs:
+             uint32_t w0 = ((w[0] >> 18) & 0x3fff) + 1, h0 = (w[1] & 0x3fff) + 1;
+             for (uint32_t l = 1; mo >= 0 && l <= (w[5] & 0xf) && l < 15; l++) {
+                 uint64_t st = cube ? egm_cube_mip_stride(w0, h0, l, tb)
+-                                   : (uint64_t)egm_pow2_at_least(MAX(w0 >> l, 1u), 8) * egm_pow2_at_least(MAX(h0 >> l, 1u), 8) * tb;
++                                   : (uint64_t)egm_pow2_at_least(MAX(w0 >> l, 1u), egm_mip_min_w(tb)) * egm_pow2_at_least(MAX(h0 >> l, 1u), 8) * tb;
+                 for (int zf = 0; zf < zfaces; zf++) {
+                     uint64_t zbase = (uint64_t)mo + zf * st;
+                     if (g_hash_table_lookup_extended(s->zdirty, GSIZE_TO_POINTER((gsize)zbase), NULL, &zd)) {
+                         eg_zdirty_flush(s, zbase, zd, bcf0, MAX(h0 >> l, 1u));
+                     }
+                 }
+-                mo += cube ? egm_cube_mip_block(w0, h0, l, tb) : st * egm_pow2_at_least(layers, 1);
++                mo += cube ? egm_cube_mip_block(w0, h0, l, tb, zfaces / 6) : st * egm_pow2_at_least(layers, 1);
+             }
+         }
+         gpointer sd;
+@@ -8946,7 +8962,7 @@ have_programs:
+         const char *cut = NULL;
+         md.cube[i] = cube;
+         uint32_t bcf = w[7] & 0x3f;
+-        if (bcf >= 0x31 && bcf <= 0x35) {
++        if (bcf >= 0x31 && bcf <= 0x37) {
+             /* compressed: PITCH counts texels (8 per unit); a row of 4x4 blocks is pitch / 4 blocks */
+             uint32_t tpitch = ((w[0] >> 6) & 0xfff) + 1,
+                      bpitch = tpitch * 8 / 4 * ((bcf == 0x31 || bcf == 0x34) ? 8 : 16);
+@@ -8957,8 +8973,9 @@ have_programs:
+              * BC4 (CB 16_16_16_16, 8 wide: 8 block rows x 64 bytes) and base + 0x400 * f for BC5 (CB 32_32_32_32:
+              * 8 x 128); the sample binds DIM 3 FORMAT 0x34 (words 003c00c3 2000000f ... 80010034).  The faces are
+              * decoded into one stack of 6 x height rows, the layout egt_cuv reads (face rows = bound rows / 6). */
+-            uint32_t nface = cube ? 6 : 1, h0 = md.tex[i].h;
+-            uint64_t fstride = (uint64_t)bpitch * (cube && (w[1] >> 28) >= 2 ? ROUND_UP(brows, 8) : brows);
++            const uint32_t ncube = cube ? ((w[1] >> 14) & 0x1fff) + 1 : 1;
++            uint32_t nface = cube ? 6 * ncube : arr ? layers : vol ? ((w[1] >> 14) & 0x1fff) + 1 : 1, h0 = md.tex[i].h;
++            uint64_t fstride = (uint64_t)bpitch * (nface > 1 ? eg_cube_rows(s, w, brows) : brows);
+             uint64_t blen = fstride * (nface - 1) + (uint64_t)bpitch * brows;
+             /* BC4/BC5's SIGNED variants (WORD4 FORMAT_COMP_X [1:0] / _Y [3:2], evergreend.h; Mesa
+              * r600_state_common.c sets them for the *_SNORM RGTC/LATC formats) cannot live in an unorm
+@@ -8969,13 +8986,20 @@ have_programs:
+              * multiple of 4), and level 0 is kept to whole blocks (width and height multiples of 4: the D3D rule;
+              * the smaller mip levels are fine); else, and with EG_BC_CPU set, the decode as before.  The decode was ~11000 a run
+              * segment with the 1 GiB of decoded texels evicting (staging170) */
+-            bool nbc = s->mtl && eg_metal_bc_native(s->mtl) && !(md.tex[i].w & 3) && !(h0 & 3);
++            const bool bptc = bcf >= 0x36;      /* (no decoder here: any size, unless faces would not start on a block row) */
++            bool nbc = s->mtl && eg_metal_bc_native(s->mtl) && ((!(md.tex[i].w & 3) && !(h0 & 3)) || (bptc && (nface < 2 || !(h0 & 3))));
++            if (bptc && !nbc) {
++                snprintf(why, sizeof(why), "texture res %d: BC6H / BC7 %ux%u x %u", pg->psb.tex_res[i], md.tex[i].w, h0, nface);
++                eg_refuse(s, why);
++                goto out;
++            }
+             uint32_t bsz = (bcf == 0x31 || bcf == 0x34) ? 8 : 16;
+             int nfmt = bcf == 0x31 ? EGM_BC1 : bcf == 0x32 ? EGM_BC2 : bcf == 0x33 ? EGM_BC3 :
+-                       bcf == 0x34 ? (sgn ? EGM_BC4S : EGM_BC4) : (sgn ? EGM_BC5S : EGM_BC5);
++                       bcf == 0x34 ? (sgn ? EGM_BC4S : EGM_BC4) : bcf == 0x35 ? (sgn ? EGM_BC5S : EGM_BC5) :
++                       bcf == 0x36 ? ((w[4] & 3) == 1 ? EGM_BC6S : EGM_BC6) : EGM_BC7;
+             /* the mip chain is decoded (the comment at the decode below) */
+             uint32_t samp0 = s->st[5][pg->psb.tex_samp[i] * 3];
+-            int mipt = !cube && qatomic_read(&s->mips) && (w[4] >> 28) <= (w[5] & 0xf) && (w[5] & 0xf) && w[3] &&
++            int mipt = nface < 2 && qatomic_read(&s->mips) && (w[4] >> 28) <= (w[5] & 0xf) && (w[5] & 0xf) && w[3] &&
+                        ((samp0 >> 15) & 3) && md.tex[i].w == md.tdim[i][0] && h0 == md.tdim[i][1] &&
+                        (w[5] & 0xf) <= 14;
+             /* blocks in system memory have no write log: their entry is checked by a hash of the bytes there now
+@@ -9033,11 +9057,17 @@ have_programs:
+                 }
+                 md.tex[i].host = texbuf[i];
+             }
++            md.tex[i].h = h0 * nface;
++            md.vol[i] = 0;
+             if (cube) {
+-                md.tex[i].h = h0 * 6;
+-                md.tex[i].cube = 1;
+-            }
+-            md.tdim[i][2] = md.tex[i].w;
++                md.tex[i].cube = ncube;
++                md.cubl[i] = ncube;
++            } else if (arr && layers > 1) {
++                md.tarr[i] = md.tex[i].tarr = layers;
++            } else if (vol) {
++                md.vol[i] = eg_vol_bits(nface, s->st[5][pg->psb.tex_samp[i] * 3]);
++            }
++            md.tdim[i][2] = md.tex[i].w | (md.tarr[i] ? h0 << 16 : 0);
+             md.tdim[i][3] = md.tex[i].h;
+             eg_grade_in(s, 't', (uint64_t)w[2] << 8, blen);
+             md.samp[i] = s->st[5][pg->psb.tex_samp[i] * 3];
+@@ -9207,8 +9237,8 @@ have_programs:
+             eg_border_invert(md.tx[2 * i], md.tsw[i]);
+             continue;
+         }
+-        if ((bcf == 0x11 || bcf == 0x1c) && !vol &&
+-            (zint || !g_hash_table_contains(s->zbases, GSIZE_TO_POINTER((gsize)w[2] << 8)))) {
++        if ((bcf == 0x11 || bcf == 0x1c || bcf == 0x02) && !vol &&
++            (zint || bcf == 0x02 || !g_hash_table_contains(s->zbases, GSIZE_TO_POINTER((gsize)w[2] << 8)))) {
+             /* FMT_24_8 (GL_DEPTH24_STENCIL8, bcf 0x11) or FMT_X24_8_32_FLOAT (GL_DEPTH32F_STENCIL8, bcf 0x1c)
+              * as a texture whose base this device keeps no D/S image at (not in zbases — the readback
+              * extract's res 0 and the FBO attachments are, and the 0x11 CB pack
+@@ -9251,7 +9281,11 @@ have_programs:
+                 float *px = (float *)(void *)texbuf[i];
+                 for (uint32_t y = 0; y < md.tex[i].h; y++) {
+                     for (uint32_t x = 0; x < md.tex[i].w; x++) {
+-                        if (bcf == 0x11) {
++                        if (bcf == 0x02) {
++                            uint8_t v = src[(size_t)y * wstride * 4 + x];
++                            *px++ = (float)(v & 0xf) / 15.0f;
++                            *px++ = (float)(v >> 4) / 15.0f;
++                        } else if (bcf == 0x11) {
+                             uint32_t v = wd[(size_t)y * wstride + x];
+                             v = z248 ? ror32(v, 8) : v;
+                             if (zint) {
+@@ -9305,7 +9339,7 @@ have_programs:
+             md.cubl[i] = ((w[1] >> 14) & 0x1fff) + 1;
+             rows = 6 * md.cubl[i] * eg_cube_rows(s, w, md.tex[i].h);
+             md.tex[i].h = rows;
+-            md.tex[i].cube = 1;
++            md.tex[i].cube = md.cubl[i];
+         }
+         if (arr && layers > 1) {
+             /* the layers sit one under the other, pad8(height) rows apart — the same rule the cube's
+@@ -9328,15 +9362,10 @@ have_programs:
+              * code (3 MIRROR_ONCE_LAST_TEXEL, 5, 7) on Y / Z fabs's the coordinate (bit 16 / 17) before the
+              * wrap-or-clamp of egt_vuv; the MIRROR code 1 (GL_MIRRORED_REPEAT) mirrors periodically (bit 18 /
+              * 19 — 20 bits a slot, volk's hash) */
+-            uint32_t depth = ((w[1] >> 14) & 0x1fff) + 1, sw0 = s->st[5][pg->psb.tex_samp[i] * 3];
+-            uint32_t cy = (sw0 >> 3) & 7, cz = (sw0 >> 6) & 7;
++            uint32_t depth = ((w[1] >> 14) & 0x1fff) + 1;
+             rows = depth * eg_cube_rows(s, w, md.tex[i].h);
+             md.tex[i].h = rows;
+-            md.vol[i] = depth | (((sw0 >> 13) & 3) == 2 ? 1u << 13 : 0) | (cz == 0 ? 1u << 14 : 0) |
+-                        (cy == 0 ? 1u << 15 : 0) |
+-                        ((cy == 3 || (cy & 5) == 5) ? 1u << 16 : 0) |
+-                        ((cz == 3 || (cz & 5) == 5) ? 1u << 17 : 0) |
+-                        (cy == 1 ? 1u << 18 : 0) | (cz == 1 ? 1u << 19 : 0);
++            md.vol[i] = eg_vol_bits(depth, s->st[5][pg->psb.tex_samp[i] * 3]);
+         }
+         if (to >= 0) {
+             uint64_t fit = ((uint64_t)s->vram_mb * MiB - to) / md.tex[i].pitch;
+@@ -9476,7 +9505,7 @@ have_programs:
+         /* mip levels (WORD4 BASE_LEVEL [31:28], WORD5 LAST_LEVEL [3:0], WORD3 MIP_ADDRESS) when the sampler filters
+          * between them (WORD0 MIP_FILTER [16:15]: 0 none, 1 point, 2 linear) and the texture is in VRAM */
+         if (qatomic_read(&s->mips) && (w[4] >> 28) <= (w[5] & 0xf) && (w[5] & 0xf) && ((md.samp[i] >> 15) & 3) &&
+-            !md.tcmp[i] && md.cubl[i] < 2 &&
++            !md.tcmp[i] &&
+             !md.tex[i].host && !md.tex[i].gram && !md.tex[i].hostbuf &&
+             (cube || md.tex[i].tarr > 1 ? !cut : !vol && (md.tdim[i][2] == md.tdim[i][0] && md.tdim[i][3] == md.tdim[i][1]))) {
+             /* (not cut to fewer rows: a cube's stack is 6 x pad8(face height) rows, never the face height) */
+@@ -9511,7 +9540,7 @@ have_programs:
+                     eg_cpu_scan_batch(s);
+                 }
+                 md.tex[i].mip_fresh = eg_mip_fresh(s, &md.tex[i], tb);
+-                uint64_t ml = cube ? egm_cube_mip_bytes(md.tex[i].lw, md.tex[i].lh, md.tex[i].nlev, tb)
++                uint64_t ml = cube ? egm_cube_mip_bytes(md.tex[i].lw, md.tex[i].lh, md.tex[i].nlev, tb, md.tex[i].cube)
+                                    : md.tex[i].tarr > 1
+                                        ? egm_arr_mip_bytes(md.tex[i].lw, md.tex[i].lh, md.tex[i].nlev, tb,
+                                                            md.tex[i].tarr)
+@@ -9528,7 +9557,7 @@ have_programs:
+         if (cube && !((s->st[5][pg->psb.tex_samp[i] * 3 + 2] >> 29) & 1)) {
+             md.cwrap |= 1u << i;
+         }
+-        if (cube && md.cubl[i] < 2 && md.tex[i].nlev < 2 && !md.tcmp[i] && !md.tex[i].host && !md.tex[i].gram && !md.tex[i].hostbuf &&
++        if (cube && md.tex[i].nlev < 2 && !md.tcmp[i] && !md.tex[i].host && !md.tex[i].gram &&
+             (!((s->st[5][pg->psb.tex_samp[i] * 3 + 2] >> 29) & 1) ||
+              md.tex[i].h > 16384)) {    /* (six faces of 4096 rows in one 2D view: taller than a Metal texture) */
+             md.tex[i].nlev = 1;
+@@ -9540,7 +9569,7 @@ have_programs:
+         }
+         /* an array's layers likewise: a texture2d_array of one level */
+         if (md.tarr[i] > 1 && md.tex[i].tarr > 1 && md.tex[i].nlev < 2 && md.tex[i].h > 16384 && !md.tcmp[i] && !md.tex[i].host &&
+-            !md.tex[i].gram && !md.tex[i].hostbuf && !egm_is_int(md.tex[i].fmt) && !egm_is_sint(md.tex[i].fmt)) {
++            !md.tex[i].gram && !egm_is_int(md.tex[i].fmt) && !egm_is_sint(md.tex[i].fmt)) {
+             md.tex[i].nlev = 1;
+             md.tex[i].lw = md.tdim[i][0];
+             md.tex[i].lh = md.tdim[i][1];
+-- 
+2.50.1 (Apple Git-155)
+
